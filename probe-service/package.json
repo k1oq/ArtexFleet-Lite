@@ -1,0 +1,21 @@
+{
+  "name": "artex-probe-service",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone stateless multi-provider AI API key live-probing microservice (zero persistence, optional proxy egress)",
+  "bin": {
+    "probe-key": "./dist/src/cli.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/src/server.js",
+    "test": "npm run build && node --test dist/tests/*.test.js",
+    "deploy": "npm run build && npm test && systemctl restart artex-probe-service && systemctl is-active artex-probe-service"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.8.2"
+  }
+}

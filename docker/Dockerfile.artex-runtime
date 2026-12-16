@@ -1,0 +1,126 @@
+FROM python:3.12-slim-bookworm
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PATH="/app/data/tools:/opt/artex-venv/python313/bin:/opt/node20/bin:${PATH}" \
+    NODE_PATH="/opt/node20/lib/node_modules" \
+    NO_UPDATE_NOTIFIER="1" \
+    PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD="1" \
+    PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH="/usr/bin/chromium" \
+    PUPPETEER_SKIP_DOWNLOAD="1" \
+    PUPPETEER_SKIP_CHROMIUM_DOWNLOAD="1"
+
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      bash \
+      ca-certificates \
+      curl \
+      wget \
+      git \
+      jq \
+      unzip \
+      xz-utils \
+      file \
+      procps \
+      ripgrep \
+      dnsutils \
+      iputils-ping \
+      netcat-openbsd \
+      whois \
+      nmap \
+      xxd \
+      binutils \
+      bc \
+      sqlite3 \
+      iproute2 \
+      postgresql-client \
+      openjdk-17-jre-headless \
+      chromium; \
+    rm -rf /var/lib/apt/lists/*; \
+    [ -e /usr/bin/python3 ] || ln -s /usr/local/bin/python3 /usr/bin/python3
+
+RUN set -eux; \
+    VER="v20.18.1"; \
+    TAR="node-${VER}-linux-x64.tar.xz"; \
+    GOT=0; \
+    for url in \
+      "https://nodejs.org/dist/${VER}/${TAR}" \
+      "https://npmmirror.com/mirrors/node/${VER}/${TAR}"; do \
+      if curl -fsSL --max-time 180 -o /tmp/node.tar.xz "$url" && [ "$(stat -c %s /tmp/node.tar.xz)" -gt 10000000 ]; then \
+        GOT=1; \
+        break; \
+      fi; \
+    done; \
+    [ "$GOT" -eq 1 ]; \
+    mkdir -p /opt/node20; \
+    tar -xJf /tmp/node.tar.xz -C /opt/node20 --strip-components=1; \
+    rm -f /tmp/node.tar.xz; \
+    ln -sf /opt/node20/bin/node /usr/local/bin/node; \
+    ln -sf /opt/node20/bin/npm /usr/local/bin/npm; \
+    ln -sf /opt/node20/bin/npx /usr/local/bin/npx; \
+    PUPPETEER_SKIP_DOWNLOAD=1 PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=1 PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install -g @playwright/mcp @playwright/cli@0.1.26 ws puppeteer-core --no-fund --no-audit; \
+    npm cache clean --force
+
+RUN set -eux; \
+    mkdir -p /opt/artex-venv; \
+    python3 -m venv /opt/artex-venv/python313; \
+    /opt/artex-venv/python313/bin/pip install --no-cache-dir --upgrade pip; \
+    PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 /opt/artex-venv/python313/bin/pip install --no-cache-dir impacket pypykatz sqlmap dirsearch websocket-client websockets requests playwright openpyxl cryptography PyJWT protobuf PyYAML pymysql psycopg2-binary paramiko itsdangerous; \
+    /opt/artex-venv/python313/bin/pip install --no-cache-dir 'git+https://github.com/Pennyw0rth/NetExec.git@v1.5.1' || true; \
+    mkdir -p /opt/artex-venv/python313/Scripts; \
+    ln -sf /opt/artex-venv/python313/bin/python /opt/artex-venv/python313/python.exe; \
+    python3 - <<'PY'
+import os
+
+venv = "/opt/artex-venv/python313"
+bin_dir = os.path.join(venv, "bin")
+scripts_dir = os.path.join(venv, "Scripts")
+
+pairs = [
+    ("secretsdump.py", "secretsdump.py"),
+    ("psexec.py", "psexec.py"),
+    ("wmiexec.py", "wmiexec.py"),
+    ("atexec.py", "atexec.py"),
+    ("smbclient.py", "smbclient.py"),
+    ("GetNPUsers.py", "GetNPUsers.py"),
+    ("GetUserSPNs.py", "GetUserSPNs.py"),
+    ("_sqlmap-cli.py", "sqlmap"),
+    ("_pypykatz-cli.py", "pypykatz"),
+    ("_nxc-cli.py", "nxc"),
+    ("_nxcdb-cli.py", "nxcdb"),
+]
+
+template = '''#!/usr/bin/env python3
+"""Forward to venv bin/{target} for ARTEX autobind layout."""
+import os
+import subprocess
+import sys
+
+_here = os.path.dirname(os.path.abspath(__file__))
+_venv = os.path.dirname(_here)
+_target = os.path.join(_venv, "bin", "{target}")
+_py = os.path.join(_venv, "bin", "python")
+if not os.path.exists(_target):
+    sys.stderr.write("Missing %s\\n" % _target)
+    sys.exit(127)
+sys.exit(subprocess.call([_py, _target] + sys.argv[1:]))
+'''
+
+for shim_name, target_name in pairs:
+    target_path = os.path.join(bin_dir, target_name)
+    if not os.path.exists(target_path):
+        continue
+    shim_path = os.path.join(scripts_dir, shim_name)
+    with open(shim_path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(template.format(target=target_name))
+    os.chmod(shim_path, 0o755)
+PY
+
+COPY artex-bundle-entrypoint.sh /usr/local/bin/artex-bundle-entrypoint.sh
+RUN sed -i 's/\r$//' /usr/local/bin/artex-bundle-entrypoint.sh && chmod 0755 /usr/local/bin/artex-bundle-entrypoint.sh
+
+RUN mkdir -p /app /app/data /app/skills /app/redteam
+WORKDIR /app
+EXPOSE 8787 8788
+
+ENTRYPOINT ["/usr/local/bin/artex-bundle-entrypoint.sh"]
