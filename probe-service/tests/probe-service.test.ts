@@ -558,3 +558,159 @@ test('probe-service configures proxy-friendly keep-alive + Content-Length and bl
     await new Promise<void>((r) => svc.server.close(() => r()));
   }
 });
+
+test('probe-service classifies third-party relay 403 quota/disabled/WAF, 503 no-channel step-down, and 405/404 non-chat endpoints', async () => {
+  const { server } = createProbeServer({
+    host: '127.0.0.1',
+    port: 0,
+    quiet: true,
+    sameOriginJitterRangeMs: [0, 0],
+    httpRequestFactory: () => async (req) => {
+      if (req.url === 'https://quota403.relay.net/v1/models') {
+        return mockResp(200, { data: [{ id: 'gpt-4o' }] });
+      }
+      if (req.url === 'https://quota403.relay.net/v1/chat/completions') {
+        return mockResp(403, { error: { code: 'insufficient_user_quota', type: 'new_api_error', message: '用户额度不足, 剩余额度: $0.000000' } });
+      }
+      if (req.url === 'https://step503.relay.net/v1/models') {
+        return mockResp(200, { data: [{ id: 'gpt-6.3-astra' }, { id: 'gpt-4o' }] });
+      }
+      if (req.url === 'https://step503.relay.net/v1/chat/completions') {
+        const parsed = JSON.parse(req.body || '{}') as { model?: string };
+        if (parsed.model === 'gpt-6.3-astra') {
+          return mockResp(503, { error: { code: 'model_not_found', message: 'No available channel for model gpt-6.3-astra under group default' } });
+        }
+        return mockResp(200, { choices: [{ message: { content: 'ok' } }] });
+      }
+      if (req.url === 'https://dead503.relay.net/v1/models') {
+        return mockResp(200, { data: [{ id: 'gpt-4o' }] });
+      }
+      if (req.url === 'https://dead503.relay.net/v1/chat/completions') {
+        return mockResp(503, { error: { code: 'model_not_found', message: 'No available channel for model gpt-4o under group default' } });
+      }
+      if (req.url === 'https://method405.relay.net/v1/models') {
+        return mockResp(200, { data: [{ id: 'gpt-4o' }] });
+      }
+      if (req.url === 'https://method405.relay.net/v1/chat/completions') {
+        return mockResp(405, { detail: 'Method Not Allowed' });
+      }
+      if (req.url === 'https://waf403.relay.net/v1/models') {
+        return mockResp(200, { data: [{ id: 'gpt-4o' }] });
+      }
+      if (req.url === 'https://waf403.relay.net/v1/chat/completions') {
+        return mockResp(403, '<!DOCTYPE html><html><title>Just a moment...</title><body>Cloudflare</body></html>');
+      }
+      if (req.url === 'https://disabled403.relay.net/v1/models') {
+        return mockResp(200, { data: [{ id: 'gpt-4o' }] });
+      }
+      if (req.url === 'https://disabled403.relay.net/v1/chat/completions') {
+        return mockResp(403, { error: { message: '当前令牌已禁用' } });
+      }
+      if (req.url === 'https://notfound404.relay.net/v1/models') {
+        return mockResp(200, { data: [{ id: 'gpt-4o' }] });
+      }
+      if (req.url === 'https://notfound404.relay.net/v1/chat/completions') {
+        return mockResp(404, { detail: 'Not Found' });
+      }
+      throw new Error(`Unexpected URL: ${req.url}`);
+    },
+  });
+
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== 'string');
+  const base = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const res = await fetch(`${base}/v1/probe/batch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        target_models: { openai: ['gpt-6.3-astra'] },
+        items: [
+          { kind: 'relay_api_key', secret: 'relay|https://quota403.relay.net/v1|sk-8Kp3mN9qR2vT5xW7zA1cD4fG6hJ0kL2pQ5sT8uV' },
+          { kind: 'relay_api_key', secret: 'relay|https://step503.relay.net/v1|sk-9Lq4nP0sU3wX6yZ8bB2eF5gH7jK1mN3rS6vW9xY' },
+          { kind: 'relay_api_key', secret: 'relay|https://dead503.relay.net/v1|sk-7Jm2lK8pQ1tV4wY6zC9dF3gH5jM8nP0rT4vX7yZ' },
+          { kind: 'relay_api_key', secret: 'relay|https://method405.relay.net/v1|sk-6Hk1jG7nM0sR3uW5yA8bE2fH4jL7pQ9sU3wZ6xB' },
+          { kind: 'relay_api_key', secret: 'relay|https://waf403.relay.net/v1|sk-5Gj0hF6mL9rQ2tV4xZ7aD1eG3hK6nP8rT2vY5wA' },
+          { kind: 'relay_api_key', secret: 'relay|https://disabled403.relay.net/v1|sk-4Fi9gE5kK8qP1sU3wY6zC0dF2gJ5mN7qS1uX4vZ' },
+          { kind: 'relay_api_key', secret: 'relay|https://notfound404.relay.net/v1|sk-3Eh8fD4jJ7pN0rT2vX5yB9cE1fH4lM6pR0tW3uY' },
+        ],
+      }),
+    });
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { results: Array<{ tier: string; summary: string }> };
+    assert.equal(body.results[0].tier, 'free');
+    assert.match(body.results[0].summary, /零余额|欠费/);
+    assert.equal(body.results[1].tier, 'paid');
+    assert.equal(body.results[2].tier, 'invalid');
+    assert.match(body.results[2].summary, /503无可用渠道/);
+    assert.equal(body.results[3].tier, 'invalid');
+    assert.match(body.results[3].summary, /405非标准对话接口/);
+    assert.equal(body.results[4].tier, 'unverified');
+    assert.equal(body.results[5].tier, 'invalid');
+    assert.equal(body.results[6].tier, 'invalid');
+    assert.match(body.results[6].summary, /404无对话接口/);
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+});
+
+test('probe-service classifies Anthropic HTTP 400 disabled org as invalid and public relay ECONNREFUSED as invalid while keeping official ECONNREFUSED unverified', async () => {
+  const { server } = createProbeServer({
+    host: '127.0.0.1',
+    port: 0,
+    quiet: true,
+    sameOriginJitterRangeMs: [0, 0],
+    httpRequestFactory: () => async (req) => {
+      if (req.url === 'https://api.anthropic.com/v1/models') {
+        return mockResp(400, {
+          type: 'error',
+          error: { type: 'invalid_request_error', message: 'This organization has been disabled. An organization cannot use the API once disabled.' },
+        });
+      }
+      if (req.url === 'https://refused-relay.net:8443/v1/models') {
+        const err = new Error('connect ECONNREFUSED 203.0.113.55:8443') as NodeJS.ErrnoException;
+        err.code = 'ECONNREFUSED';
+        throw err;
+      }
+      if (req.url === 'https://api.openai.com/v1/models') {
+        const err = new Error('connect ECONNREFUSED api.openai.com:443') as NodeJS.ErrnoException;
+        err.code = 'ECONNREFUSED';
+        throw err;
+      }
+      throw new Error(`Unexpected URL: ${req.url}`);
+    },
+  });
+
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== 'string');
+  const base = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const res = await fetch(`${base}/v1/probe/batch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        items: [
+          { kind: 'anthropic_key', secret: 'sk-ant-' + 'api03-5fzX5bz8zWm-A5uxg9RRdG5B4JRYY3H2FRn6YNxgv37Uc4eRqsPUGvOqSYqVs3ppPpA4WtPZaXFzxGvxtXDV8w-h-NrOwAA' },
+          { kind: 'relay_api_key', secret: 'relay|https://refused-relay.net:8443/v1|sk-8Kp3mN9qR2vT5xW7zA1cD4fG6hJ0kL2pQ5sT8uV' },
+          { kind: 'openai_key', secret: 'sk-proj-' + 'RealKey9A8b7C6d5E4f3G2h1J0k9L8m7N6p5Q4r3S2t1U' },
+        ],
+      }),
+    });
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { results: Array<{ probed: boolean; tier: string; summary: string }> };
+    assert.equal(body.results[0].probed, true);
+    assert.equal(body.results[0].tier, 'invalid');
+    assert.match(body.results[0].summary, /组织\/Key已停用/);
+    assert.equal(body.results[1].probed, true);
+    assert.equal(body.results[1].tier, 'invalid');
+    assert.equal(body.results[1].summary, '实测端口拒绝连接(已下线)');
+    assert.equal(body.results[2].probed, false);
+    assert.equal(body.results[2].tier, 'unverified');
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+});

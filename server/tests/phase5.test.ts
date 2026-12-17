@@ -901,3 +901,109 @@ test('createApiApp proxies subpanels over the main port with gzip, caching, API 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('hydrateLazyActivityDetails prioritizes high-signal tool_result budget even when maxToolResult is 0', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-p5-hs-budget-'));
+  const db = new FleetDB(path.join(dir, 'fleet.db'), crypto.randomBytes(32));
+  try {
+    const node = db.createNode({ name: 'node-hs', host: '10.0.2.9' });
+    const fetchedSeqs: number[] = [];
+    const hydrated = await hydrateLazyActivityDetails(
+      {
+        async getActivityDetail(_n, _t, seq) {
+          fetchedSeqs.push(seq);
+          return `hydrated-${seq}`;
+        },
+      },
+      node,
+      '12',
+      [
+        { seq: 1, kind: 'tool_result', summary: 'exit=0', detail: '' },
+        { seq: 2, kind: 'tool_result', summary: 'OPENAI_API_KEY=sk-proj-HighSignalToolResult1234567890', detail: '' },
+        { seq: 3, kind: 'text', summary: 'summary', detail: '' },
+      ],
+      new Map(),
+      { maxText: 5, maxToolResult: 0, highSignalToolResultBudget: 2 },
+    );
+
+    assert.deepEqual(fetchedSeqs.sort((a, b) => a - b), [2, 3]);
+    assert.equal(hydrated.get(1), undefined);
+    assert.equal(hydrated.get(2), 'hydrated-2');
+    assert.equal(hydrated.get(3), 'hydrated-3');
+  } finally {
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('evaluateTaskStatusTransitions auto-rescues disk credentials on terminal transition and deduplicates retries', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-p5-term-rescue-'));
+  const db = new FleetDB(path.join(dir, 'fleet.db'), crypto.randomBytes(32));
+  const tunnels = new TunnelManager(db);
+  const artexClient = new ArtexClient(db, tunnels);
+  const config: FleetConfig = {
+    host: '127.0.0.1',
+    port: 0,
+    fleetRoot: dir,
+    webDistDir: path.join(dir, 'nonexistent-web-dist'),
+    dataDir: dir,
+    backupsDir: path.join(dir, 'backups'),
+    attachmentsDir: path.join(dir, 'attachments'),
+    masterKey: '',
+    adminPassword: '',
+    defaultSkillsDir: '',
+    defaultImagePrefix: 'ghcr.io/qwqcool/artex',
+    defaultGitRepo: 'https://github.com/QWQcool/ARTEX.git',
+    defaultGitBranch: 'main',
+  };
+  const orchestrator = new FleetOrchestrator(db, config, tunnels, artexClient);
+  try {
+    const node = db.createNode({ name: 'node-rescue', host: '10.0.2.15' });
+    const hookNodes: string[][] = [];
+    let runnerCalls = 0;
+    const diskKey = 'sk-or-' + 'v1-fedcba98765432100123456789abcdeffedcba98765432100123456789abcdef';
+
+    orchestrator.setAfterCredentialCollectHook((nids) => {
+      if (nids) hookNodes.push(nids);
+    });
+    orchestrator.setTerminalDiskRescueRunnerForTest(async (_n, _tid) => {
+      runnerCalls++;
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          disk_bytes: 512,
+          files_scanned: 1,
+          snippets: [{ file: 'tasks/29/i8958/dump_a.json', text: `OPENROUTER_API_KEY=${diskKey}\n` }],
+        }),
+        stderr: '',
+      };
+    });
+
+    orchestrator.evaluateTaskStatusTransitions(node, [{ id: '29', name: 'S29-Test', status: 'running' }]);
+    orchestrator.evaluateTaskStatusTransitions(node, [{ id: '29', name: 'S29-Test', status: 'done' }]);
+
+    await new Promise<void>((resolve) => {
+      const check = () => {
+        if (db.listPreservedCredentials().length > 0) return resolve();
+        setTimeout(check, 20);
+      };
+      setTimeout(check, 20);
+    });
+
+    // Re-trigger terminal transition and ensure 10-minute dedup prevents duplicate scan
+    db.setTaskStatusBaseline(node.id, '29', 'running', '');
+    orchestrator.evaluateTaskStatusTransitions(node, [{ id: '29', name: 'S29-Test', status: 'stopped' }]);
+    await new Promise((r) => setTimeout(r, 40));
+
+    const preserved = db.listPreservedCredentials();
+    assert.equal(runnerCalls, 1);
+    assert.equal(preserved.length, 1);
+    assert.equal(preserved[0].secret, diskKey);
+    assert.ok(preserved[0].note?.includes('结单自动扫盘补捞'));
+    assert.deepEqual(hookNodes, [[node.id]]);
+  } finally {
+    tunnels.closeAll();
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

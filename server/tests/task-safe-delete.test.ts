@@ -653,3 +653,103 @@ test('FleetDB scoped credential extract signatures isolate per-task invalidation
     db.close();
   }
 });
+
+test('buildRemoteTaskDiskScanScript scans >5MB files, chunk boundaries, linked conv-*.jsonl oauth, and JQQJ99 keys', () => {
+  const pyBin = process.platform === 'win32' ? 'python' : 'python3';
+  const scanCmd = buildRemoteTaskDiskScanScript('/opt/artex', '9', '9', ['2311']);
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-pyscan-deep-'));
+  try {
+    const taskSub = path.join(tmpRoot, 'data', 'tasks', '9', 'i100');
+    const transDir = path.join(tmpRoot, 'data', 'transcripts');
+    fs.mkdirSync(taskSub, { recursive: true });
+    fs.mkdirSync(transDir, { recursive: true });
+
+    const boundaryKey = `sk-proj-${'BoundaryChunk9A8b7C6d5E4f'.repeat(4)}End99`;
+    const tailGemKey = 'AIza' + 'SyDeepBigFile998877665544332211AaBb';
+    const foundryKey = `AbCdEf1234567890GhIjKlMnJQQJ99${'GhIjKlMnOpQrStUvWxYz0123456789AaBbCc'.repeat(2)}12345678`.slice(0, 84);
+    const oaAt = `sk-ant-oat01-${'A1b2C3d4E5f6G7h8I9j0'.repeat(4)}12345`;
+    const oaRt = `sk-ant-ort01-${'Z9y8X7w6V5u4T3s2R1q0'.repeat(4)}67890`;
+    const oauthJson = JSON.stringify({ claudeAiOauth: { accessToken: oaAt, refreshToken: oaRt } });
+
+    // Create >5.3 MB file with one OpenAI key straddling the 2 MB chunk boundary and one Gemini key past 5.2 MB
+    const chunkBoundary = 2 * 1024 * 1024;
+    const fillerLine = `${'a'.repeat(1023)}\n`;
+    const marker = 'OPENAI_API_KEY=';
+    const part1Target = chunkBoundary - 40;
+    const fillerBlock = fillerLine.repeat(Math.floor((part1Target - marker.length) / fillerLine.length));
+    const padSpaces = ' '.repeat(Math.max(0, part1Target - marker.length - fillerBlock.length));
+    const part1 = `${fillerBlock}${padSpaces}${marker}`;
+    const midPad = fillerLine.repeat(3400); // ~3.32 MB
+    const bigContent = `${part1}${boundaryKey}\n${midPad}https://generativelanguage.googleapis.com/v1beta/models?key=${tailGemKey}\n`;
+    assert.ok(Buffer.byteLength(bigContent, 'utf8') > 5.2 * 1024 * 1024);
+    fs.writeFileSync(path.join(taskSub, 'big_dump.log'), bigContent, 'utf8');
+
+    fs.writeFileSync(
+      path.join(taskSub, 'foundry.env'),
+      `AZURE_OPENAI_ENDPOINT=https://demo-foundry.services.ai.azure.com\nAZURE_OPENAI_API_KEY=${foundryKey}\n`,
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(transDir, 'conv-2311.jsonl'),
+      `${JSON.stringify({ type: 'message', message: { role: 'user', content: [{ type: 'tool_result', content: oauthJson }] } })}\n`,
+      'utf8',
+    );
+
+    const rawScan = extractBase64Python(scanCmd).replace('base_dir = "/opt/artex"', `base_dir = ${JSON.stringify(tmpRoot)}`);
+    const stdout = execFileSync(pyBin, ['-c', rawScan], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+    const parsed = parseRemoteTaskDiskScanOutput(stdout, {
+      nodeId: 'n9',
+      nodeName: 'node-9',
+      taskId: '9',
+      taskName: 'Deep-Scan',
+      knownCredHashes: new Set(),
+      notePrefix: '结单自动扫盘补捞',
+    });
+
+    const rescuedSecrets = parsed.rescued.map((r) => r.secret);
+    assert.ok(rescuedSecrets.includes(boundaryKey), 'chunk-straddling OpenAI key must be rescued intact');
+    assert.ok(rescuedSecrets.includes(tailGemKey), '>5MB tail Gemini key must be rescued');
+    assert.ok(rescuedSecrets.some((s) => s.includes(foundryKey)), 'JQQJ99 Azure Foundry key must be rescued');
+    assert.ok(
+      parsed.rescued.some((r) => r.kind === 'claude_oauth_json' && r.secret.includes(oaRt) && r.source_file === 'transcripts/conv-2311.jsonl'),
+      'linked conv-2311.jsonl Claude OAuth JSON with refreshToken must be rescued',
+    );
+    assert.ok(parsed.rescued.every((r) => r.note.startsWith('结单自动扫盘补捞')));
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('parseRemoteTaskDiskScanOutput avoids 300-byte summary truncation, drops lowercase-hex sandbox tokens, and deduplicates truncated OAuth', () => {
+  const prefixPad = `${'padding_text '.repeat(22)}OPENAI_API_KEY=`;
+  const longOai = `sk-proj-${'LongGenuineKeySegment9876543210AaBbCcDd'.repeat(3)}TailEnd999`;
+  const hexSandbox = 'sk-proj-' + '0123456789abcdef0123456789abcdef0123456789abcdef';
+  const fullAt = `sk-ant-oat01-${'M1n2B3v4C5x6Z7l8K9j0'.repeat(4)}12345`;
+  const fullRt = `sk-ant-ort01-${'Q1w2E3r4T5y6U7i8O9p0'.repeat(4)}67890`;
+  const truncOauth = JSON.stringify({ claudeAiOauth: { accessToken: fullAt.slice(0, 80) } });
+  const fullOauth = JSON.stringify({ claudeAiOauth: { accessToken: fullAt, refreshToken: fullRt } });
+
+  const stdout = JSON.stringify({
+    disk_bytes: 2048,
+    files_scanned: 3,
+    snippets: [
+      { file: 'tasks/2/big.txt', text: `${prefixPad}${longOai}\n` },
+      { file: 'tasks/2/scan_all.out', text: `OPENAI_API_KEY=${hexSandbox} IMAGINE_ID_ENABLED=true\n` },
+      { file: 'transcripts/conv-1.jsonl', text: truncOauth },
+      { file: 'transcripts/conv-2.jsonl', text: fullOauth },
+    ],
+  });
+
+  const parsed = parseRemoteTaskDiskScanOutput(stdout, {
+    nodeId: 'n2',
+    nodeName: 'node-2',
+    taskId: '2',
+    taskName: 'NoChop',
+    knownCredHashes: new Set(),
+  });
+  const rescuedSecrets = parsed.rescued.map((r) => r.secret);
+  assert.equal(rescuedSecrets.includes(longOai), true);
+  assert.equal(rescuedSecrets.some((s) => s.startsWith('sk-proj-') && s !== longOai), false, 'must not emit chopped 300-byte prefix or hex sandbox token');
+  assert.equal(rescuedSecrets.filter((s) => s.includes('claudeAiOauth')).length, 1, 'must keep only full OAuth JSON over truncated duplicate');
+  assert.ok(rescuedSecrets.some((s) => s.includes(fullRt)));
+});

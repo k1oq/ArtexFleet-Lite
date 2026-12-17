@@ -1887,11 +1887,15 @@ export function extractCredentialsAndKeys(
   reports: TaskReportRecord[] = [],
 ): AggregatedCredentialItem[] {
   const map = new Map<string, AggregatedCredentialItem>();
+  let sessionExtractHits = 0;
 
   const addEntry = (
     item: Omit<AggregatedCredentialItem, 'id' | 'sources'>,
     src: { node_id: string; node_name: string; task_id: string; task_name?: string; seq?: number },
   ) => {
+    if (item.source === 'session_extract') {
+      sessionExtractHits += 1;
+    }
     const dedupKey = `${item.source}::${item.kind}::${item.domain}::${item.username}::${item.secret}`;
     const existing = map.get(dedupKey);
     if (!existing) {
@@ -1907,35 +1911,6 @@ export function extractCredentialsAndKeys(
       }
     }
   };
-
-  // 1. Remote structured Task Credentials from ARTEX /api/tasks/{id}/credentials
-  for (const s of sessions) {
-    for (const rawCred of s.credentials || []) {
-      const domain = String(rawCred.domain || '').trim();
-      const username = String(rawCred.username || '').trim();
-      const password = String(rawCred.password || '').trim();
-      if (!domain && !username && !password) continue;
-      const rawNote = String(rawCred.note || '');
-      const taskCtx = [domain ? `domain=${domain}` : '', username ? `user=${username}` : '', rawNote]
-        .filter(Boolean)
-        .join(' · ')
-        .slice(0, 480);
-      addEntry(
-        {
-          source: 'task_credentials',
-          kind: 'account',
-          provider_group: 'other',
-          label: `${String(rawCred.source || 'agent')} 账号`,
-          domain,
-          username,
-          secret: password,
-          note: rawNote,
-          context_snippet: taskCtx,
-        },
-        { node_id: s.node_id, node_name: s.node_name, task_id: s.task_id, task_name: s.task_name },
-      );
-    }
-  }
 
   // Track Azure entries by (resource.toLowerCase(), apiKey) so different api-versions collapse cleanly into 1 row
   // while retaining the verified/best api-version (Option A: full URL + verified api-version or v1)
@@ -2933,6 +2908,121 @@ export function extractCredentialsAndKeys(
       );
     }
   };
+
+  const mapStructuredCredProvider = (rawProvider: string, rawService: string, endpointVal: string, secretVal: string): string => {
+    const combined = `${rawProvider} ${rawService}`.toLowerCase();
+    if (/azure[-_\s]*(?:claude|anthropic)/i.test(combined) || (/services\.ai\.azure\.com\/anthropic/i.test(endpointVal))) {
+      return 'azure_claude';
+    }
+    if (/azure/i.test(combined) || (endpointVal && normalizeAzureResourceUrl(endpointVal))) {
+      return 'azure';
+    }
+    if (/aws|bedrock/i.test(combined)) return 'aws';
+    if (/vertex/i.test(combined) || (/gcp/i.test(combined) && (secretVal.trim().startsWith('{') || secretVal.startsWith('AQ.Ab8')))) {
+      return 'vertex';
+    }
+    if (/anthropic|claude/i.test(combined)) return 'anthropic';
+    if (/openai/i.test(combined)) return 'openai';
+    if (/gemini|google[-_\s]*ai[-_\s]*studio/i.test(combined)) return 'gemini';
+    if (/openrouter/i.test(combined)) return 'openrouter';
+    if (/zhipu|bigmodel/i.test(combined)) return 'zhipu';
+    if (/moonshot|kimi/i.test(combined)) return 'moonshot';
+    return '';
+  };
+
+  // 1. Remote structured Task Credentials from ARTEX /api/tasks/{id}/credentials
+  for (const s of sessions) {
+    for (const rawCred of s.credentials || []) {
+      const domain = String(rawCred.domain || '').trim();
+      const endpoint = String(rawCred.endpoint || '').trim();
+      const service = String(rawCred.service || '').trim();
+      const provider = String(rawCred.provider || '').trim();
+      const statusField = String(rawCred.status || '').trim();
+      const username = String(rawCred.username || '').trim();
+      const secretVal = String(rawCred.secret || rawCred.password || '').trim();
+      if (!domain && !endpoint && !username && !secretVal) continue;
+
+      const rawNote = String(rawCred.note || '');
+      const rawNoteOnly = String(rawCred.raw_note || '').trim();
+      const credSrc = {
+        node_id: s.node_id,
+        node_name: s.node_name,
+        task_id: s.task_id,
+        task_name: s.task_name,
+      };
+      const extractNote = '从任务结构化凭据自动提取';
+
+      const mappedProvider = mapStructuredCredProvider(provider, service, endpoint || domain, secretVal);
+      const effectiveEndpoint = endpoint || (/^https?:\/\//i.test(domain) ? domain : '');
+      const syntheticParts: string[] = [];
+      if (mappedProvider && (secretVal !== '' || Boolean(rawCred.service_account_json))) {
+        const credObj: Record<string, unknown> = {
+          provider: mappedProvider,
+          ...(effectiveEndpoint ? { endpoint: effectiveEndpoint } : {}),
+          ...(statusField ? { status: statusField } : {}),
+          summary: rawNoteOnly || rawNote || service || mappedProvider,
+        };
+        if (/^(?:AKIA|ASIA)[0-9A-Z]{16}$/.test(username) && secretVal) {
+          credObj.api_key = username;
+          credObj.secret_key = secretVal;
+        } else if (secretVal) {
+          credObj.api_key = secretVal;
+        }
+        if (mappedProvider === 'vertex' && (rawCred.service_account_json || secretVal.trim().startsWith('{'))) {
+          credObj.service_account_json = rawCred.service_account_json || secretVal;
+        }
+        const regionMatch = AWS_REGION_RE.exec(`${rawNote} ${effectiveEndpoint}`);
+        if (regionMatch?.[1]) {
+          credObj.region = regionMatch[1];
+        }
+        const verMatch = /(202\d-\d{2}-\d{2}(?:-preview)?)/.exec(`${rawNote} ${effectiveEndpoint}`);
+        if (verMatch?.[1]) {
+          credObj.api_version = verMatch[1];
+        }
+        syntheticParts.push('```artex-creds\n' + JSON.stringify([credObj]) + '\n```');
+      }
+
+      const plainLines = [
+        service ? `service=${service}` : '',
+        provider ? `provider=${provider}` : '',
+        effectiveEndpoint ? `endpoint=${effectiveEndpoint}` : '',
+        domain && domain !== effectiveEndpoint ? `domain=${domain}` : '',
+        username ? `username=${username}` : '',
+        secretVal ? `secret=${secretVal}` : '',
+        statusField ? `status=${statusField}` : '',
+        rawNote ? `note=${rawNote}` : '',
+      ].filter(Boolean);
+      if (plainLines.length > 0) {
+        syntheticParts.push(plainLines.join('\n'));
+      }
+
+      const beforeHits = sessionExtractHits;
+      if (syntheticParts.length > 0) {
+        scanTextForSecrets(syntheticParts.join('\n'), credSrc, extractNote);
+      }
+
+      if (sessionExtractHits === beforeHits) {
+        const taskCtx = [domain ? `domain=${domain}` : '', username ? `user=${username}` : '', rawNote]
+          .filter(Boolean)
+          .join(' · ')
+          .slice(0, 480);
+        addEntry(
+          {
+            source: 'task_credentials',
+            kind: 'account',
+            provider_group: 'other',
+            label: `${String(rawCred.source || 'agent')} 账号`,
+            domain,
+            username,
+            secret: secretVal,
+            note: rawNote,
+            context_snippet: taskCtx,
+          },
+          credSrc,
+        );
+      }
+    }
+  }
 
   // 2. Regex-extracted API Keys / Tokens from captured transcripts (main + planner + worker intents)
   for (const a of activities) {

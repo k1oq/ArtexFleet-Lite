@@ -35,7 +35,7 @@ const CATEGORY_LABELS: Record<FleetLogCategory, string> = {
   intercept: '拦截审批',
   sync: '巡检同步',
   node: '节点管理',
-  recon: '资产档案',
+  kb: '实战知识库',
   system: '系统设置',
 };
 

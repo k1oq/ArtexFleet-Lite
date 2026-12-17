@@ -45,6 +45,7 @@ export interface TargetedCredentialClassifyResult {
   processed: number;
   classified: number;
   probed: number;
+  archived: number;
   tier_counts: Record<CredentialAiTier, number>;
   results: Array<{
     cred_key_hash: string;
@@ -56,6 +57,17 @@ export interface TargetedCredentialClassifyResult {
 }
 
 const VALID_TIERS = new Set<CredentialAiTier>(['paid', 'free', 'invalid', 'mock', 'unverified']);
+
+export function isSlackTokenCredential(item: {
+  kind?: string;
+  secret?: string;
+  ai_tag?: { sub_provider?: string } | null;
+}): boolean {
+  if (item.kind === 'slack_token') return true;
+  if (item.ai_tag?.sub_provider === 'Slack') return true;
+  const sec = String(item.secret || '').trim();
+  return /^xox[baprs]-[A-Za-z0-9-]{16,}$/i.test(sec);
+}
 
 function buildSecretShapeHint(secret: string): string {
   const s = (secret || '').trim();
@@ -230,8 +242,15 @@ export class CredentialClassifierManager {
   private lastRunAt = '';
   private lastError = '';
   private preferredEndpointId = '';
-  private activePromise: Promise<{ processed: number; classified: number; probed: number }> | null = null;
+  private activePromise: Promise<{ processed: number; classified: number; probed: number; archived: number }> | null = null;
+  private activeBatchKeyHashes = new Set<string>();
+  private keyProbeSeqCounter = 0;
+  private readonly keyProbeLatestSeq = new Map<string, number>();
+  private readonly restoredAtMs = new Map<string, number>();
+  private bulkRestoredAtMs = 0;
+  private onInvalidArchivedHook?: (keyHash: string, item: AggregatedCredentialItem) => void;
   private readonly activeProbeFn: CredentialProbeFn | null;
+  private readonly accountProbeFn: CredentialProbeFn | null;
   private readonly autoRetryCooldown = new Map<string, number>();
   private readonly sameOriginJitterRangeMs: [number, number];
   private readonly egressRouter: ProbeEgressRouter | null;
@@ -251,11 +270,13 @@ export class CredentialClassifierManager {
       egressProxyBridge?: EgressProxyBridge | null;
       probeServiceUrl?: string;
       probeServiceToken?: string;
+      accountProbeFn?: CredentialProbeFn | null;
     },
   ) {
-    // Production default (no custom llmChat mock injected) enables live active probing out of the box;
-    // unit tests passing only llmChat stay offline unless they also inject probeFn.
+    // Production default enables live active probing for API credentials;
+    // OAuth account-pool items stay manual-only (never auto-probed) unless explicitly injected in tests.
     this.activeProbeFn = probeFn !== undefined ? probeFn : llmChat ? null : probeCredentialLive;
+    this.accountProbeFn = opts?.accountProbeFn ?? null;
     this.sameOriginJitterRangeMs = opts?.sameOriginJitterRangeMs ?? (probeFn !== undefined ? [0, 0] : [200, 450]);
     this.egressRouter = opts?.egressRouter ?? null;
     this.egressProxyBridge = opts?.egressProxyBridge ?? null;
@@ -331,7 +352,9 @@ export class CredentialClassifierManager {
   }
 
   hasLlmConfigured(): boolean {
-    return Boolean(this.llmChat || this.resolveLlmEndpoint());
+    // Production credential verification uses direct HTTP probing + deterministic rules only;
+    // external LLM semantic guessing is disabled unless a test injects llmChat explicitly.
+    return Boolean(this.llmChat);
   }
 
   hasActiveProber(): boolean {
@@ -339,7 +362,6 @@ export class CredentialClassifierManager {
   }
 
   canProcess(mode: CredentialClassifyMode = 'all'): boolean {
-    if (mode === 'probe_only') return this.hasActiveProber();
     if (mode === 'ai_only') return this.hasLlmConfigured();
     return this.hasActiveProber() || this.hasLlmConfigured();
   }
@@ -356,12 +378,28 @@ export class CredentialClassifierManager {
     mode: CredentialClassifyMode = 'all',
     skipProvidersSet?: ReadonlySet<string>,
   ): boolean {
+    if (isSlackTokenCredential(item)) {
+      return false;
+    }
     if (isDeterministicMockCredential(item.secret)) {
       return existing?.tier !== 'mock';
     }
     if (isAccountPoolCredential(item)) {
-      // Account-pool OAuth credentials are NEVER auto-probed externally (prevents RT rotation invalidation).
-      // Only enqueue once when untagged to record 0-network static metadata.
+      if (existing?.model_used === 'manual:user') {
+        return false;
+      }
+      if (mode !== 'ai_only' && this.accountProbeFn) {
+        if (force) return true;
+        if (!existing) return true;
+        if (
+          existing.tier === 'unverified' &&
+          existing.model_used !== 'probe:account_live' &&
+          existing.model_used !== 'probe:account_skipped'
+        ) {
+          return true;
+        }
+        return false;
+      }
       return !existing;
     }
     const effectiveSkipSet = skipProvidersSet ?? new Set(this.db.getCredentialProbeSkipProviders());
@@ -377,11 +415,16 @@ export class CredentialClassifierManager {
     // (or if previously bypassed by zero-touch policy and now unchecked),
     // or if richer session context arrived later.
     if (existing.tier === 'unverified') {
+      const zeroCostOnly = this.db.getCredentialProbeZeroCostOnly();
       if (
         mode !== 'ai_only' &&
         this.activeProbeFn &&
         isProbeableCredential(item) &&
-        (!existing.model_used?.startsWith('probe:') || existing.model_used === 'probe:bypass_stealth')
+        ((!existing.model_used?.startsWith('probe:') &&
+          !existing.model_used?.startsWith('ai:') &&
+          existing.model_used !== 'rule:static') ||
+          existing.model_used === 'probe:bypass_stealth' ||
+          (!zeroCostOnly && existing.model_used === 'probe:zero_cost'))
       ) {
         return true;
       }
@@ -477,6 +520,7 @@ export class CredentialClassifierManager {
       pending_unclassified: pendingCount,
       deferred_running_count: deferredRunningCount,
       auto_enabled: this.db.getCredentialAiAutoEnabled(),
+      auto_archive_invalid: this.db.getCredentialAutoArchiveInvalid(),
       auto_probe_timing: autoProbeTiming,
       zero_cost_only: this.db.getCredentialProbeZeroCostOnly(),
       distributed_egress: distributedEgress,
@@ -520,6 +564,106 @@ export class CredentialClassifierManager {
     void this.classifyCredentials(eligible, { force: false, mode: 'all', applySkipProviders: true }).catch(() => {});
   }
 
+  setOnInvalidArchivedHook(fn?: (keyHash: string, item: AggregatedCredentialItem) => void): void {
+    this.onInvalidArchivedHook = fn;
+  }
+
+  markCredentialsRestored(hashes: Iterable<string>): void {
+    const now = Date.now();
+    for (const h of hashes) {
+      if (h) this.restoredAtMs.set(h, now);
+    }
+  }
+
+  markAllCredentialsRestored(): void {
+    this.bulkRestoredAtMs = Date.now();
+  }
+
+  private static readonly CORE_PRESERVE_ARCHIVE_KINDS = new Set<string>([
+    'openai_key',
+    'anthropic_key',
+    'gemini_key',
+    'azure_openai_key',
+    'azure_claude_key',
+    'aws_ak',
+    'aws_bedrock_key',
+    'vertex_sa_json',
+    'vertex_api_key',
+    'openrouter_key',
+  ]);
+
+  private shouldPurgeInvalidToTombstone(item: AggregatedCredentialItem, rec: CredentialAiTagRecord): boolean {
+    if (CredentialClassifierManager.CORE_PRESERVE_ARCHIVE_KINDS.has(item.kind || '')) {
+      return false;
+    }
+    const summary = String(rec.summary || '');
+    return (
+      summary.includes('实测域名不存在(DNS无效)') ||
+      summary.includes('实测端口拒绝连接(已下线)') ||
+      summary.includes('实测405非标准对话接口') ||
+      summary.includes('实测404无对话接口')
+    );
+  }
+
+  private archiveIfInvalid(
+    item: AggregatedCredentialItem,
+    rec: CredentialAiTagRecord,
+    enabled: boolean,
+    probeStartedMs?: number,
+  ): boolean {
+    if (!enabled || rec.tier !== 'invalid') return false;
+    const keyHash = rec.cred_key_hash || computeCredentialTagKey(item);
+    if (probeStartedMs !== undefined) {
+      if (this.bulkRestoredAtMs >= probeStartedMs) {
+        return false;
+      }
+      const restoredAt = this.restoredAtMs.get(keyHash);
+      if (restoredAt !== undefined && restoredAt >= probeStartedMs) {
+        return false;
+      }
+      try {
+        const manualAt = this.db.getManualCredentialCreatedAt(keyHash);
+        if (manualAt) {
+          const manualMs = Date.parse(manualAt);
+          if (Number.isFinite(manualMs) && manualMs >= probeStartedMs) {
+            return false;
+          }
+        }
+      } catch {
+        // ignore db read errors
+      }
+    }
+    const purgeOnly = this.shouldPurgeInvalidToTombstone(item, rec);
+    try {
+      const archived = this.db.dismissCredentials(
+        [
+          {
+            ...item,
+            ai_tag: {
+              tier: rec.tier,
+              sub_provider: rec.sub_provider,
+              base_url: rec.base_url,
+              summary: rec.summary,
+              model_used: rec.model_used,
+              updated_at: rec.updated_at,
+            },
+          },
+        ],
+        { purgeOnly },
+      );
+      if (archived > 0 && this.onInvalidArchivedHook) {
+        try {
+          this.onInvalidArchivedHook(keyHash, item);
+        } catch {
+          // non-fatal hook failure
+        }
+      }
+      return archived > 0;
+    } catch {
+      return false;
+    }
+  }
+
   async classifyCredentials(
     items: AggregatedCredentialItem[],
     opts?: {
@@ -530,10 +674,19 @@ export class CredentialClassifierManager {
       deepAudit?: boolean;
       skipPaid?: boolean;
       applySkipProviders?: boolean;
+      autoArchiveInvalid?: boolean;
     },
-  ): Promise<{ processed: number; classified: number; probed: number }> {
+  ): Promise<{ processed: number; classified: number; probed: number; archived: number }> {
     if (this.activePromise) {
-      return this.activePromise;
+      const incomingHashes = items
+        .filter((c) => !isSlackTokenCredential(c))
+        .map((c) => computeCredentialTagKey(c));
+      const hasUnseenKeys = incomingHashes.some((h) => !this.activeBatchKeyHashes.has(h));
+      if (!hasUnseenKeys) {
+        return this.activePromise;
+      }
+      await this.activePromise.catch(() => undefined);
+      return this.classifyCredentials(items, opts);
     }
     const force = Boolean(opts?.force);
     if (force) {
@@ -544,6 +697,10 @@ export class CredentialClassifierManager {
       opts?.zeroCostOnly !== undefined ? Boolean(opts.zeroCostOnly) : this.db.getCredentialProbeZeroCostOnly();
     const skipPaid = Boolean(opts?.skipPaid);
     const applySkipProviders = opts?.applySkipProviders !== false;
+    const autoArchiveInvalid =
+      opts?.autoArchiveInvalid !== undefined
+        ? Boolean(opts.autoArchiveInvalid)
+        : this.db.getCredentialAutoArchiveInvalid();
     const skipProvidersSet = applySkipProviders ? new Set(this.db.getCredentialProbeSkipProviders()) : new Set<string>();
     const tagMap = this.db.getCredentialAiTagsMap();
     const candidates = items.filter((c) => {
@@ -554,10 +711,10 @@ export class CredentialClassifierManager {
       return this.needsClassification(c, existing, force, mode, skipProvidersSet);
     });
     if (candidates.length === 0) {
-      return { processed: 0, classified: 0, probed: 0 };
+      return { processed: 0, classified: 0, probed: 0, archived: 0 };
     }
 
-    const canProbe = mode !== 'ai_only' && Boolean(this.activeProbeFn);
+    const canProbe = mode !== 'ai_only' && Boolean(this.activeProbeFn || this.accountProbeFn);
     const canAi = mode !== 'probe_only' && this.hasLlmConfigured();
     if (!canProbe && !canAi) {
       this.lastError = '尚未配置可用的管理面板预设 LLM 模型';
@@ -571,8 +728,9 @@ export class CredentialClassifierManager {
     this.probed = 0;
     this.currentMode = mode;
     this.lastError = '';
+    this.activeBatchKeyHashes = new Set(candidates.map((c) => computeCredentialTagKey(c)));
 
-    let runPromise: Promise<{ processed: number; classified: number; probed: number }>;
+    let runPromise: Promise<{ processed: number; classified: number; probed: number; archived: number }>;
     runPromise = (async () => {
       try {
         const res = await this.runClassificationPipeline(candidates, {
@@ -583,6 +741,7 @@ export class CredentialClassifierManager {
           trackGlobalProgress: true,
           applySkipProviders,
           skipProvidersSet,
+          autoArchiveInvalid,
         });
         this.lastRunAt = new Date().toISOString();
         return res;
@@ -594,6 +753,7 @@ export class CredentialClassifierManager {
       this.running = false;
       if (this.activePromise === runPromise) {
         this.activePromise = null;
+        this.activeBatchKeyHashes.clear();
       }
     });
 
@@ -609,12 +769,17 @@ export class CredentialClassifierManager {
       mode?: CredentialClassifyMode;
       zeroCostOnly?: boolean;
       deepAudit?: boolean;
+      autoArchiveInvalid?: boolean;
     },
   ): Promise<TargetedCredentialClassifyResult> {
     const force = opts?.force !== false;
     const mode: CredentialClassifyMode = opts?.mode || 'all';
     const zeroCostOnly =
       opts?.zeroCostOnly !== undefined ? Boolean(opts.zeroCostOnly) : this.db.getCredentialProbeZeroCostOnly();
+    const autoArchiveInvalid =
+      opts?.autoArchiveInvalid !== undefined
+        ? Boolean(opts.autoArchiveInvalid)
+        : this.db.getCredentialAutoArchiveInvalid();
     if (force) {
       for (const item of items) {
         const keyPrefix = `${computeCredentialTagKey(item)}:`;
@@ -642,12 +807,13 @@ export class CredentialClassifierManager {
         processed: 0,
         classified: 0,
         probed: 0,
+        archived: 0,
         tier_counts: emptyCounts,
         results: [],
       };
     }
 
-    const canProbe = mode !== 'ai_only' && Boolean(this.activeProbeFn);
+    const canProbe = mode !== 'ai_only' && Boolean(this.activeProbeFn || this.accountProbeFn);
     const canAi = mode !== 'probe_only' && this.hasLlmConfigured();
     if (!canProbe && !canAi) {
       throw new Error('尚未配置可用的管理面板预设 LLM 模型');
@@ -660,6 +826,7 @@ export class CredentialClassifierManager {
       modelOverride: opts?.modelOverride,
       trackGlobalProgress: false,
       applySkipProviders: false,
+      autoArchiveInvalid,
     });
 
     const finalTagMap = this.db.getCredentialAiTagsMap();
@@ -688,6 +855,7 @@ export class CredentialClassifierManager {
       processed: stats.processed,
       classified: stats.classified,
       probed: stats.probed,
+      archived: stats.archived,
       tier_counts: tierCounts,
       results,
     };
@@ -703,13 +871,16 @@ export class CredentialClassifierManager {
       trackGlobalProgress: boolean;
       applySkipProviders?: boolean;
       skipProvidersSet?: ReadonlySet<string>;
+      autoArchiveInvalid?: boolean;
     },
-  ): Promise<{ processed: number; classified: number; probed: number }> {
+  ): Promise<{ processed: number; classified: number; probed: number; archived: number }> {
     const { mode, zeroCostOnly, deepAudit, modelOverride, trackGlobalProgress } = opts;
+    const autoArchiveInvalid = opts.autoArchiveInvalid !== false;
     const skipSet = opts.applySkipProviders
       ? opts.skipProvidersSet ?? new Set(this.db.getCredentialProbeSkipProviders())
       : null;
     const canProbe = mode !== 'ai_only' && Boolean(this.activeProbeFn);
+    const canProbeAccounts = mode !== 'ai_only' && Boolean(this.accountProbeFn);
     const canAi = mode !== 'probe_only' && this.hasLlmConfigured();
     const ep = canAi ? this.resolveLlmEndpoint(modelOverride) : null;
     const modelName = ep?.model || modelOverride || 'fleet-llm';
@@ -725,16 +896,23 @@ export class CredentialClassifierManager {
     let localProcessed = 0;
     let localClassified = 0;
     let localProbed = 0;
+    let localArchived = 0;
 
     const ts = new Date().toISOString();
+    const pipelineStartedMs = Date.now();
     const immediateRecords: CredentialAiTagRecord[] = [];
     const probeQueue: AggregatedCredentialItem[] = [];
+    const accountQueue: AggregatedCredentialItem[] = [];
     const llmQueue: AggregatedCredentialItem[] = [];
+    const deterministicRelays: Array<{ item: AggregatedCredentialItem; baseUrl: string }> = [];
     const probeAttemptedKeys = new Set<string>();
     const officialRejectedSkKeys = new Set<string>();
 
     for (const item of candidates) {
-      if (isDeterministicMockCredential(item.secret)) {
+      if (isSlackTokenCredential(item)) {
+        localProcessed += 1;
+        if (trackGlobalProgress) this.processed += 1;
+      } else if (isDeterministicMockCredential(item.secret)) {
         immediateRecords.push({
           cred_key_hash: computeCredentialTagKey(item),
           tier: 'mock',
@@ -748,27 +926,42 @@ export class CredentialClassifierManager {
       } else if (isAccountPoolCredential(item)) {
         const keyHash = computeCredentialTagKey(item);
         const existingTag = tagMap.get(keyHash);
-        const staticMeta = buildAccountStaticTagMeta(item);
         const keepManual = existingTag?.model_used === 'manual:user';
-        immediateRecords.push({
-          cred_key_hash: keyHash,
-          tier: keepManual
-            ? existingTag.tier
-            : existingTag?.tier && existingTag.tier !== 'unverified'
-              ? existingTag.tier
-              : 'unverified',
-          sub_provider: staticMeta.sub_provider,
-          base_url: staticMeta.base_url || existingTag?.base_url || '',
-          summary: keepManual && existingTag?.summary ? existingTag.summary : staticMeta.summary,
-          context_hash: this.computeContextHash(item),
-          model_used: keepManual ? 'manual:user' : 'probe:account_manual_only',
-          updated_at: ts,
-        });
+        if (keepManual) {
+          const staticMeta = buildAccountStaticTagMeta(item);
+          immediateRecords.push({
+            cred_key_hash: keyHash,
+            tier: existingTag.tier,
+            sub_provider: staticMeta.sub_provider,
+            base_url: staticMeta.base_url || existingTag.base_url || '',
+            summary: existingTag.summary || staticMeta.summary,
+            context_hash: this.computeContextHash(item),
+            model_used: 'manual:user',
+            updated_at: ts,
+          });
+        } else if (canProbeAccounts) {
+          accountQueue.push(item);
+        } else {
+          const staticMeta = buildAccountStaticTagMeta(item);
+          immediateRecords.push({
+            cred_key_hash: keyHash,
+            tier:
+              existingTag?.tier && existingTag.tier !== 'unverified'
+                ? existingTag.tier
+                : 'unverified',
+            sub_provider: staticMeta.sub_provider,
+            base_url: staticMeta.base_url || existingTag?.base_url || '',
+            summary: staticMeta.summary,
+            context_hash: this.computeContextHash(item),
+            model_used: 'probe:account_manual_only',
+            updated_at: ts,
+          });
+        }
       } else {
         const bypassKey = skipSet && mode !== 'ai_only' ? resolveCredentialProviderBypassKey(item) : null;
         if (bypassKey && skipSet!.has(bypassKey)) {
           const staticRes = validateBypassedCredentialStatically(item, bypassKey);
-          immediateRecords.push({
+          const staticRec: CredentialAiTagRecord = {
             cred_key_hash: computeCredentialTagKey(item),
             tier: staticRes.tier,
             sub_provider: staticRes.sub_provider || defaultSubProvider(item),
@@ -777,14 +970,28 @@ export class CredentialClassifierManager {
             context_hash: this.computeContextHash(item),
             model_used: staticRes.model_used,
             updated_at: ts,
-          });
+          };
+          immediateRecords.push(staticRec);
+          if (this.archiveIfInvalid(item, staticRec, autoArchiveInvalid, pipelineStartedMs)) {
+            localArchived += 1;
+          }
         } else if (canProbe && isProbeableCredential(item)) {
           probeQueue.push(item);
         } else if (canAi) {
           llmQueue.push(item);
         } else {
-          localProcessed += 1;
-          if (trackGlobalProgress) this.processed += 1;
+          const keyHash = computeCredentialTagKey(item);
+          const existingTag = tagMap.get(keyHash);
+          immediateRecords.push({
+            cred_key_hash: keyHash,
+            tier: existingTag?.tier || 'unverified',
+            sub_provider: existingTag?.sub_provider || defaultSubProvider(item),
+            base_url: existingTag?.base_url || extractBaseUrlDeterministic(item.context_snippet || item.note || ''),
+            summary: existingTag?.summary || '非HTTP测活类型·待人工核验',
+            context_hash: this.computeContextHash(item),
+            model_used: 'rule:static',
+            updated_at: ts,
+          });
         }
       }
     }
@@ -810,7 +1017,15 @@ export class CredentialClassifierManager {
         keyHash: string,
         existingTag: CredentialAiTagRecord | undefined,
         probeRes: CredentialProbeResult | null,
+        probeSeq?: number,
+        probeStartedMs?: number,
       ) => {
+        if (probeSeq !== undefined && (this.keyProbeLatestSeq.get(keyHash) ?? 0) > probeSeq) {
+          // A newer concurrent probe for the same credential already started; drop this stale write.
+          localProcessed += 1;
+          if (trackGlobalProgress) this.processed += 1;
+          return;
+        }
         if (probeRes?.probed) {
           const rec: CredentialAiTagRecord = {
             cred_key_hash: keyHash,
@@ -832,6 +1047,9 @@ export class CredentialClassifierManager {
             updated_at: new Date().toISOString(),
           };
           this.db.upsertCredentialAiTags([rec]);
+          if (this.archiveIfInvalid(item, rec, autoArchiveInvalid, probeStartedMs)) {
+            localArchived += 1;
+          }
           localProcessed += 1;
           localClassified += 1;
           localProbed += 1;
@@ -849,24 +1067,38 @@ export class CredentialClassifierManager {
         if (canAi) {
           llmQueue.push(item);
         } else {
+          const detectedBaseUrl =
+            (existingTag?.base_url || '').trim() ||
+            extractBaseUrlDeterministic(item.context_snippet || item.note || '');
+          if (
+            item.kind === 'generic_sk' &&
+            detectedBaseUrl &&
+            detectedBaseUrl !== (existingTag?.base_url || '').trim() &&
+            isSafePublicProbeUrl(detectedBaseUrl)
+          ) {
+            deterministicRelays.push({ item, baseUrl: detectedBaseUrl });
+            return;
+          }
           const isOrphanSk =
-            item.kind === 'generic_sk' && officialRejectedSkKeys.has(keyHash) && !(existingTag?.base_url || '').trim();
-          this.db.upsertCredentialAiTags([
-            {
-              cred_key_hash: keyHash,
-              tier: isOrphanSk ? 'invalid' : existingTag?.tier || 'unverified',
-              sub_provider: existingTag?.sub_provider || defaultSubProvider(item),
-              base_url: existingTag?.base_url || '',
-              summary: (isOrphanSk ? '官网全401且无中转URL不可用' : existingTag?.summary || '暂无法主动探活·待核验').slice(0, 52),
-              context_hash: this.computeContextHash(item),
-              models_sample: existingTag?.models_sample,
-              rate_limit_tpm: existingTag?.rate_limit_tpm,
-              rate_limit_rpm: existingTag?.rate_limit_rpm,
-              credits_bonus_status: existingTag?.credits_bonus_status,
-              model_used: isOrphanSk ? 'probe:no_url' : 'probe:skipped',
-              updated_at: new Date().toISOString(),
-            },
-          ]);
+            item.kind === 'generic_sk' && officialRejectedSkKeys.has(keyHash) && !detectedBaseUrl;
+          const fallbackRec: CredentialAiTagRecord = {
+            cred_key_hash: keyHash,
+            tier: isOrphanSk ? 'invalid' : existingTag?.tier || 'unverified',
+            sub_provider: existingTag?.sub_provider || defaultSubProvider(item),
+            base_url: detectedBaseUrl,
+            summary: (isOrphanSk ? '官网全401且无中转URL不可用' : existingTag?.summary || '暂无法主动探活·待核验').slice(0, 52),
+            context_hash: this.computeContextHash(item),
+            models_sample: existingTag?.models_sample,
+            rate_limit_tpm: existingTag?.rate_limit_tpm,
+            rate_limit_rpm: existingTag?.rate_limit_rpm,
+            credits_bonus_status: existingTag?.credits_bonus_status,
+            model_used: isOrphanSk ? 'probe:no_url' : 'probe:skipped',
+            updated_at: new Date().toISOString(),
+          };
+          this.db.upsertCredentialAiTags([fallbackRec]);
+          if (isOrphanSk && this.archiveIfInvalid(item, fallbackRec, autoArchiveInvalid, probeStartedMs)) {
+            localArchived += 1;
+          }
           localProcessed += 1;
           if (trackGlobalProgress) this.processed += 1;
         }
@@ -891,9 +1123,14 @@ export class CredentialClassifierManager {
             fallbackPending.push(...chunk);
             continue;
           }
+          const chunkStartedMs = Date.now();
+          const chunkSeqs: number[] = [];
           const batchPayload = chunk.map((item) => {
             const keyHash = computeCredentialTagKey(item);
             const existingTag = tagMap.get(keyHash);
+            const seq = ++this.keyProbeSeqCounter;
+            this.keyProbeLatestSeq.set(keyHash, seq);
+            chunkSeqs.push(seq);
             const { originKey } = getCredentialProbeOriginKey(item, existingTag?.base_url);
             return {
               item,
@@ -915,7 +1152,7 @@ export class CredentialClassifierManager {
               const item = chunk[i];
               const keyHash = computeCredentialTagKey(item);
               const existingTag = tagMap.get(keyHash);
-              applyProbeOutcome(item, keyHash, existingTag, remoteResults[i] ?? null);
+              applyProbeOutcome(item, keyHash, existingTag, remoteResults[i] ?? null, chunkSeqs[i], chunkStartedMs);
             }
           } catch (err) {
             remoteFailed = true;
@@ -987,6 +1224,9 @@ export class CredentialClassifierManager {
             if (!item) break;
             const keyHash = computeCredentialTagKey(item);
             const existingTag = tagMap.get(keyHash);
+            const probeSeq = ++this.keyProbeSeqCounter;
+            this.keyProbeLatestSeq.set(keyHash, probeSeq);
+            const probeStartedMs = Date.now();
             const { originKey, host } = getCredentialProbeOriginKey(item, existingTag?.base_url);
             let probeRes: CredentialProbeResult | null = null;
             try {
@@ -1004,11 +1244,185 @@ export class CredentialClassifierManager {
             } catch {
               // Non-fatal probe error: fall through to AI context classification if available
             }
-            applyProbeOutcome(item, keyHash, existingTag, probeRes);
+            applyProbeOutcome(item, keyHash, existingTag, probeRes, probeSeq, probeStartedMs);
           }
         });
         await Promise.all(probeWorkers);
       }
+
+      // Phase 1a-relay: Zero-cost deterministic regex relay URL follow-up (replaces external LLM URL guessing)
+      if (deterministicRelays.length > 0) {
+        for (const { item, baseUrl } of deterministicRelays) {
+          const relayKeyHash = computeCredentialTagKey(item);
+          const relayExistingTag = tagMap.get(relayKeyHash);
+          const relaySeq = ++this.keyProbeSeqCounter;
+          this.keyProbeLatestSeq.set(relayKeyHash, relaySeq);
+          const relayStartedMs = Date.now();
+          let relayProbe: CredentialProbeResult | null = null;
+          try {
+            const relayOrigin = getCredentialProbeOriginKey(item, baseUrl).originKey || relayKeyHash;
+            const relayHttpRequest = resolveHttpRequest(relayOrigin);
+            relayProbe = await this.activeProbeFn(item, {
+              zeroCostOnly,
+              deepAudit,
+              existingBaseUrl: baseUrl,
+              batchContext,
+              targetModels,
+              ...(relayHttpRequest ? { httpRequest: relayHttpRequest } : {}),
+            });
+          } catch {
+            relayProbe = null;
+          }
+          if ((this.keyProbeLatestSeq.get(relayKeyHash) ?? 0) > relaySeq) {
+            localProcessed += 1;
+            if (trackGlobalProgress) this.processed += 1;
+            continue;
+          }
+          if (relayProbe?.probed) {
+            const relayRec: CredentialAiTagRecord = {
+              cred_key_hash: relayKeyHash,
+              tier: relayProbe.tier,
+              sub_provider: relayProbe.sub_provider || defaultSubProvider(item),
+              base_url: relayProbe.base_url || baseUrl,
+              summary: relayProbe.summary.slice(0, 72),
+              context_hash: this.computeContextHash(item),
+              model_used: relayProbe.probe_mode === 'zero_cost' ? 'probe:zero_cost' : 'probe:deep',
+              models_sample:
+                relayProbe.models_sample && relayProbe.models_sample.length > 0
+                  ? relayProbe.models_sample
+                  : relayExistingTag?.models_sample,
+              rate_limit_tpm: relayProbe.rate_limit_tpm ?? relayExistingTag?.rate_limit_tpm,
+              rate_limit_rpm: relayProbe.rate_limit_rpm ?? relayExistingTag?.rate_limit_rpm,
+              credits_bonus_status: relayProbe.credits_bonus_status ?? relayExistingTag?.credits_bonus_status,
+              updated_at: new Date().toISOString(),
+            };
+            this.db.upsertCredentialAiTags([relayRec]);
+            if (this.archiveIfInvalid(item, relayRec, autoArchiveInvalid, relayStartedMs)) {
+              localArchived += 1;
+            }
+            localProbed += 1;
+            localClassified += 1;
+            if (trackGlobalProgress) {
+              this.probed += 1;
+              this.classified += 1;
+            }
+          } else {
+            this.db.upsertCredentialAiTags([
+              {
+                cred_key_hash: relayKeyHash,
+                tier: relayExistingTag?.tier || 'unverified',
+                sub_provider: relayExistingTag?.sub_provider || defaultSubProvider(item),
+                base_url: baseUrl,
+                summary: (relayExistingTag?.summary || '中转地址暂无法连通·待核验').slice(0, 52),
+                context_hash: this.computeContextHash(item),
+                model_used: 'probe:skipped',
+                updated_at: new Date().toISOString(),
+              },
+            ]);
+          }
+          localProcessed += 1;
+          if (trackGlobalProgress) this.processed += 1;
+        }
+      }
+    }
+
+    // Phase 1b: Active Live Probing for OAuth / Subscription Accounts (rotates & saves fresh RT, auto-archives invalid)
+    if (canProbeAccounts && this.accountProbeFn && accountQueue.length > 0) {
+      let acctCursor = 0;
+      const acctWorkersCount = Math.min(3, accountQueue.length);
+      const acctWorkers = Array.from({ length: acctWorkersCount }, async () => {
+        while (acctCursor < accountQueue.length) {
+          const idx = acctCursor++;
+          const item = accountQueue[idx];
+          if (!item) break;
+          const curHash = computeCredentialTagKey(item);
+          const existingTag = tagMap.get(curHash);
+          const acctStartedMs = Date.now();
+          try {
+            const httpRequest = resolveHttpRequest(curHash);
+            const probeRes = await this.accountProbeFn!(item, {
+              zeroCostOnly: true,
+              timeoutMs: 20_000,
+              ...(httpRequest ? { httpRequest } : {}),
+            });
+
+            let effectiveHash = curHash;
+            let latestSecret = item.secret;
+            let latestUsername = item.username;
+            if (
+              probeRes.updated_secret &&
+              probeRes.updated_secret.trim() &&
+              probeRes.updated_secret.trim() !== item.secret.trim()
+            ) {
+              const ov = this.db.upsertAccountSecretOverride(
+                curHash,
+                probeRes.updated_secret.trim(),
+                probeRes.updated_username || item.username || '',
+              );
+              effectiveHash = ov.latestHash;
+              latestSecret = probeRes.updated_secret.trim();
+              latestUsername = probeRes.updated_username || item.username || '';
+            }
+
+            if (probeRes.probed) {
+              const rec: CredentialAiTagRecord = {
+                cred_key_hash: effectiveHash,
+                tier: probeRes.tier,
+                sub_provider: probeRes.sub_provider || defaultSubProvider(item),
+                base_url: probeRes.base_url || existingTag?.base_url || '',
+                summary: probeRes.summary.slice(0, 72),
+                context_hash: this.computeContextHash({
+                  ...item,
+                  secret: latestSecret,
+                  username: latestUsername,
+                }),
+                model_used: 'probe:account_live',
+                updated_at: new Date().toISOString(),
+              };
+              this.db.upsertCredentialAiTags([rec]);
+              if (
+                this.archiveIfInvalid(
+                  { ...item, secret: latestSecret, username: latestUsername },
+                  rec,
+                  autoArchiveInvalid,
+                  acctStartedMs,
+                )
+              ) {
+                localArchived += 1;
+              }
+              localProbed += 1;
+              localClassified += 1;
+              if (trackGlobalProgress) {
+                this.probed += 1;
+                this.classified += 1;
+              }
+            } else {
+              const staticMeta = buildAccountStaticTagMeta(item);
+              this.db.upsertCredentialAiTags([
+                {
+                  cred_key_hash: effectiveHash,
+                  tier: existingTag?.tier && existingTag.tier !== 'unverified' ? existingTag.tier : 'unverified',
+                  sub_provider: staticMeta.sub_provider,
+                  base_url: staticMeta.base_url || existingTag?.base_url || '',
+                  summary: probeRes.summary ? probeRes.summary.slice(0, 72) : staticMeta.summary,
+                  context_hash: this.computeContextHash(item),
+                  model_used: 'probe:account_skipped',
+                  updated_at: new Date().toISOString(),
+                },
+              ]);
+              localClassified += 1;
+              if (trackGlobalProgress) this.classified += 1;
+            }
+          } catch {
+            // Non-fatal network error: apply short cooldown so transient glitches don't archive or spin
+            this.autoRetryCooldown.set(`${curHash}:${this.computeContextHash(item)}`, Date.now() + 5 * 60_000);
+          } finally {
+            localProcessed += 1;
+            if (trackGlobalProgress) this.processed += 1;
+          }
+        }
+      });
+      await Promise.all(acctWorkers);
     }
 
     // Phase 2: AI Semantic Classification for non-probeable accounts / unresolved relays
@@ -1026,15 +1440,17 @@ export class CredentialClassifierManager {
           const batchIdx = cursor++;
           const batch = batches[batchIdx];
           if (!batch) break;
-          const { saved, discoveredRelays } = await this.classifySingleBatch(
+          const { saved, archivedInBatch, discoveredRelays } = await this.classifySingleBatch(
             batch,
             modelName,
             modelOverride,
             probeAttemptedKeys,
             officialRejectedSkKeys,
             trackGlobalProgress,
+            autoArchiveInvalid,
           );
           localClassified += saved;
+          localArchived += archivedInBatch;
           if (trackGlobalProgress) this.classified += saved;
           if (saved === 0) {
             const retryUntil = Date.now() + 5 * 60_000;
@@ -1048,6 +1464,7 @@ export class CredentialClassifierManager {
             for (const { item, baseUrl } of discoveredRelays) {
               try {
                 const relayKeyHash = computeCredentialTagKey(item);
+                const relayStartedMs = Date.now();
                 const relayOrigin = getCredentialProbeOriginKey(item, baseUrl).originKey || relayKeyHash;
                 const relayHttpRequest = resolveHttpRequest(relayOrigin);
                 const relayProbe = await this.activeProbeFn(item, {
@@ -1059,25 +1476,27 @@ export class CredentialClassifierManager {
                 });
                 if (relayProbe.probed) {
                   const prevRelayTag = tagMap.get(relayKeyHash);
-                  this.db.upsertCredentialAiTags([
-                    {
-                      cred_key_hash: relayKeyHash,
-                      tier: relayProbe.tier,
-                      sub_provider: relayProbe.sub_provider || defaultSubProvider(item),
-                      base_url: relayProbe.base_url || baseUrl,
-                      summary: relayProbe.summary.slice(0, 72),
-                      context_hash: this.computeContextHash(item),
-                      model_used: relayProbe.probe_mode === 'zero_cost' ? 'probe:zero_cost' : 'probe:deep',
-                      models_sample:
-                        relayProbe.models_sample && relayProbe.models_sample.length > 0
-                          ? relayProbe.models_sample
-                          : prevRelayTag?.models_sample,
-                      rate_limit_tpm: relayProbe.rate_limit_tpm ?? prevRelayTag?.rate_limit_tpm,
-                      rate_limit_rpm: relayProbe.rate_limit_rpm ?? prevRelayTag?.rate_limit_rpm,
-                      credits_bonus_status: relayProbe.credits_bonus_status ?? prevRelayTag?.credits_bonus_status,
-                      updated_at: new Date().toISOString(),
-                    },
-                  ]);
+                  const relayRec: CredentialAiTagRecord = {
+                    cred_key_hash: relayKeyHash,
+                    tier: relayProbe.tier,
+                    sub_provider: relayProbe.sub_provider || defaultSubProvider(item),
+                    base_url: relayProbe.base_url || baseUrl,
+                    summary: relayProbe.summary.slice(0, 72),
+                    context_hash: this.computeContextHash(item),
+                    model_used: relayProbe.probe_mode === 'zero_cost' ? 'probe:zero_cost' : 'probe:deep',
+                    models_sample:
+                      relayProbe.models_sample && relayProbe.models_sample.length > 0
+                        ? relayProbe.models_sample
+                        : prevRelayTag?.models_sample,
+                    rate_limit_tpm: relayProbe.rate_limit_tpm ?? prevRelayTag?.rate_limit_tpm,
+                    rate_limit_rpm: relayProbe.rate_limit_rpm ?? prevRelayTag?.rate_limit_rpm,
+                    credits_bonus_status: relayProbe.credits_bonus_status ?? prevRelayTag?.credits_bonus_status,
+                    updated_at: new Date().toISOString(),
+                  };
+                  this.db.upsertCredentialAiTags([relayRec]);
+                  if (this.archiveIfInvalid(item, relayRec, autoArchiveInvalid, relayStartedMs)) {
+                    localArchived += 1;
+                  }
                   localProbed += 1;
                   if (trackGlobalProgress) this.probed += 1;
                 }
@@ -1094,7 +1513,7 @@ export class CredentialClassifierManager {
       await Promise.all(workers);
     }
 
-    return { processed: localProcessed, classified: localClassified, probed: localProbed };
+    return { processed: localProcessed, classified: localClassified, probed: localProbed, archived: localArchived };
   }
 
   private async classifySingleBatch(
@@ -1104,7 +1523,8 @@ export class CredentialClassifierManager {
     probeAttemptedKeys?: Set<string>,
     officialRejectedSkKeys?: Set<string>,
     trackGlobalError = true,
-  ): Promise<{ saved: number; discoveredRelays: Array<{ item: AggregatedCredentialItem; baseUrl: string }> }> {
+    autoArchiveInvalid = true,
+  ): Promise<{ saved: number; archivedInBatch: number; discoveredRelays: Array<{ item: AggregatedCredentialItem; baseUrl: string }> }> {
     const promptItems = batch.map((c, idx) => ({
       idx,
       kind: c.kind,
@@ -1127,7 +1547,7 @@ export class CredentialClassifierManager {
       if (!rawReply && trackGlobalError && !this.lastError) {
         this.lastError = '模型调用未返回有效内容';
       }
-      return { saved: 0, discoveredRelays: [] };
+      return { saved: 0, archivedInBatch: 0, discoveredRelays: [] };
     }
 
     const byIdx = new Map<number, Record<string, unknown>>();
@@ -1219,7 +1639,22 @@ export class CredentialClassifierManager {
       });
     });
 
-    return { saved: this.db.upsertCredentialAiTags(toSave), discoveredRelays };
+    const batchStartedMs = Date.now();
+    const savedCount = this.db.upsertCredentialAiTags(toSave);
+    let archivedInBatch = 0;
+    if (autoArchiveInvalid) {
+      for (let idx = 0; idx < batch.length; idx++) {
+        const rec = toSave[idx];
+        const item = batch[idx];
+        // Only deterministic probe-verified orphan invalid (probe:ai:no_url) may auto-archive; pure AI guesses never auto-archive.
+        if (rec && item && rec.tier === 'invalid' && rec.model_used === 'probe:ai:no_url') {
+          if (this.archiveIfInvalid(item, rec, true, batchStartedMs)) {
+            archivedInBatch += 1;
+          }
+        }
+      }
+    }
+    return { saved: savedCount, archivedInBatch, discoveredRelays };
   }
 
   private async callLlm(

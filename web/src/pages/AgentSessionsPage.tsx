@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import {
   AlertTriangle,
   Archive,
+  ArrowUp,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -18,6 +19,7 @@ import {
   Megaphone,
   MessageSquare,
   Minimize2,
+  MoreHorizontal,
   Paperclip,
   Plus,
   RefreshCw,
@@ -42,6 +44,7 @@ import { CredentialGlobalLookupPanel } from '../components/CredentialGlobalLooku
 import { CredentialPoolBadgeProvider } from '../components/CredentialPoolBadgeContext';
 import { MarkdownContent } from '../components/MarkdownContent';
 import { SafeDeleteTasksModal, type SafeDeleteModalTarget } from '../components/SafeDeleteTasksModal';
+import { SlackTokenPanel } from '../components/SlackTokenPanel';
 import { StatusBadge } from '../components/StatusBadge';
 import { BTN_ACCENT, BTN_PRIMARY, BTN_SECONDARY, INPUT_CLS, SELECT_CLS, TEXTAREA_CLS } from '../components/ui';
 import { formatBytes } from '../taskTemplates';
@@ -58,6 +61,7 @@ import {
   formatCompactRateLimit,
   formatSupplyLine,
   inferSupplyProviderKey,
+  isNonAiMiscCredential,
   isOpenAiCreditsBonusHighRisk,
   parseAwsCredential,
   parseAzureCredential,
@@ -99,7 +103,18 @@ interface AgentSessionsPageProps {
   notify: (type: 'success' | 'error', msg: string) => void;
 }
 
-type HubTab = 'chat' | 'highlights' | 'credentials' | 'accounts' | 'archive';
+type HubTab = 'chat' | 'highlights' | 'credentials' | 'accounts' | 'slack' | 'archive';
+
+function isSlackTokenCredential(c: {
+  kind?: string;
+  provider_group?: string;
+  secret?: string;
+  ai_tag?: { sub_provider?: string };
+}): boolean {
+  if (c.kind === 'slack_token') return true;
+  if ((c.ai_tag?.sub_provider || '').trim().toLowerCase() === 'slack') return true;
+  return /^xox[baprs]-[A-Za-z0-9-]{10,}/i.test((c.secret || '').trim());
+}
 type TaskViewTab = 'chat' | 'llm_records' | 'llm_config' | 'task_intel';
 type TaskAction = 'pause' | 'resume' | 'stop';
 type TaskSummary = Pick<SessionIndexRecord,
@@ -299,6 +314,9 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     }
   });
   const [expandedMachines, setExpandedMachines] = useState<Record<string, boolean>>({});
+  const [batchSelectOpen, setBatchSelectOpen] = useState(false);
+  const [leftFilterOpen, setLeftFilterOpen] = useState(false);
+  const [quickPromptsOpen, setQuickPromptsOpen] = useState(false);
   const [machineSortMode, setMachineSortMode] = useState<'custom' | 'running-first' | 'idle-first'>(() => {
     try {
       const saved = window.localStorage.getItem('artex_machine_sort_mode_v1');
@@ -356,43 +374,11 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
   const [confirmForceComplete, setConfirmForceComplete] = useState(false);
   const [forceCompleting, setForceCompleting] = useState(false);
   const [onlyTables, setOnlyTables] = useState(false);
-  const [revealSecrets, setRevealSecrets] = useState<boolean>(() => {
-    try {
-      return window.localStorage.getItem('artex_cred_reveal_secrets_v1') !== '0';
-    } catch {
-      return true;
-    }
-  });
+  // Always display credentials & accounts in plaintext by default per user preference
+  const [revealSecrets, setRevealSecrets] = useState<boolean>(true);
   const [collapsedCredGroups, setCollapsedCredGroups] = useState<Record<string, boolean>>({});
-  const [highlightedCredGroup, setHighlightedCredGroup] = useState<string | null>(null);
-  const highlightGroupTimerRef = useRef<number>(0);
-
-  const updateRevealSecrets = useCallback((next?: boolean) => {
-    setRevealSecrets((prev) => {
-      const val = typeof next === 'boolean' ? next : !prev;
-      try {
-        window.localStorage.setItem('artex_cred_reveal_secrets_v1', val ? '1' : '0');
-      } catch {
-        // ignore storage errors
-      }
-      return val;
-    });
-  }, []);
-
-  const scrollToCredentialGroup = useCallback((groupKey: string) => {
-    setCollapsedCredGroups((prev) => (prev[groupKey] ? { ...prev, [groupKey]: false } : prev));
-    window.requestAnimationFrame(() => {
-      const el = document.getElementById(`cred-group-${groupKey}`);
-      if (el) {
-        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      }
-      setHighlightedCredGroup(groupKey);
-      if (highlightGroupTimerRef.current) window.clearTimeout(highlightGroupTimerRef.current);
-      highlightGroupTimerRef.current = window.setTimeout(() => {
-        setHighlightedCredGroup((cur) => (cur === groupKey ? null : cur));
-      }, 1800);
-    });
-  }, []);
+  const [credLookupModalOpen, setCredLookupModalOpen] = useState<boolean>(false);
+  const [credProbeModalOpen, setCredProbeModalOpen] = useState<boolean>(false);
 
   const jumpToCredentialSourceSession = useCallback(
     (src: { node_id: string; task_id: string; task_name?: string }) => {
@@ -459,6 +445,18 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     }
     return false;
   });
+  const [hideNonAiMisc, setHideNonAiMisc] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem('artex_cred_hide_non_ai_misc_v1');
+      if (saved === '0') return false;
+      if (saved === '1') return true;
+    } catch {
+      // ignore storage access issues
+    }
+    return true;
+  });
+  const [nonAiMiscDrawerOpen, setNonAiMiscDrawerOpen] = useState<boolean>(false);
+  const [expandedMiscGroups, setExpandedMiscGroups] = useState<Record<string, boolean>>({});
   const [azureDomainFilter, setAzureDomainFilter] = useState<'all' | 'compliant' | 'legacy'>(() => {
     try {
       const saved = window.localStorage.getItem('artexfleet_azure_domain_filter');
@@ -1215,7 +1213,6 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     setSavingTaskLlm(false);
     setClearingLlmRecs(false);
     setClearLlmRecConfirmOpen(false);
-    setRevealSecrets(false);
     setLlmRecLoading(false);
     setTaskIntelLoading(false);
     setTaskIntel(null);
@@ -1925,6 +1922,16 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     }
   };
 
+  const updateHideNonAiMisc = (next: boolean) => {
+    setHideNonAiMisc(next);
+    if (!next) setNonAiMiscDrawerOpen(false);
+    try {
+      window.localStorage.setItem('artex_cred_hide_non_ai_misc_v1', next ? '1' : '0');
+    } catch {
+      // ignore storage access issues
+    }
+  };
+
   const updateCredReadFilter = (next: 'all' | 'unread' | 'read') => {
     setCredReadFilter(next);
     try {
@@ -2080,6 +2087,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
   const handleRunAiClassify = async (opts?: {
     force?: boolean;
     autoEnabled?: boolean;
+    autoArchiveInvalid?: boolean;
     autoProbeTiming?: 'after_task_done' | 'realtime';
     zeroCostOnly?: boolean;
     distributedEgress?: boolean;
@@ -2105,6 +2113,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
         body: JSON.stringify({
           force: opts?.force,
           auto_enabled: opts?.autoEnabled,
+          auto_archive_invalid: opts?.autoArchiveInvalid,
           auto_probe_timing: opts?.autoProbeTiming,
           zero_cost_only: opts?.zeroCostOnly,
           distributed_egress: opts?.distributedEgress,
@@ -2171,6 +2180,13 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
             : '已切换为深度验余额',
         );
       } else if (
+        opts?.autoArchiveInvalid !== undefined &&
+        opts.force === undefined &&
+        opts.mode === undefined &&
+        !isArchivedScope
+      ) {
+        notify('success', opts.autoArchiveInvalid ? '已开启无效凭据与账号自动归档' : '已关闭无效自动归档');
+      } else if (
         opts?.autoEnabled !== undefined &&
         opts.force === undefined &&
         opts.mode === undefined &&
@@ -2194,7 +2210,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
               ? `实测探活与归类已完成（实测 ${probedCount} 条，共更新 ${res.status.classified} 条）`
               : `凭据识别归类已完成（共更新 ${res.status.classified} 条）`,
           );
-          await loadHubData();
+          await Promise.all([loadHubData(), loadArchivedCredentialsRef.current()]);
         }
       } else if (res.started) {
         notify(
@@ -2238,6 +2254,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
         probed?: number;
         classified?: number;
         processed?: number;
+        archived?: number;
         revived_paid_count?: number;
         tier_counts?: Record<string, number>;
         results?: Array<{
@@ -2273,6 +2290,10 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
         unverified: '待核验',
       };
       if (res.completed && res.started) {
+        const autoArchivedNote =
+          credVaultMode !== 'archived' && (res.archived ?? 0) > 0
+            ? `，已自动归档 ${res.archived} 条无效项`
+            : '';
         if (items.length === 1 && res.results?.[0]) {
           const r = res.results[0];
           const tierLabel = tierLabels[r.tier] || r.tier;
@@ -2280,7 +2301,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
             credVaultMode === 'archived' && r.tier === 'paid' ? '，可移回活跃池使用' : '';
           notify(
             'success',
-            `${opts?.deepAudit ? '深度体检完成' : '单条验活完成'}：${tierLabel}${r.summary ? `（${r.summary}）` : ''}${archivedReviveNote}`,
+            `${opts?.deepAudit ? '深度体检完成' : '单条验活完成'}：${tierLabel}${r.summary ? `（${r.summary}）` : ''}${archivedReviveNote}${autoArchivedNote}`,
           );
         } else {
           const counts = res.tier_counts || {};
@@ -2293,14 +2314,10 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
               : '';
           notify(
             'success',
-            `${label}验活完成（${res.processed ?? items.length} 条）：${parts.join(' · ') || '已完成'}${revivedNote}`,
+            `${label}验活完成（${res.processed ?? items.length} 条）：${parts.join(' · ') || '已完成'}${revivedNote}${autoArchivedNote}`,
           );
         }
-        if (credVaultMode === 'archived') {
-          await Promise.all([loadHubData(), loadArchivedCredentialsRef.current()]);
-        } else {
-          await loadHubData();
-        }
+        await Promise.all([loadHubData(), loadArchivedCredentialsRef.current()]);
       } else if (res.started) {
         notify(
           'success',
@@ -2332,7 +2349,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     const q = search.trim().toLowerCase();
     const sourcePool = credVaultMode === 'archived' ? archivedCredentials : intel?.credentials || [];
     return sourcePool.filter((c) => {
-      if (isAccountPoolCredential(c)) return false;
+      if (isAccountPoolCredential(c) || isSlackTokenCredential(c)) return false;
       if (!q) return true;
       return (
         c.secret.toLowerCase().includes(q) ||
@@ -2374,12 +2391,6 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     [rawSearchMatchedCredentials, isMockCredItem],
   );
 
-  const archivedNodeScoped = useMemo(() => {
-    const base = archivedCredentials.filter((c) => !isAccountPoolCredential(c) && !isMockCredItem(c));
-    if (!nodeFilter) return base;
-    return base.filter((c) => c.sources.some((s) => s.node_id === nodeFilter || s.node_name === nodeFilter));
-  }, [archivedCredentials, isMockCredItem, nodeFilter]);
-
   const activeAccountItems = useMemo(
     () => (intel?.credentials || []).filter((c) => isAccountPoolCredential(c)),
     [intel?.credentials],
@@ -2388,14 +2399,51 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     () => archivedCredentials.filter((c) => isAccountPoolCredential(c)),
     [archivedCredentials],
   );
-  const apiActiveCredsCount = useMemo(
-    () => (intel?.credentials || []).filter((c) => !isAccountPoolCredential(c)).length,
+  const activeSlackItems = useMemo(
+    () => (intel?.credentials || []).filter((c) => !isAccountPoolCredential(c) && isSlackTokenCredential(c)),
     [intel?.credentials],
   );
-  const apiArchivedCreds = useMemo(
-    () => archivedCredentials.filter((c) => !isAccountPoolCredential(c)),
+  const archivedSlackItems = useMemo(
+    () => archivedCredentials.filter((c) => !isAccountPoolCredential(c) && isSlackTokenCredential(c)),
     [archivedCredentials],
   );
+
+  // Never silently hide invalid items inside 已归档 (auto-archived invalid keys live there!)
+  const effectiveHideInvalid = credVaultMode === 'active' && hideInvalidCredentials;
+  const effectiveCredReadFilter = credVaultMode === 'archived' ? 'all' : credReadFilter;
+
+  const applyVaultHygiene = useCallback(
+    (list: NonNullable<ClusterHighlightsResponse['credentials']>, excludeInvalid: boolean) =>
+      list.filter((c) => {
+        if (isAccountPoolCredential(c) || isSlackTokenCredential(c)) return false;
+        if (hideMockCredentials && isMockCredItem(c)) return false;
+        if (hideNonAiMisc && isNonAiMiscCredential(c)) return false;
+        if (onlySupplyProviders && !CORE_SUPPLY_GROUP_SET.has(inferProviderKey(c))) return false;
+        if (hideOpenAiBonusRisk && isOpenAiCreditsBonusHighRisk(c)) return false;
+        if (excludeInvalid && getEffectiveCredTier(c) === 'invalid') return false;
+        return true;
+      }),
+    [hideMockCredentials, isMockCredItem, hideNonAiMisc, onlySupplyProviders, inferProviderKey, hideOpenAiBonusRisk, getEffectiveCredTier],
+  );
+
+  const apiActiveCredsCount = useMemo(
+    () => applyVaultHygiene(intel?.credentials || [], hideInvalidCredentials).length,
+    [intel?.credentials, applyVaultHygiene, hideInvalidCredentials],
+  );
+  const apiArchivedCreds = useMemo(
+    () => archivedCredentials.filter((c) => !isAccountPoolCredential(c) && !isSlackTokenCredential(c)),
+    [archivedCredentials],
+  );
+  const apiArchivedVisibleCount = useMemo(
+    () => applyVaultHygiene(archivedCredentials, false).length,
+    [archivedCredentials, applyVaultHygiene],
+  );
+
+  const archivedNodeScoped = useMemo(() => {
+    const base = applyVaultHygiene(archivedCredentials, false);
+    if (!nodeFilter) return base;
+    return base.filter((c) => c.sources.some((s) => s.node_id === nodeFilter || s.node_name === nodeFilter));
+  }, [archivedCredentials, applyVaultHygiene, nodeFilter]);
 
   const archivedRevivablePaid = useMemo(
     () => archivedNodeScoped.filter((c) => c.ai_tag?.tier === 'paid'),
@@ -2403,15 +2451,24 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
   );
 
   const archivedRecoverableCount = useMemo(
-    () => archivedNodeScoped.filter((c) => c.ai_tag?.tier !== 'invalid').length,
-    [archivedNodeScoped],
+    () => archivedNodeScoped.filter((c) => getEffectiveCredTier(c) !== 'invalid').length,
+    [archivedNodeScoped, getEffectiveCredTier],
   );
 
+  // Strict top-down filter pipeline so EVERY count matches mathematically:
+  // 1) Vault + Search + Hygiene (mock / core providers / bonusRisk / readStatus)
+  // 2) Node filter -> drives Row 2 (Tier counts: all = paid + free + unverified [+ invalid])
+  // 3) Tier filter -> drives Row 3 (Provider counts: sum of providers === selected Tier count)
+  // 4) Provider filter -> drives visible list (共 X 条凭据 === selected Provider count)
   const credMachinePills = useMemo(() => {
     const cleanPool = vaultAllNodesSearchMatched.filter((c) => {
       if (hideMockCredentials && isMockCredItem(c)) return false;
-      if (hideInvalidCredentials && getEffectiveCredTier(c) === 'invalid') return false;
+      if (hideNonAiMisc && isNonAiMiscCredential(c)) return false;
       if (onlySupplyProviders && !CORE_SUPPLY_GROUP_SET.has(inferProviderKey(c))) return false;
+      if (hideOpenAiBonusRisk && isOpenAiCreditsBonusHighRisk(c)) return false;
+      if (effectiveHideInvalid && getEffectiveCredTier(c) === 'invalid') return false;
+      if (effectiveCredReadFilter === 'unread' && c.is_harvested) return false;
+      if (effectiveCredReadFilter === 'read' && !c.is_harvested) return false;
       return true;
     });
     const map = new Map<string, { id: string; name: string; count: number }>();
@@ -2438,7 +2495,20 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
       return a.name.localeCompare(b.name);
     });
     return { totalCount: cleanPool.length, items };
-  }, [vaultAllNodesSearchMatched, hideMockCredentials, isMockCredItem, hideInvalidCredentials, onlySupplyProviders, inferProviderKey, getEffectiveCredTier, nodes]);
+  }, [
+    vaultAllNodesSearchMatched,
+    hideMockCredentials,
+    isMockCredItem,
+    hideNonAiMisc,
+    onlySupplyProviders,
+    inferProviderKey,
+    hideOpenAiBonusRisk,
+    effectiveHideInvalid,
+    credTierFilter,
+    getEffectiveCredTier,
+    effectiveCredReadFilter,
+    nodes,
+  ]);
 
   const mockFilteredCredentials = useMemo(
     () =>
@@ -2449,87 +2519,106 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
   );
 
   const hiddenInvalidCredCount = useMemo(
-    () => mockFilteredCredentials.filter((c) => getEffectiveCredTier(c) === 'invalid').length,
-    [mockFilteredCredentials, getEffectiveCredTier],
+    () =>
+      mockFilteredCredentials.filter((c) => {
+        if (hideNonAiMisc && isNonAiMiscCredential(c)) return false;
+        return getEffectiveCredTier(c) === 'invalid';
+      }).length,
+    [mockFilteredCredentials, hideNonAiMisc, getEffectiveCredTier],
   );
 
-  const effectiveCredReadFilter = credVaultMode === 'archived' ? 'all' : credReadFilter;
+  const nonAiMiscItems = useMemo(
+    () =>
+      mockFilteredCredentials.filter((c) => {
+        if (!isNonAiMiscCredential(c)) return false;
+        if (effectiveHideInvalid && getEffectiveCredTier(c) === 'invalid') return false;
+        return true;
+      }),
+    [mockFilteredCredentials, effectiveHideInvalid, getEffectiveCredTier],
+  );
 
-  const baseTierFilteredCredentials = useMemo(() => {
-    if (credTierFilter === 'invalid') {
-      return mockFilteredCredentials.filter((c) => getEffectiveCredTier(c) === 'invalid');
+  const nonAiMiscGroups = useMemo(() => {
+    const map = new Map<string, NonNullable<ClusterHighlightsResponse['credentials']>>();
+    for (const c of nonAiMiscItems) {
+      const key = (c.ai_tag?.sub_provider || '').trim() || c.label || c.kind || 'misc';
+      const arr = map.get(key) || [];
+      arr.push(c);
+      map.set(key, arr);
     }
-    let list = hideInvalidCredentials
-      ? mockFilteredCredentials.filter((c) => getEffectiveCredTier(c) !== 'invalid')
-      : mockFilteredCredentials;
-    if (credTierFilter !== 'all') {
-      list = list.filter((c) => getEffectiveCredTier(c) === credTierFilter);
-    }
-    return list;
-  }, [mockFilteredCredentials, hideInvalidCredentials, credTierFilter, getEffectiveCredTier]);
+    return Array.from(map.entries())
+      .map(([label, items]) => ({ key: label, label, items }))
+      .sort((a, b) => b.items.length - a.items.length || a.label.localeCompare(b.label));
+  }, [nonAiMiscItems]);
+
+  const hiddenNonAiMiscCount = nonAiMiscItems.length;
 
   const hiddenNonSupplyCount = useMemo(
-    () => baseTierFilteredCredentials.filter((c) => !CORE_SUPPLY_GROUP_SET.has(inferProviderKey(c))).length,
-    [baseTierFilteredCredentials, inferProviderKey],
+    () =>
+      mockFilteredCredentials.filter((c) => {
+        if (hideNonAiMisc && isNonAiMiscCredential(c)) return false;
+        if (effectiveHideInvalid && getEffectiveCredTier(c) === 'invalid') return false;
+        return !CORE_SUPPLY_GROUP_SET.has(inferProviderKey(c));
+      }).length,
+    [mockFilteredCredentials, hideNonAiMisc, effectiveHideInvalid, getEffectiveCredTier, inferProviderKey],
   );
 
-  const supplyScopedCredentials = useMemo(() => {
-    if (!onlySupplyProviders) return baseTierFilteredCredentials;
-    return baseTierFilteredCredentials.filter((c) => CORE_SUPPLY_GROUP_SET.has(inferProviderKey(c)));
-  }, [baseTierFilteredCredentials, onlySupplyProviders, inferProviderKey]);
-
-  const hiddenOpenAiBonusRiskCount = useMemo(
-    () => supplyScopedCredentials.filter((c) => isOpenAiCreditsBonusHighRisk(c)).length,
-    [supplyScopedCredentials],
-  );
-
-  const queryFilteredCredentials = useMemo(() => {
-    if (!hideOpenAiBonusRisk) return supplyScopedCredentials;
-    return supplyScopedCredentials.filter((c) => !isOpenAiCreditsBonusHighRisk(c));
-  }, [supplyScopedCredentials, hideOpenAiBonusRisk]);
-
-  const credTierCounts = useMemo(() => {
-    const supplyScoped = onlySupplyProviders
-      ? mockFilteredCredentials.filter((c) => CORE_SUPPLY_GROUP_SET.has(inferProviderKey(c)))
-      : mockFilteredCredentials;
-    const scoped = supplyScoped.filter((c) => {
-      if (credProviderFilter !== 'all' && inferProviderKey(c) !== credProviderFilter) return false;
-      if (effectiveCredReadFilter === 'unread' && c.is_harvested) return false;
-      if (effectiveCredReadFilter === 'read' && !c.is_harvested) return false;
+  const hygieneScopedBeforeTier = useMemo(() => {
+    return mockFilteredCredentials.filter((c) => {
+      if (hideNonAiMisc && isNonAiMiscCredential(c)) return false;
+      if (onlySupplyProviders && !CORE_SUPPLY_GROUP_SET.has(inferProviderKey(c))) return false;
+      if (hideOpenAiBonusRisk && isOpenAiCreditsBonusHighRisk(c)) return false;
       return true;
     });
+  }, [mockFilteredCredentials, hideNonAiMisc, onlySupplyProviders, inferProviderKey, hideOpenAiBonusRisk]);
+
+  const hiddenOpenAiBonusRiskCount = useMemo(
+    () =>
+      mockFilteredCredentials.filter((c) => {
+        if (onlySupplyProviders && !CORE_SUPPLY_GROUP_SET.has(inferProviderKey(c))) return false;
+        if (effectiveHideInvalid && getEffectiveCredTier(c) === 'invalid') return false;
+        return isOpenAiCreditsBonusHighRisk(c);
+      }).length,
+    [mockFilteredCredentials, onlySupplyProviders, inferProviderKey, effectiveHideInvalid, getEffectiveCredTier],
+  );
+
+  // Tier counts are ALWAYS scoped to the full current vault + node + search + read filter (NEVER narrowed by provider)
+  // so Row 2 totals are rock-solid and Row 3 (Providers) sums up cleanly to the selected Row 2 pill.
+  const credTierCounts = useMemo(() => {
     const counts = { all: 0, paid: 0, free: 0, unverified: 0, invalid: 0 };
-    for (const c of scoped) {
+    for (const c of hygieneScopedBeforeTier) {
+      if (effectiveCredReadFilter === 'unread' && c.is_harvested) continue;
+      if (effectiveCredReadFilter === 'read' && !c.is_harvested) continue;
       const tier = getEffectiveCredTier(c);
       counts[tier]++;
-      if (!hideInvalidCredentials || tier !== 'invalid') {
+      if (!effectiveHideInvalid || tier !== 'invalid') {
         counts.all++;
       }
     }
     return counts;
-  }, [
-    mockFilteredCredentials,
-    onlySupplyProviders,
-    inferProviderKey,
-    credProviderFilter,
-    effectiveCredReadFilter,
-    getEffectiveCredTier,
-    hideInvalidCredentials,
-  ]);
+  }, [hygieneScopedBeforeTier, effectiveCredReadFilter, getEffectiveCredTier, effectiveHideInvalid]);
+
+  const queryFilteredCredentials = useMemo(() => {
+    if (credTierFilter === 'invalid') {
+      return hygieneScopedBeforeTier.filter((c) => getEffectiveCredTier(c) === 'invalid');
+    }
+    let list = effectiveHideInvalid
+      ? hygieneScopedBeforeTier.filter((c) => getEffectiveCredTier(c) !== 'invalid')
+      : hygieneScopedBeforeTier;
+    if (credTierFilter !== 'all') {
+      list = list.filter((c) => getEffectiveCredTier(c) === credTierFilter);
+    }
+    return list;
+  }, [hygieneScopedBeforeTier, credTierFilter, effectiveHideInvalid, getEffectiveCredTier]);
 
   const readStatusCounts = useMemo(() => {
-    const scoped =
-      credProviderFilter === 'all'
-        ? queryFilteredCredentials
-        : queryFilteredCredentials.filter((c) => inferProviderKey(c) === credProviderFilter);
     let unread = 0;
     let read = 0;
-    for (const c of scoped) {
+    for (const c of queryFilteredCredentials) {
       if (c.is_harvested) read++;
       else unread++;
     }
-    return { all: scoped.length, unread, read };
-  }, [queryFilteredCredentials, credProviderFilter]);
+    return { all: queryFilteredCredentials.length, unread, read };
+  }, [queryFilteredCredentials]);
 
   const baseCredentials = useMemo(() => {
     if (effectiveCredReadFilter === 'unread') return queryFilteredCredentials.filter((c) => !c.is_harvested);
@@ -2547,7 +2636,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     return counts;
   }, [baseCredentials]);
 
-  const visibleCredentials = useMemo(
+  const providerScopedCredentials = useMemo(
     () =>
       credProviderFilter === 'all'
         ? baseCredentials
@@ -2555,15 +2644,25 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     [baseCredentials, credProviderFilter],
   );
 
+  const visibleCredentials = useMemo(() => {
+    if (azureDomainFilter === 'all') return providerScopedCredentials;
+    return providerScopedCredentials.filter((c) => {
+      const g = inferProviderKey(c);
+      if (g !== 'azure_oai' && g !== 'azure_claude') return true;
+      const status = parseAzureCredential(c).urlStatus;
+      return azureDomainFilter === 'compliant' ? status === 'ok' : status === 'legacy_openai_only';
+    });
+  }, [providerScopedCredentials, azureDomainFilter]);
+
   const visibleCredById = useMemo(
     () => new Map(visibleCredentials.map((c) => [c.id, c])),
     [visibleCredentials],
   );
 
   const groupedCredentials = useMemo(() => {
-    const map = new Map<string, typeof visibleCredentials>();
+    const map = new Map<string, typeof providerScopedCredentials>();
     for (const p of PROVIDER_ORDER) map.set(p, []);
-    for (const c of visibleCredentials) {
+    for (const c of providerScopedCredentials) {
       const g = inferProviderKey(c);
       const list = map.get(g) || [];
       list.push(c);
@@ -2573,7 +2672,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
       group,
       items: map.get(group) || [],
     })).filter((g) => g.items.length > 0);
-  }, [visibleCredentials]);
+  }, [providerScopedCredentials]);
 
   const updateCredCopyWithHeaders = (next: boolean) => {
     setCredCopyWithHeaders(next);
@@ -2999,7 +3098,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
   }, [loadArchivedCredentials]);
 
   useEffect(() => {
-    if ((tab === 'credentials' && credVaultMode === 'archived') || tab === 'accounts') {
+    if ((tab === 'credentials' && credVaultMode === 'archived') || tab === 'accounts' || tab === 'slack') {
       void loadArchivedCredentials();
     }
   }, [tab, credVaultMode, loadArchivedCredentials]);
@@ -3007,16 +3106,16 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
   const handleInspectPoolToken = useCallback((token: string) => {
     setTab('credentials');
     setCredLookupQuery(token);
+    setCredLookupModalOpen(true);
     window.setTimeout(() => {
       credLookupInputRef.current?.focus();
-      credLookupInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    }, 60);
+    }, 80);
   }, []);
 
   const handleLocateActiveCredential = useCallback(
     (item: NonNullable<ClusterHighlightsResponse['credentials']>[number]) => {
-      if (isAccountPoolCredential(item)) {
-        setTab('accounts');
+      if (isAccountPoolCredential(item) || isSlackTokenCredential(item)) {
+        setTab(isAccountPoolCredential(item) ? 'accounts' : 'slack');
         setHighlightedCredId(item.id);
         if (highlightCredTimerRef.current) {
           window.clearTimeout(highlightCredTimerRef.current);
@@ -3037,6 +3136,9 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
       const pGroup = inferProviderKey(item);
       if (onlySupplyProviders && !CORE_SUPPLY_GROUP_SET.has(pGroup)) {
         updateOnlySupplyProviders(false);
+      }
+      if (hideNonAiMisc && isNonAiMiscCredential(item)) {
+        updateHideNonAiMisc(false);
       }
       if (credProviderFilter !== 'all' && credProviderFilter !== pGroup) {
         setCredProviderFilter('all');
@@ -3081,6 +3183,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
       nodeFilter,
       credProviderFilter,
       onlySupplyProviders,
+      hideNonAiMisc,
       inferProviderKey,
       credTierFilter,
       hideInvalidCredentials,
@@ -3696,11 +3799,17 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
   const searchInput = (
     <div className="relative min-w-0 flex-1">
       <Search className="w-3.5 h-3.5 text-ink-muted absolute left-2.5 top-1/2 -translate-y-1/2" />
-      <input type="search" aria-label="搜索任务名、节点或关键词" value={search}
-        onChange={(e) => setSearch(e.target.value)} placeholder="搜索任务名、节点或关键词"
+      <input type="search" aria-label="筛选子机或任务" value={search}
+        onChange={(e) => setSearch(e.target.value)} placeholder="筛选子机或任务"
         className={`${INPUT_CLS} h-8 pl-8 text-xs`} />
     </div>
   );
+
+  const runningSessionsCount = useMemo(
+    () => sessionsIndex.filter((s) => canonicalTaskStatus(s.task_status) === 'running').length,
+    [sessionsIndex],
+  );
+  const showBatchCheckboxes = batchSelectOpen || broadcastMode;
 
   return (
     <CredentialPoolBadgeProvider
@@ -3712,380 +3821,462 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
       }}
       notify={notify}
     >
-    <div className="space-y-4">
-      {/* Top Header & Global Cluster Actions */}
-      <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
-        <div className="min-w-0">
-          <h2 className="text-base font-semibold text-ink">会话</h2>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2 text-xs shrink-0">
-          <button
-            type="button"
-            onClick={() => void openStatusHooksModal()}
-            className={`px-3.5 py-2 flex items-center gap-1.5 ${
-              enabledStatusHooksCount > 0 ? BTN_ACCENT : BTN_SECONDARY
-            }`}
-            title="任务状态变化时自动发送指令"
-          >
-            <Zap className="w-3.5 h-3.5" />
-            <span>自动指令</span>
-            {enabledStatusHooksCount > 0 && (
-              <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-emerald-500/20 text-emerald-700 dark:text-emerald-300">
-                {enabledStatusHooksCount}
-              </span>
-            )}
-          </button>
-
-          <div className="inline-flex items-stretch rounded-lg shadow-2xs">
-            <button
-              type="button"
-              disabled={collecting || nodes.length === 0}
-              onClick={() => void handleCollectAll()}
-              className={`px-3.5 py-2 flex items-center gap-1.5 rounded-r-none ${BTN_PRIMARY}`}
-              title="立即同步会话与新凭据"
-            >
-              <FolderSync className={`w-3.5 h-3.5 ${collecting ? 'animate-spin' : ''}`} />
-              <span>
-                {collecting
-                  ? '同步中...'
-                  : collectNodeIds.length > 0
-                    ? `同步会话 (${collectNodeIds.length}/${nodes.length}台)`
-                    : nodeFilter
-                      ? '同步当前节点'
-                      : '同步会话'}
-              </span>
-            </button>
-            <button
-              type="button"
-              disabled={nodes.length === 0}
-              onClick={() => {
-                setAutoSyncIntervalDraft(cluster?.auto_sync?.interval_sec || 30);
-                setCollectModalOpen(true);
-              }}
-              className="px-2 py-2 rounded-r-lg border border-l-0 border-primary/80 bg-primary text-primary-ink hover:opacity-90 flex items-center gap-0.5 text-xs disabled:opacity-40"
-              title="自定义同步范围与巡检内容"
-            >
-              <Sliders className="w-3.5 h-3.5" />
-              <ChevronDown className="w-3 h-3" />
-            </button>
-          </div>
-
-          <button
-            type="button"
-            disabled={sessionsIndex.length === 0}
-            onClick={openBroadcastModal}
-            className={`px-3.5 py-2 flex items-center gap-1.5 ${BTN_ACCENT}`}
-          >
-            <Megaphone className="w-3.5 h-3.5" /> 群发
-          </button>
-        </div>
-      </div>
-
-      {/* Shared views */}
-      <div className="bg-surface border border-line rounded-xl p-2.5 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+    <div className="space-y-3">
+      {/* Unified Single-Row Apple-Style Top Bar */}
+      <div className="bg-surface border border-line rounded-xl px-3 py-2 flex flex-wrap items-center justify-between gap-2.5">
+        <div className="flex flex-wrap items-center gap-1 text-xs">
           {[
-            { id: 'chat' as HubTab, label: '会话与群发', count: sessionsIndex.length },
-            { id: 'highlights' as HubTab, label: '战果', count: intel?.highlights.length },
-            { id: 'credentials' as HubTab, label: '凭据池', count: intel ? queryFilteredCredentials.length : undefined },
-            { id: 'accounts' as HubTab, label: '账号池', count: intel ? activeAccountItems.length : undefined },
-            { id: 'archive' as HubTab, label: '归档检索' },
+            { id: 'chat' as HubTab, label: '会话', count: sessionsIndex.length },
+            { id: 'credentials' as HubTab, label: '凭据', count: intel ? apiActiveCredsCount : undefined },
+            { id: 'accounts' as HubTab, label: '账号', count: intel ? activeAccountItems.length : undefined },
+            { id: 'slack' as HubTab, label: 'Slack', count: intel ? activeSlackItems.length : undefined },
           ].map((t) => (
             <button
               key={t.id}
               type="button"
-              onClick={() => {
-                setTab(t.id);
-                if (t.id === 'archive') void handleArchiveSearch();
-              }}
+              onClick={() => setTab(t.id)}
               className={`px-3 py-1.5 rounded-lg font-medium transition-colors flex items-center gap-1.5 ${
-                tab === t.id ? 'bg-primary text-primary-ink' : 'text-ink-secondary hover:bg-subtle hover:text-ink'
+                tab === t.id ? 'bg-subtle text-ink border border-line-strong' : 'text-ink-muted hover:bg-subtle/60 hover:text-ink border border-transparent'
               }`}
             >
               <span>{t.label}</span>
               {t.count !== undefined && (
-                <span
-                  className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono ${
-                    tab === t.id ? 'bg-white/20' : 'bg-subtle border border-line'
-                  }`}
-                >
+                <span className="font-mono text-[11px] text-ink-muted tabular-nums">
                   {t.count}
                 </span>
               )}
             </button>
           ))}
+          {(tab === 'highlights' || tab === 'archive') && (
+            <span className="px-2.5 py-1 rounded-lg bg-subtle text-ink border border-line-strong text-xs font-medium inline-flex items-center gap-1.5">
+              <span>{tab === 'highlights' ? '汇报汇总' : '历史检索'}</span>
+              <button
+                type="button"
+                onClick={() => setTab('chat')}
+                className="text-ink-muted hover:text-ink"
+                title="返回会话"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </span>
+          )}
         </div>
 
-        {tab === 'chat' ? (
-          <div className="flex items-center gap-2 text-xs">
+        <div className="flex flex-wrap items-center gap-2 text-xs shrink-0">
+          {tab === 'highlights' && (
+            <>
+              <div className="w-36">{nodePicker}</div>
+              <div className="w-48">{searchInput}</div>
+            </>
+          )}
+
+          {tab === 'chat' && (
             <button
               type="button"
-              onClick={() => {
-                const sel = window.getSelection()?.toString().trim() || '';
-                setTab('credentials');
-                if (sel) setCredLookupQuery(sel);
-                window.setTimeout(() => {
-                  credLookupInputRef.current?.focus();
-                }, 60);
-              }}
+              disabled={sessionsIndex.length === 0}
+              onClick={openBroadcastModal}
               className={`px-3 py-1.5 inline-flex items-center gap-1.5 ${BTN_SECONDARY}`}
-              title="在凭据池中查重（选中文本自动带入）"
             >
-              <Search className="w-3.5 h-3.5 text-brand-fg" />
-              <span>凭据查重</span>
+              <Megaphone className="w-3.5 h-3.5" /> 群发
             </button>
-            <button
-              type="button"
-              onClick={() => toggleWideFocus()}
-              className={`px-3 py-1.5 inline-flex items-center gap-1.5 ${
-                wideFocus ? BTN_ACCENT : BTN_SECONDARY
-              }`}
-              title={wideFocus ? '展开左侧列表' : '收起左侧列表'}
+          )}
+
+          <button
+            type="button"
+            disabled={collecting || nodes.length === 0}
+            onClick={() => void handleCollectAll()}
+            className={`px-2.5 py-1.5 inline-flex items-center gap-1.5 ${BTN_SECONDARY}`}
+            title="立即同步节点会话与最新凭据"
+          >
+            <FolderSync className={`w-3.5 h-3.5 ${collecting ? 'animate-spin' : ''}`} />
+            <span className="hidden sm:inline">{collecting ? '同步中…' : '同步'}</span>
+          </button>
+
+          <details
+            className="relative"
+            onBlur={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) e.currentTarget.open = false;
+            }}
+          >
+            <summary
+              aria-label="更多操作"
+              className={`cursor-pointer list-none h-8 w-8 inline-flex items-center justify-center rounded-lg ${BTN_SECONDARY}`}
+              title="自动指令、同步范围、汇报与历史检索"
             >
-              {wideFocus ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
-              <span>{wideFocus ? '显示列表' : '宽屏'}</span>
-            </button>
-          </div>
-        ) : (
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            <div className="w-40">{nodePicker}</div>
-            {tab !== 'archive' && <div className="w-56">{searchInput}</div>}
-          </div>
-        )}
+              <MoreHorizontal className="w-4 h-4" />
+            </summary>
+            <div
+              className="absolute z-30 right-0 mt-1.5 w-48 rounded-xl border border-line bg-surface shadow-xl p-1 text-xs text-ink"
+              onClick={(e) => e.currentTarget.closest('details')?.removeAttribute('open')}
+            >
+              <button
+                type="button"
+                onClick={() => void openStatusHooksModal()}
+                className="flex items-center justify-between w-full px-3 py-2 rounded-lg hover:bg-subtle text-left"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <Zap className="w-3.5 h-3.5 text-brand-fg" /> 自动指令
+                </span>
+                {enabledStatusHooksCount > 0 && (
+                  <span className="font-mono text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+                    {enabledStatusHooksCount}
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                disabled={nodes.length === 0}
+                onClick={() => {
+                  setAutoSyncIntervalDraft(cluster?.auto_sync?.interval_sec || 30);
+                  setCollectModalOpen(true);
+                }}
+                className="flex items-center gap-2 w-full px-3 py-2 rounded-lg hover:bg-subtle text-left disabled:opacity-40"
+              >
+                <Sliders className="w-3.5 h-3.5 text-ink-muted" /> 同步范围设置
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const sel = window.getSelection()?.toString().trim() || '';
+                  setTab('credentials');
+                  if (sel) setCredLookupQuery(sel);
+                  setCredLookupModalOpen(true);
+                  window.setTimeout(() => {
+                    credLookupInputRef.current?.focus();
+                  }, 80);
+                }}
+                className="flex items-center gap-2 w-full px-3 py-2 rounded-lg hover:bg-subtle text-left"
+              >
+                <Search className="w-3.5 h-3.5 text-ink-muted" /> 凭据查重与补录
+              </button>
+              <div className="my-1 border-t border-line" />
+              <button
+                type="button"
+                onClick={() => setTab('highlights')}
+                className="flex items-center justify-between w-full px-3 py-2 rounded-lg hover:bg-subtle text-left"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <Sparkles className="w-3.5 h-3.5 text-ink-muted" /> 汇报汇总
+                </span>
+                {intel && intel.highlights.length > 0 && (
+                  <span className="font-mono text-[10px] text-ink-muted tabular-nums">
+                    {intel.highlights.length}
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setTab('archive');
+                  void handleArchiveSearch();
+                }}
+                className="flex items-center gap-2 w-full px-3 py-2 rounded-lg hover:bg-subtle text-left"
+              >
+                <Archive className="w-3.5 h-3.5 text-ink-muted" /> 历史检索
+              </button>
+              {tab === 'chat' && (
+                <>
+                  <div className="my-1 border-t border-line" />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setWideFocus(false);
+                      setBatchSelectOpen((v) => !v);
+                    }}
+                    className="flex items-center justify-between w-full px-3 py-2 rounded-lg hover:bg-subtle text-left"
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <Archive className="w-3.5 h-3.5 text-ink-muted" /> 批量选择与清理
+                    </span>
+                    {showBatchCheckboxes && <span className="text-[10px] text-brand-fg">开启</span>}
+                  </button>
+                </>
+              )}
+            </div>
+          </details>
+        </div>
       </div>
 
-      {/* Tab 1 (Default): Machine Accordion Sidebar + Wide Right Conversation Pane */}
+      {/* Tab 1 (Default): B1 Machine Group Containers + Clean Right Conversation Pane */}
       {tab === 'chat' && (
-        <div className="bg-surface border border-line rounded-xl overflow-hidden flex flex-col md:flex-row md:h-[calc(100vh-190px)] md:min-h-[560px]">
-          {/* Left Pane: Collapsible Machine Dropdowns (Default Collapsed) */}
+        <div className="bg-surface border border-line rounded-xl overflow-hidden flex flex-col md:flex-row md:h-[calc(100vh-146px)] md:min-h-[560px]">
+          {/* Left Pane: B1 Distinct Machine Containers with Nested Independent Task Cards */}
           {!wideFocus && (
-          <div className="w-full md:w-[276px] xl:w-[296px] shrink-0 border-b md:border-b-0 md:border-r border-line flex flex-col min-h-0">
-            <div className="p-2.5 border-b border-line bg-subtle/40 space-y-2 shrink-0 text-xs">
-              <div className="grid grid-cols-3 gap-1">
-                {nodePicker}
-                <select aria-label="状态筛选" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}
-                  className={`${SELECT_CLS} min-w-0 h-8 px-1 text-xs`}>
-                  <option value="">全部状态</option>
-                  {(
-                    [
-                      { value: 'running', label: '运行中' },
-                      { value: 'done', label: '已完成' },
-                      { value: 'paused', label: '已暂停' },
-                      { value: 'stopped', label: '已停止' },
-                      { value: 'failed', label: '失败 / 超时' },
-                      { value: 'queued', label: '排队中' },
-                    ] as const
-                  ).map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-                <select aria-label="任务排序" value={sort === 'node' ? 'created-desc' : sort} onChange={(e) => setSort(e.target.value)}
-                  className={`${SELECT_CLS} min-w-0 h-8 px-1 text-xs`}>
-                  <option value="created-desc">创建时间 ↓</option>
-                  <option value="created-asc">创建时间 ↑</option>
-                  <option value="runtime-desc">运行时长 ↓</option>
-                  <option value="runtime-asc">运行时长 ↑</option>
-                </select>
+          <div className="w-full md:w-[300px] xl:w-[320px] shrink-0 border-b md:border-b-0 md:border-r border-line flex flex-col min-h-0 bg-canvas/30">
+            <div className="p-3 border-b border-line space-y-2.5 shrink-0 text-xs">
+              {/* Segmented Status Switcher: 运行中 | 全部任务 */}
+              <div className="grid grid-cols-2 rounded-lg bg-subtle border border-line p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setStatusFilter('running')}
+                  className={`py-1 rounded-md text-xs font-medium transition-colors tabular-nums ${
+                    statusFilter === 'running'
+                      ? 'bg-surface text-ink shadow-2xs'
+                      : 'text-ink-muted hover:text-ink'
+                  }`}
+                >
+                  运行中 ({runningSessionsCount})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStatusFilter('')}
+                  className={`py-1 rounded-md text-xs font-medium transition-colors tabular-nums ${
+                    statusFilter === ''
+                      ? 'bg-surface text-ink shadow-2xs'
+                      : 'text-ink-muted hover:text-ink'
+                  }`}
+                >
+                  全部任务 ({sessionsIndex.length})
+                </button>
               </div>
-              <div className="flex items-center justify-between gap-1.5">
-                <div className="flex-1 min-w-0">{searchInput}</div>
-              </div>
-              <div className="flex items-center justify-between gap-1 text-[10px]">
-                <span className="text-ink-muted shrink-0">机器排位：</span>
-                <div className="inline-flex items-center rounded-md bg-surface border border-line p-0.5">
-                  {(
-                    [
-                      { id: 'running-first', label: '运行优先' },
-                      { id: 'idle-first', label: '空闲优先' },
-                      { id: 'custom', label: '拖拽' },
-                    ] as const
-                  ).map((m) => (
-                    <button
-                      key={m.id}
-                      type="button"
-                      onClick={() => updateMachineSortMode(m.id)}
-                      className={`px-1.5 py-0.5 rounded transition-colors ${
-                        machineSortMode === m.id
-                          ? 'bg-primary text-primary-ink font-medium'
-                          : 'text-ink-secondary hover:text-ink'
-                      }`}
-                    >
-                      {m.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-              <div className="flex items-center justify-between gap-2 text-[11px]">
-                <label className="inline-flex items-center gap-1.5 text-ink-secondary cursor-pointer whitespace-nowrap">
-                  <input
-                    type="checkbox"
-                    checked={
-                      filteredSessions.length > 0 &&
-                      filteredSessions.every((s) => Boolean(checkedTargets[`${s.node_id}:${s.task_id}`]))
-                    }
-                    onChange={(e) => {
-                      if (e.target.checked) {
-                        const next = { ...checkedTargets };
-                        for (const s of filteredSessions) {
-                          next[`${s.node_id}:${s.task_id}`] = {
-                            nodeId: s.node_id,
-                            taskId: s.task_id,
-                            label: `${s.node_name} #${s.task_id}`,
-                          };
-                        }
-                        setCheckedTargets(next);
-                      } else {
-                        setCheckedTargets({});
-                      }
-                    }}
-                  />
-                  <span>全选群发 ({filteredSessions.length})</span>
-                </label>
 
-                <div className="flex items-center gap-2 shrink-0">
-                  <div
-                    className="inline-flex items-center gap-1 text-[11px] text-ink-muted"
-                    title="按机器保留最近 N 个已完成任务，一键勾选其余更早的已完成/已停止/失败旧任务"
-                  >
-                    <span>留近</span>
-                    <input
-                      type="number"
-                      min={0}
-                      max={20}
-                      value={keepRecentPerNode}
-                      onChange={(e) => setKeepRecentPerNode(Math.max(0, Math.min(20, Number(e.target.value) || 0)))}
-                      className="w-9 h-5 px-1 text-center rounded border border-line bg-surface text-ink font-mono text-[11px]"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const nextChecked: Record<string, { nodeId: string; taskId: string; label: string }> = {};
-                        const nextExpanded: Record<string, boolean> = { ...expandedMachines };
-                        let count = 0;
-                        for (const g of groupedByNode) {
-                          const completed = g.items
-                            .filter((s) => ['done', 'stopped', 'failed'].includes(canonicalTaskStatus(s.task_status)))
-                            .sort((a, b) => {
-                              const ta = String(a.task_created_at || '');
-                              const tb = String(b.task_created_at || '');
-                              if (ta !== tb) return tb.localeCompare(ta);
-                              return Number(b.task_id || 0) - Number(a.task_id || 0);
-                            });
-                          const older = completed.slice(keepRecentPerNode);
-                          if (older.length > 0) {
-                            nextExpanded[g.nodeId] = true;
-                            for (const s of older) {
-                              nextChecked[`${s.node_id}:${s.task_id}`] = {
+              {/* Single Search Input + On-Demand Filter Popover Toggle */}
+              <div className="flex items-center gap-1.5">
+                <div className="flex-1 min-w-0">{searchInput}</div>
+                <button
+                  type="button"
+                  onClick={() => setLeftFilterOpen((v) => !v)}
+                  className={`h-8 w-8 shrink-0 inline-flex items-center justify-center rounded-lg transition-colors ${
+                    leftFilterOpen || nodeFilter || (statusFilter && statusFilter !== 'running')
+                      ? 'border border-brand bg-brand-soft text-brand-fg'
+                      : BTN_SECONDARY
+                  }`}
+                  title="筛选、排序与旧任务选择"
+                >
+                  <Sliders className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              {/* Progressive Disclosure: Advanced Filters, Sort & Old-Task Picker */}
+              {leftFilterOpen && (
+                <div className="pt-2 border-t border-line space-y-2 text-[11px]">
+                  <div className="grid grid-cols-3 gap-1">
+                    {nodePicker}
+                    <select
+                      aria-label="状态筛选"
+                      value={statusFilter}
+                      onChange={(e) => setStatusFilter(e.target.value)}
+                      className={`${SELECT_CLS} min-w-0 h-8 px-1 text-xs`}
+                    >
+                      <option value="">全部状态</option>
+                      {(
+                        [
+                          { value: 'running', label: '运行中' },
+                          { value: 'done', label: '已完成' },
+                          { value: 'paused', label: '已暂停' },
+                          { value: 'stopped', label: '已停止' },
+                          { value: 'failed', label: '失败' },
+                          { value: 'queued', label: '排队中' },
+                        ] as const
+                      ).map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      aria-label="任务排序"
+                      value={sort === 'node' ? 'created-desc' : sort}
+                      onChange={(e) => setSort(e.target.value)}
+                      className={`${SELECT_CLS} min-w-0 h-8 px-1 text-xs`}
+                    >
+                      <option value="created-desc">最新优先</option>
+                      <option value="created-asc">最早优先</option>
+                      <option value="runtime-desc">耗时最长</option>
+                      <option value="runtime-asc">耗时最短</option>
+                    </select>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-ink-muted">子机排序</span>
+                    <div className="inline-flex items-center rounded-md bg-surface border border-line p-0.5">
+                      {(
+                        [
+                          { id: 'running-first', label: '运行优先' },
+                          { id: 'idle-first', label: '空闲优先' },
+                          { id: 'custom', label: '拖拽' },
+                        ] as const
+                      ).map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => updateMachineSortMode(m.id)}
+                          className={`px-2 py-0.5 rounded transition-colors ${
+                            machineSortMode === m.id
+                              ? 'bg-primary text-primary-ink font-medium'
+                              : 'text-ink-secondary hover:text-ink'
+                          }`}
+                        >
+                          {m.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="inline-flex items-center gap-1 text-ink-muted">
+                      <span>每机保留</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={20}
+                        value={keepRecentPerNode}
+                        onChange={(e) => setKeepRecentPerNode(Math.max(0, Math.min(20, Number(e.target.value) || 0)))}
+                        className="w-9 h-6 px-1 text-center rounded border border-line bg-surface text-ink font-mono text-[11px]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const nextChecked: Record<string, { nodeId: string; taskId: string; label: string }> = {};
+                          const nextExpanded: Record<string, boolean> = { ...expandedMachines };
+                          let count = 0;
+                          for (const g of groupedByNode) {
+                            const completed = g.items
+                              .filter((s) => ['done', 'stopped', 'failed'].includes(canonicalTaskStatus(s.task_status)))
+                              .sort((a, b) => {
+                                const ta = String(a.task_created_at || '');
+                                const tb = String(b.task_created_at || '');
+                                if (ta !== tb) return tb.localeCompare(ta);
+                                return Number(b.task_id || 0) - Number(a.task_id || 0);
+                              });
+                            const older = completed.slice(keepRecentPerNode);
+                            if (older.length > 0) {
+                              nextExpanded[g.nodeId] = true;
+                              for (const s of older) {
+                                nextChecked[`${s.node_id}:${s.task_id}`] = {
+                                  nodeId: s.node_id,
+                                  taskId: s.task_id,
+                                  label: `${s.node_name} #${s.task_id}`,
+                                };
+                                count++;
+                              }
+                            }
+                          }
+                          if (count === 0) {
+                            notify('success', `各子机已完成任务均不超过 ${keepRecentPerNode} 项`);
+                            return;
+                          }
+                          setExpandedMachines(nextExpanded);
+                          setCheckedTargets(nextChecked);
+                          setBatchSelectOpen(true);
+                          notify('success', `已选中 ${count} 项历史任务，可点击「安全清理」进行预检`);
+                        }}
+                        className={`px-2 py-0.5 ${BTN_SECONDARY}`}
+                      >
+                        选旧任务
+                      </button>
+                    </div>
+                    {!nodeFilter && groupedByNode.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const allOpen = groupedByNode.every((g) => expandedMachines[g.nodeId] ?? true);
+                          const next: Record<string, boolean> = {};
+                          for (const g of groupedByNode) next[g.nodeId] = !allOpen;
+                          setExpandedMachines(next);
+                        }}
+                        className="text-brand-fg hover:underline shrink-0"
+                      >
+                        {groupedByNode.every((g) => expandedMachines[g.nodeId] ?? true) ? '全部折叠' : '全部展开'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* On-Demand Batch Action Bar (Only visible when user enables batch mode or selects items) */}
+              {showBatchCheckboxes && (
+                <div className="pt-2 border-t border-line space-y-2 text-[11px]">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="inline-flex items-center gap-1.5 text-ink-secondary cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={
+                          filteredSessions.length > 0 &&
+                          filteredSessions.every((s) => Boolean(checkedTargets[`${s.node_id}:${s.task_id}`]))
+                        }
+                        onChange={(e) => {
+                          if (e.target.checked) {
+                            const next = { ...checkedTargets };
+                            for (const s of filteredSessions) {
+                              next[`${s.node_id}:${s.task_id}`] = {
                                 nodeId: s.node_id,
                                 taskId: s.task_id,
                                 label: `${s.node_name} #${s.task_id}`,
                               };
-                              count++;
                             }
+                            setCheckedTargets(next);
+                          } else {
+                            setCheckedTargets({});
                           }
-                        }
-                        if (count === 0) {
-                          notify('success', `当前各节点已完成旧任务均不超过 ${keepRecentPerNode} 个，暂无可清理项`);
-                          return;
-                        }
-                        setExpandedMachines(nextExpanded);
-                        setCheckedTargets(nextChecked);
-                        notify('success', `已选中 ${count} 个旧任务（每机保留最近 ${keepRecentPerNode} 个已完成任务），点击「安全清理」进入删前查漏预检`);
-                      }}
-                      className="px-1.5 py-0.5 rounded border border-line bg-surface hover:border-rose-400/60 hover:text-rose-600 dark:hover:text-rose-300 text-ink-secondary transition-colors"
-                    >
-                      选旧任务
-                    </button>
-                  </div>
-
-                {!nodeFilter && groupedByNode.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const allOpen = groupedByNode.every((g) => expandedMachines[g.nodeId]);
-                      if (allOpen) {
-                        setExpandedMachines({});
-                      } else {
-                        const next: Record<string, boolean> = {};
-                        for (const g of groupedByNode) next[g.nodeId] = true;
-                        setExpandedMachines(next);
-                      }
-                    }}
-                    className="text-brand-fg hover:underline shrink-0"
-                  >
-                    {groupedByNode.every((g) => expandedMachines[g.nodeId]) ? '全部收起' : '展开全部'}
-                  </button>
-                )}
-                </div>
-              </div>
-
-              {broadcastMode && (
-                <div className="flex flex-wrap items-center justify-between gap-1.5 pt-1 border-t border-line/70">
-                  <span className="text-[11px] font-medium text-brand-fg">
-                    已勾选 {checkedList.length} 个任务
-                  </span>
-                  <div className="flex items-center gap-1.5">
-                    <label
-                      className="inline-flex items-center gap-1 text-[11px] text-ink-muted cursor-pointer"
-                      title="归档含 Workers"
-                    >
-                      <input
-                        type="checkbox"
-                        checked={includeWorkersOnArchive}
-                        onChange={(e) => setIncludeWorkersOnArchive(e.target.checked)}
+                        }}
                       />
-                      Workers
+                      <span>全选 ({checkedList.length}/{filteredSessions.length})</span>
                     </label>
                     <button
                       type="button"
-                      disabled={archiving}
-                      onClick={() =>
-                        void handleArchiveTargets(
-                          checkedList.map((c) => ({ node_id: c.nodeId, task_id: c.taskId })),
-                        )
-                      }
-                      className={`px-2 py-0.5 text-[11px] inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+                      onClick={() => {
+                        setCheckedTargets({});
+                        setBatchSelectOpen(false);
+                      }}
+                      className="text-ink-muted hover:text-ink"
                     >
-                      <Archive className="w-3 h-3" /> {archiving ? '归档中' : '归档'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setSafeDeleteTargets(
-                          checkedList.map((c) => ({ node_id: c.nodeId, task_id: c.taskId })),
-                        )
-                      }
-                      title="安全清理旧任务（删前自动永久冻结保护所有已入池凭据 + 0-Token 扫盘查漏）"
-                      className="px-2 py-0.5 text-[11px] rounded-lg border border-rose-500/35 bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-300 inline-flex items-center gap-1 transition-colors"
-                    >
-                      <Trash2 className="w-3 h-3" /> 安全清理
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setCheckedTargets({})}
-                      className="text-[11px] text-ink-muted hover:text-ink"
-                    >
-                      清空
+                      完成
                     </button>
                   </div>
+                  {checkedList.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={archiving}
+                        onClick={() =>
+                          void handleArchiveTargets(
+                            checkedList.map((c) => ({ node_id: c.nodeId, task_id: c.taskId })),
+                          )
+                        }
+                        className={`px-2 py-1 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+                      >
+                        <Archive className="w-3 h-3" /> {archiving ? '归档中' : '归档'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSafeDeleteTargets(
+                            checkedList.map((c) => ({ node_id: c.nodeId, task_id: c.taskId })),
+                          )
+                        }
+                        className="px-2 py-1 rounded-lg border border-rose-500/35 bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-300 inline-flex items-center gap-1 transition-colors"
+                      >
+                        <Trash2 className="w-3 h-3" /> 安全清理
+                      </button>
+                      <label
+                        className="inline-flex items-center gap-1 text-ink-muted cursor-pointer ml-auto"
+                        title="归档时同时包含 Worker 会话"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={includeWorkersOnArchive}
+                          onChange={(e) => setIncludeWorkersOnArchive(e.target.checked)}
+                        />
+                        含 Worker
+                      </label>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
 
-            <div className="flex-1 overflow-y-auto divide-y divide-line max-h-80 md:max-h-none">
+            <div className="flex-1 overflow-y-auto p-3 space-y-2.5 max-h-80 md:max-h-none">
               {groupedByNode.length === 0 ? (
-                <div className="py-14 px-4 text-center text-xs text-ink-muted space-y-2">
-                  <div>{sessionsIndex.length ? '没有符合筛选条件的任务' : '暂无任务会话记录'}</div>
+                <div className="py-14 px-4 text-center text-xs text-ink-muted space-y-2.5">
+                  <div>{sessionsIndex.length ? '无符合条件的任务' : '暂无会话记录'}</div>
                   <button
                     type="button"
                     disabled={collecting || nodes.length === 0}
                     onClick={() => void handleCollectAll()}
-                    className={`px-3 py-1.5 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+                    className={`px-3 py-1.5 inline-flex items-center gap-1.5 ${BTN_SECONDARY}`}
                   >
-                    <FolderSync className="w-3.5 h-3.5" /> 立即收集节点会话
+                    <FolderSync className="w-3.5 h-3.5" /> 同步节点会话
                   </button>
                 </div>
               ) : (
@@ -4095,7 +4286,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                     hasItems &&
                     group.items.every((s) => Boolean(checkedTargets[`${s.node_id}:${s.task_id}`]));
                   const forceOpen = Boolean(nodeFilter) || Boolean(search.trim());
-                  const isOpen = forceOpen || Boolean(expandedMachines[group.nodeId]);
+                  const isOpen = forceOpen || (expandedMachines[group.nodeId] ?? true);
                   const grpRunning = group.items.filter(
                     (s) => canonicalTaskStatus(s.task_status) === 'running',
                   ).length;
@@ -4107,7 +4298,17 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                   const isDragOverRow = dragOverNodeId === group.nodeId && draggingNodeId !== group.nodeId;
 
                   return (
-                    <div key={group.nodeId}>
+                    <div
+                      key={group.nodeId}
+                      className={`rounded-xl border p-2 space-y-1.5 transition-colors ${
+                        isDragOverRow
+                          ? 'border-brand border-dashed bg-brand-soft/20'
+                          : containsActive
+                            ? 'border-line-strong bg-surface/90'
+                            : 'border-line bg-surface/50'
+                      } ${isDraggingRow ? 'opacity-50' : ''}`}
+                    >
+                      {/* Machine Container Header (Distinct from Task Cards) */}
                       <div
                         role="button"
                         tabIndex={0}
@@ -4138,7 +4339,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                           if (forceOpen) return;
                           setExpandedMachines((prev) => ({
                             ...prev,
-                            [group.nodeId]: !prev[group.nodeId],
+                            [group.nodeId]: !(prev[group.nodeId] ?? true),
                           }));
                         }}
                         onKeyDown={(e) => {
@@ -4147,213 +4348,194 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                             if (!forceOpen) {
                               setExpandedMachines((prev) => ({
                                 ...prev,
-                                [group.nodeId]: !prev[group.nodeId],
+                                [group.nodeId]: !(prev[group.nodeId] ?? true),
                               }));
                             }
                           }
                         }}
-                        className={`px-2 py-2 flex items-center justify-between gap-1.5 text-xs cursor-pointer select-none transition-colors ${
-                          isDragOverRow
-                            ? 'bg-brand-soft/40 border-y border-dashed border-brand'
-                            : containsActive && !isOpen
-                              ? 'bg-brand-soft/45 hover:bg-brand-soft/60'
-                              : 'bg-subtle/50 hover:bg-subtle'
-                        } ${isDraggingRow ? 'opacity-50' : ''}`}
+                        className="group/hdr px-1.5 pt-0.5 pb-1.5 border-b border-line/70 flex items-center justify-between gap-2 text-xs cursor-pointer select-none"
                       >
-                        <div className="flex items-center gap-1 min-w-0">
-                          <GripVertical className="w-3 h-3 text-ink-muted/60 shrink-0 cursor-grab active:cursor-grabbing" />
-                          <input
-                            type="checkbox"
-                            disabled={!hasItems}
-                            checked={allNodeChecked}
-                            onClick={(e) => e.stopPropagation()}
-                            onChange={(e) => {
-                              const checked = e.target.checked;
-                              setCheckedTargets((prev) => {
-                                const next = { ...prev };
-                                for (const s of group.items) {
-                                  const k = `${s.node_id}:${s.task_id}`;
-                                  if (checked) {
-                                    next[k] = {
-                                      nodeId: s.node_id,
-                                      taskId: s.task_id,
-                                      label: `${s.node_name} #${s.task_id}`,
-                                    };
-                                  } else {
-                                    delete next[k];
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          {showBatchCheckboxes && (
+                            <input
+                              type="checkbox"
+                              disabled={!hasItems}
+                              checked={allNodeChecked}
+                              onClick={(e) => e.stopPropagation()}
+                              onChange={(e) => {
+                                const checked = e.target.checked;
+                                setCheckedTargets((prev) => {
+                                  const next = { ...prev };
+                                  for (const s of group.items) {
+                                    const k = `${s.node_id}:${s.task_id}`;
+                                    if (checked) {
+                                      next[k] = {
+                                        nodeId: s.node_id,
+                                        taskId: s.task_id,
+                                        label: `${s.node_name} #${s.task_id}`,
+                                      };
+                                    } else {
+                                      delete next[k];
+                                    }
                                   }
-                                }
-                                return next;
-                              });
-                            }}
-                            className="shrink-0 cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
-                            title={hasItems ? `全选 ${group.nodeName} 下的任务` : `${group.nodeName} 暂无任务`}
-                          />
-                          {isOpen ? (
-                            <ChevronDown className="w-3.5 h-3.5 text-ink-muted shrink-0" />
-                          ) : (
-                            <ChevronRight className="w-3.5 h-3.5 text-ink-muted shrink-0" />
+                                  return next;
+                                });
+                              }}
+                              className="shrink-0 cursor-pointer disabled:opacity-30"
+                              title={`选择 ${group.nodeName} 下的全部任务`}
+                            />
                           )}
-                          <span className="font-semibold text-ink truncate" title={group.nodeName}>
+                          <Server className={`w-3.5 h-3.5 shrink-0 ${group.online ? 'text-brand-fg' : 'text-rose-500'}`} />
+                          <span className="font-mono font-semibold text-brand-fg truncate text-[12px]" title={group.nodeName}>
                             {group.nodeName}
                           </span>
                         </div>
 
-                        <div className="flex items-center gap-1 shrink-0 text-[10px] tabular-nums">
+                        <div className="flex items-center gap-1.5 shrink-0 text-[10px] tabular-nums">
                           {!group.online ? (
-                            <span className="px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-600 dark:text-rose-300 font-medium">
-                              离线
-                            </span>
-                          ) : grpRunning > 0 ? (
-                            <span className="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-600 dark:text-sky-300 font-medium">
-                              运行 {grpRunning}
-                            </span>
-                          ) : !hasItems ? (
-                            <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-medium">
-                              空闲
-                            </span>
-                          ) : null}
-                          {grpAlert > 0 && (
-                            <span
-                              className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 font-medium inline-flex items-center gap-0.5"
-                              title="该机器下存在待拍板、失败或无落地成果/验收异常任务"
-                            >
+                            <span className="px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-500 font-medium">离线</span>
+                          ) : grpAlert > 0 ? (
+                            <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-500 font-medium inline-flex items-center gap-0.5">
                               <AlertTriangle className="w-2.5 h-2.5" /> {grpAlert}
                             </span>
-                          )}
-                          <span className="px-1.5 py-0.5 rounded bg-surface border border-line font-mono text-ink-muted">
-                            {group.items.length}
+                          ) : grpRunning === 0 && !hasItems ? (
+                            <span className="text-emerald-500 font-medium">空闲</span>
+                          ) : null}
+                          <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-subtle text-ink-muted font-mono">
+                            {group.items.length} 任务
+                            {isOpen ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
                           </span>
                         </div>
                       </div>
 
+                      {/* Nested Independent Task Cards */}
                       {isOpen && (
-                        <div className="divide-y divide-line/60 border-t border-line/60 bg-surface">
+                        <div className="space-y-1.5 pt-0.5">
                           {!hasItems ? (
-                            <div className="pl-6 pr-2.5 py-2.5 flex items-center justify-between gap-2 text-[11px] text-ink-muted">
-                              <span>暂无历史任务 · 空闲待命</span>
+                            <div className="px-2 py-2 flex items-center justify-between gap-2 text-[11px] text-ink-muted rounded-lg bg-subtle/40">
+                              <span>暂无任务 · 空闲待命</span>
                               {group.online && onQuickCreateTask && (
                                 <button
                                   type="button"
                                   onClick={() => onQuickCreateTask()}
                                   className={`px-2 py-0.5 text-[11px] inline-flex items-center gap-0.5 shrink-0 ${BTN_SECONDARY}`}
                                 >
-                                  <Plus className="w-3 h-3" /> 新建任务
+                                  <Plus className="w-3 h-3" /> 新建
                                 </button>
                               )}
                             </div>
                           ) : (
-                          group.items.map((s) => {
-                            const key = `${s.node_id}:${s.task_id}`;
-                            const isActive =
-                              activeTask?.nodeId === s.node_id && activeTask?.taskId === s.task_id;
-                            const isChecked = Boolean(checkedTargets[key]);
-                            const hasDraft = Boolean((draftTextByTask[key] || '').trim());
-                            const flagged = hasTaskAttention(s);
-                            return (
-                              <div
-                                key={key}
-                                onClick={() =>
-                                  !isActive &&
-                                  setActiveTask({
-                                    nodeId: s.node_id,
-                                    taskId: s.task_id,
-                                    taskName: s.task_name,
-                                  })
-                                }
-                                title={`机器: ${s.node_name} · 任务 #${s.task_id} · 入 ${fmtTokens(s.input_tokens)} / 缓 ${fmtTokens(s.cache_read_tokens)} / 出 ${fmtTokens(s.output_tokens)} · W ${s.active_worker_count}/${s.worker_count}`}
-                                className={`pl-5 pr-2.5 py-2.5 cursor-pointer transition-colors flex items-start gap-2 text-xs ${
-                                  isActive
-                                    ? 'bg-brand-soft/60 border-l-2 border-l-brand'
-                                    : 'hover:bg-subtle/60 border-l-2 border-l-transparent'
-                                }`}
-                              >
-                                <input
-                                  type="checkbox"
-                                  aria-label={`选择 ${s.node_name} · ${s.task_name} #${s.task_id}`}
-                                  className="mt-0.5 shrink-0 cursor-pointer"
-                                  checked={isChecked}
-                                  onClick={(e) => e.stopPropagation()}
-                                  onChange={(e) => {
-                                    const checked = e.target.checked;
-                                    setCheckedTargets((prev) => {
-                                      const next = { ...prev };
-                                      if (checked) {
-                                        next[key] = {
-                                          nodeId: s.node_id,
-                                          taskId: s.task_id,
-                                          label: `${s.node_name} #${s.task_id}`,
-                                        };
-                                      } else {
-                                        delete next[key];
-                                      }
-                                      return next;
-                                    });
-                                  }}
-                                />
-                                <div className="min-w-0 flex-1 space-y-1">
-                                  <div className="flex items-center justify-between gap-1.5">
-                                    <div className="flex items-center gap-1 min-w-0">
-                                      <span className="truncate font-semibold text-ink">
-                                        {s.task_name || '未命名任务'}
-                                      </span>
-                                      {hasDraft && (
-                                        <span className="px-1 rounded bg-amber-500/15 text-amber-600 dark:text-amber-300 text-[10px] shrink-0">
-                                          草稿
-                                        </span>
-                                      )}
-                                      {flagged && (
-                                        <span className="px-1 rounded bg-rose-500/15 text-rose-600 dark:text-rose-300 text-[10px] shrink-0">
-                                          {s.needs_human_decision ? '待拍板' : '需关注'}
-                                        </span>
-                                      )}
-                                    </div>
-                                    <div className="flex items-center gap-1 shrink-0">
-                                      <StatusBadge status={s.task_status || 'unknown'} label={statusLabels[s.task_status]} />
-                                      {['done', 'stopped', 'failed'].includes(canonicalTaskStatus(s.task_status)) && (
-                                        <button
-                                          type="button"
-                                          title="安全删除此旧任务（永久保留凭据与战果报告）"
-                                          onClick={(e) => {
-                                            e.stopPropagation();
-                                            setSafeDeleteTargets([
-                                              {
-                                                node_id: s.node_id,
-                                                task_id: s.task_id,
-                                                node_name: s.node_name,
-                                                task_name: s.task_name,
-                                                task_status: s.task_status,
-                                              },
-                                            ]);
-                                          }}
-                                          className="p-0.5 rounded text-ink-muted/70 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-500/10 transition-colors"
-                                        >
-                                          <Trash2 className="w-3 h-3" />
-                                        </button>
-                                      )}
-                                    </div>
-                                  </div>
-                                  <div className="flex items-center justify-between gap-1.5 text-[11px] text-ink-secondary tabular-nums">
-                                    <span className="truncate font-mono text-brand-fg/85 max-w-[110px]">
-                                      {s.node_name}
-                                    </span>
-                                    <span className="shrink-0 text-ink-muted">
-                                      {formatTaskCreatedAt(s.task_created_at)} · {formatTaskRuntime(taskRuntimeSeconds(s, now))}
-                                    </span>
-                                  </div>
-                                  {s.last_activity_summary && (
-                                    <div
-                                      className={`text-[11px] truncate ${
-                                        flagged ? 'text-amber-700 dark:text-amber-300 font-medium' : 'text-ink-muted'
-                                      }`}
-                                    >
-                                      {s.last_activity_summary}
-                                    </div>
+                            group.items.map((s) => {
+                              const key = `${s.node_id}:${s.task_id}`;
+                              const isActive =
+                                activeTask?.nodeId === s.node_id && activeTask?.taskId === s.task_id;
+                              const isChecked = Boolean(checkedTargets[key]);
+                              const hasDraft = Boolean((draftTextByTask[key] || '').trim());
+                              const flagged = hasTaskAttention(s);
+                              const st = canonicalTaskStatus(s.task_status);
+                              const isMuted = st === 'done' || st === 'stopped';
+                              return (
+                                <div
+                                  key={key}
+                                  onClick={() =>
+                                    !isActive &&
+                                    setActiveTask({
+                                      nodeId: s.node_id,
+                                      taskId: s.task_id,
+                                      taskName: s.task_name,
+                                    })
+                                  }
+                                  title={`子机: ${s.node_name} · 任务 #${s.task_id} · 入 ${fmtTokens(s.input_tokens)} / 缓 ${fmtTokens(s.cache_read_tokens)} / 出 ${fmtTokens(s.output_tokens)}`}
+                                  className={`group/task px-2.5 py-2 rounded-lg border cursor-pointer transition-all flex items-start gap-2 text-xs ${
+                                    isActive
+                                      ? 'bg-brand-soft/45 border-brand/50 ring-1 ring-brand/15'
+                                      : isMuted
+                                        ? 'bg-subtle/30 border-transparent hover:border-line opacity-75 hover:opacity-100'
+                                        : 'bg-subtle/60 border-transparent hover:border-line-strong'
+                                  }`}
+                                >
+                                  {showBatchCheckboxes && (
+                                    <input
+                                      type="checkbox"
+                                      aria-label={`选择 ${s.node_name} · ${s.task_name} #${s.task_id}`}
+                                      className="mt-0.5 shrink-0 cursor-pointer"
+                                      checked={isChecked}
+                                      onClick={(e) => e.stopPropagation()}
+                                      onChange={(e) => {
+                                        const checked = e.target.checked;
+                                        setCheckedTargets((prev) => {
+                                          const next = { ...prev };
+                                          if (checked) {
+                                            next[key] = {
+                                              nodeId: s.node_id,
+                                              taskId: s.task_id,
+                                              label: `${s.node_name} #${s.task_id}`,
+                                            };
+                                          } else {
+                                            delete next[key];
+                                          }
+                                          return next;
+                                        });
+                                      }}
+                                    />
                                   )}
+                                  <div className="min-w-0 flex-1 space-y-1">
+                                    <div className="flex items-center justify-between gap-1.5">
+                                      <div className="flex items-center gap-1.5 min-w-0">
+                                        <span className="font-mono text-[11px] text-ink-muted shrink-0">#{s.task_id}</span>
+                                        <span className="truncate font-semibold text-ink">
+                                          {s.task_name || '未命名任务'}
+                                        </span>
+                                      </div>
+                                      <div className="flex items-center gap-1 shrink-0">
+                                        <StatusBadge status={s.task_status || 'unknown'} label={statusLabels[s.task_status]} />
+                                        {['done', 'stopped', 'failed'].includes(st) && (
+                                          <button
+                                            type="button"
+                                            title="安全删除此任务（保留凭据与战果报告）"
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              setSafeDeleteTargets([
+                                                {
+                                                  node_id: s.node_id,
+                                                  task_id: s.task_id,
+                                                  node_name: s.node_name,
+                                                  task_name: s.task_name,
+                                                  task_status: s.task_status,
+                                                },
+                                              ]);
+                                            }}
+                                            className="opacity-0 group-hover/task:opacity-100 p-0.5 rounded text-ink-muted hover:text-rose-500 transition-opacity"
+                                          >
+                                            <Trash2 className="w-3 h-3" />
+                                          </button>
+                                        )}
+                                      </div>
+                                    </div>
+                                    <div className="flex items-center justify-between gap-1.5 text-[11px] text-ink-muted tabular-nums">
+                                      <div className="flex items-center gap-1.5 min-w-0">
+                                        <span className="px-1.5 py-0.5 rounded bg-surface/80 border border-line/60 font-mono text-[10px] text-ink-secondary truncate">
+                                          Worker {s.active_worker_count}/{s.worker_count}
+                                        </span>
+                                        {hasDraft && (
+                                          <span className="px-1 rounded bg-amber-500/15 text-amber-600 dark:text-amber-300 text-[10px] shrink-0">
+                                            草稿
+                                          </span>
+                                        )}
+                                        {flagged && (
+                                          <span className="px-1 rounded bg-rose-500/15 text-rose-600 dark:text-rose-300 text-[10px] shrink-0">
+                                            {s.needs_human_decision ? '待拍板' : '需关注'}
+                                          </span>
+                                        )}
+                                      </div>
+                                      <span className="shrink-0 font-mono text-[10.5px]">
+                                        {formatTaskRuntime(taskRuntimeSeconds(s, now))}
+                                      </span>
+                                    </div>
+                                  </div>
                                 </div>
-                              </div>
-                            );
-                          })
+                              );
+                            })
                           )}
                         </div>
                       )}
@@ -4383,187 +4565,290 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
               </div>
             ) : (
               <>
-                <div className="px-3 py-2 border-b border-line bg-surface space-y-2 shrink-0 text-xs">
-                  <div className="flex flex-wrap items-center gap-1.5">
+                {/* Single-Line Clean Right Workspace Header (Style B1) */}
+                <div className="px-4 py-2.5 border-b border-line bg-surface flex flex-wrap items-center justify-between gap-2 shrink-0 text-xs">
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
                     <button
                       type="button"
                       onClick={() => toggleWideFocus()}
-                      className={`px-2 py-1 inline-flex items-center gap-1 ${
-                        wideFocus ? BTN_ACCENT : BTN_SECONDARY
-                      }`}
-                      title={wideFocus ? '显示左侧机器下拉任务栏' : '收起左侧栏以单独放大右侧会话界面'}
+                      className={`h-7 w-7 inline-flex items-center justify-center rounded-lg shrink-0 ${BTN_SECONDARY}`}
+                      title={wideFocus ? '展开左侧子机列表' : '收起左侧列表'}
                     >
                       {wideFocus ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
-                      <span className="hidden sm:inline">{wideFocus ? '显示侧栏' : '宽屏放大'}</span>
                     </button>
-                    <span className="px-2 py-0.5 rounded bg-brand-soft/60 text-brand-fg font-mono font-medium truncate max-w-40" title={activeNodeName}>
-                      {activeNodeName}
+
+                    <span
+                      className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-brand-soft/60 border border-brand/20 text-brand-fg font-mono font-medium truncate max-w-44 shrink-0"
+                      title={activeNodeName}
+                    >
+                      <Server className="w-3 h-3 shrink-0" />
+                      <span className="truncate">{activeNodeName}</span>
                     </span>
-                    <strong className="min-w-20 flex-1 truncate text-ink"
-                      title={`${activeIndex?.task_name || activeTask.taskName || '未命名任务'} · #${activeTask.taskId}`}>
-                      {activeIndex?.task_name || activeTask.taskName || '未命名任务'}
+                    <span className="text-ink-muted/50">/</span>
+                    <strong
+                      className="truncate max-w-[200px] xl:max-w-[280px] text-ink font-semibold"
+                      title={`${activeIndex?.task_name || activeTask.taskName || '未命名任务'} · #${activeTask.taskId}`}
+                    >
+                      #{activeTask.taskId} {activeIndex?.task_name || activeTask.taskName || '未命名任务'}
                     </strong>
-                    {activeIndex && (
-                      <>
-                        <StatusBadge status={activeIndex.task_status} label={statusLabels[activeIndex.task_status]} />
-                        <span className="text-ink-muted tabular-nums" title="创建时间">{formatTaskCreatedAt(activeIndex.task_created_at)}</span>
-                        <span className="text-ink-muted tabular-nums" title="运行时长">{formatTaskRuntime(taskRuntimeSeconds(activeIndex, now))}</span>
-                      </>
+
+                    {/* Clean Inline Channel Switcher: 主 Agent | Planner | Worker */}
+                    <div className="inline-flex items-center rounded-lg bg-subtle border border-line p-0.5 gap-0.5">
+                      <button
+                        type="button"
+                        onClick={() => setActiveSession({ kind: 'main', seg: currentMainSeg })}
+                        className={`px-2.5 py-1 rounded-md transition-colors whitespace-nowrap ${
+                          activeSession.kind === 'main'
+                            ? 'bg-surface text-ink font-medium shadow-2xs'
+                            : 'text-ink-muted hover:text-ink'
+                        }`}
+                      >
+                        主 Agent{mainSegments.length > 1 ? ` #${effectiveMainSeg}` : ''}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setActiveSession({ kind: 'plan' })}
+                        className={`px-2.5 py-1 rounded-md transition-colors whitespace-nowrap ${
+                          activeSession.kind === 'plan'
+                            ? 'bg-surface text-ink font-medium shadow-2xs'
+                            : 'text-ink-muted hover:text-ink'
+                        }`}
+                      >
+                        Planner
+                      </button>
+                      {intents.length > 0 && (
+                        <select
+                          aria-label="选择 Worker"
+                          value={activeSession.kind === 'intent' ? activeSession.intentId : ''}
+                          onChange={(e) => {
+                            const iid = e.target.value;
+                            if (!iid) {
+                              setActiveSession({ kind: 'main', seg: currentMainSeg });
+                              return;
+                            }
+                            const hit = intents.find((it) => String(it.id) === iid);
+                            setActiveSession({
+                              kind: 'intent',
+                              intentId: iid,
+                              title: String(hit?.title || hit?.description || `Worker #${iid}`),
+                            });
+                          }}
+                          className={`h-6 text-xs bg-transparent border-0 rounded-md px-1.5 max-w-[140px] focus:outline-none cursor-pointer ${
+                            activeSession.kind === 'intent'
+                              ? 'bg-surface text-ink font-medium'
+                              : 'text-ink-muted hover:text-ink'
+                          }`}
+                        >
+                          <option value="">Worker ({intents.length})</option>
+                          {intents.map((it) => (
+                            <option key={String(it.id)} value={String(it.id)}>
+                              #{String(it.id)} {String(it.title || it.description || '')}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                      {activeSession.kind === 'audit' && (
+                        <span className="px-2 py-1 rounded-md bg-surface text-ink font-medium whitespace-nowrap">
+                          系统审计
+                        </span>
+                      )}
+                    </div>
+                    {dirLoading && <RefreshCw className="w-3.5 h-3.5 animate-spin text-ink-muted shrink-0" />}
+                  </div>
+
+                  {/* Right Actions: 实时状态 + 子面板 + 「⋯」菜单（收纳暂停/结单/停止/分段/模型/审计/来源） */}
+                  <div className="flex items-center gap-2 shrink-0">
+                    {hasMore && (
+                      <button
+                        type="button"
+                        disabled={histLoading}
+                        onClick={() => void loadHistory(earliestCursor, true)}
+                        className="text-brand-fg hover:underline whitespace-nowrap"
+                      >
+                        更早历史
+                      </button>
                     )}
-                    <button type="button" onClick={() => {
-                      setTaskViewTab('llm_config');
-                      void loadTaskLlm(activeTask.nodeId, activeTask.taskId);
-                    }} className="inline-flex items-center gap-1 max-w-40 px-2 py-1 rounded-full bg-subtle border border-line text-ink-secondary hover:border-brand"
-                      title={`管理任务模型 ${activeModelSummary}`}>
-                      <Cpu className="w-3 h-3 shrink-0" /><span className="truncate">{activeModelSummary || '任务模型'}</span>
+
+                    <button
+                      type="button"
+                      disabled={histSource === 'archive'}
+                      onClick={() => setLiveStreamEnabled((v) => !v)}
+                      className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-xs whitespace-nowrap shrink-0 transition-colors ${
+                        histSource === 'archive'
+                          ? 'text-ink-muted'
+                          : liveStreamEnabled
+                            ? 'text-emerald-500 hover:bg-emerald-500/10'
+                            : 'text-amber-500 hover:bg-amber-500/10'
+                      }`}
+                      title="点击切换实时更新"
+                    >
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                          histSource === 'archive'
+                            ? 'bg-zinc-500'
+                            : liveStreamEnabled
+                              ? 'bg-emerald-500'
+                              : 'bg-amber-500'
+                        }`}
+                      />
+                      <span>{histSource === 'archive' ? '归档只读' : liveStreamEnabled ? '实时' : '已暂停刷新'}</span>
                     </button>
-                    {activeIndex?.task_status === 'running' && (
-                      <button type="button" disabled={Boolean(pendingAction)}
-                        onClick={() => void changeTaskState('pause')} className={`px-2 py-1 ${BTN_SECONDARY}`}>
-                        {pendingAction === 'pause' ? '暂停中…' : '暂停'}
-                      </button>
-                    )}
-                    {activeIndex?.task_status === 'paused' && (
-                      <button type="button" disabled={Boolean(pendingAction)}
-                        onClick={() => void changeTaskState('resume')} className={`px-2 py-1 ${BTN_SECONDARY}`}>
-                        {pendingAction === 'resume' ? '恢复中…' : '继续'}
-                      </button>
-                    )}
-                    {activeIndex && ['running', 'paused', 'queued', 'pending'].includes(activeIndex.task_status) && (
-                      <>
+
+                    <button
+                      type="button"
+                      onClick={() => jumpNativeTaskPanel(activeTask.nodeId, activeTask.taskId)}
+                      className={`px-2.5 py-1.5 inline-flex items-center gap-1.5 whitespace-nowrap ${BTN_SECONDARY}`}
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" /> 子面板
+                    </button>
+
+                    <details
+                      className="relative"
+                      onBlur={(e) => {
+                        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) e.currentTarget.open = false;
+                      }}
+                    >
+                      <summary
+                        aria-label="任务操作菜单"
+                        className={`cursor-pointer list-none h-8 w-8 inline-flex items-center justify-center rounded-lg ${BTN_SECONDARY}`}
+                        title="任务控制与更多操作"
+                      >
+                        <MoreHorizontal className="w-4 h-4" />
+                      </summary>
+                      <div
+                        className="absolute z-30 right-0 mt-1.5 w-52 rounded-xl border border-line bg-surface shadow-xl p-1 text-xs text-ink"
+                        onClick={(e) => e.currentTarget.closest('details')?.removeAttribute('open')}
+                      >
+                        {activeIndex && (
+                          <div className="px-3 py-1.5 text-[11px] text-ink-muted border-b border-line mb-1 flex items-center justify-between">
+                            <span>{statusLabels[activeIndex.task_status] || activeIndex.task_status}</span>
+                            <span className="font-mono tabular-nums">{formatTaskRuntime(taskRuntimeSeconds(activeIndex, now))}</span>
+                          </div>
+                        )}
+                        {activeIndex?.task_status === 'running' && (
+                          <button
+                            type="button"
+                            disabled={Boolean(pendingAction)}
+                            onClick={() => void changeTaskState('pause')}
+                            className="block w-full text-left px-3 py-2 rounded-lg hover:bg-subtle disabled:opacity-40"
+                          >
+                            {pendingAction === 'pause' ? '暂停中…' : '暂停任务'}
+                          </button>
+                        )}
+                        {activeIndex?.task_status === 'paused' && (
+                          <button
+                            type="button"
+                            disabled={Boolean(pendingAction)}
+                            onClick={() => void changeTaskState('resume')}
+                            className="block w-full text-left px-3 py-2 rounded-lg hover:bg-subtle disabled:opacity-40"
+                          >
+                            {pendingAction === 'resume' ? '恢复中…' : '继续任务'}
+                          </button>
+                        )}
+                        {activeIndex && ['running', 'paused', 'queued', 'pending'].includes(activeIndex.task_status) && (
+                          <>
+                            <button
+                              type="button"
+                              disabled={Boolean(pendingAction) || forceCompleting}
+                              onClick={() => setConfirmForceComplete(true)}
+                              className="block w-full text-left px-3 py-2 rounded-lg hover:bg-subtle text-amber-600 dark:text-amber-400 disabled:opacity-40"
+                            >
+                              {forceCompleting ? '结单中…' : '强制结单'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={Boolean(pendingAction) || forceCompleting}
+                              onClick={() => setConfirmStop(true)}
+                              className="block w-full text-left px-3 py-2 rounded-lg hover:bg-subtle text-rose-600 dark:text-rose-400 disabled:opacity-40"
+                            >
+                              停止任务
+                            </button>
+                            <div className="my-1 border-t border-line" />
+                          </>
+                        )}
                         <button
                           type="button"
-                          disabled={Boolean(pendingAction) || forceCompleting}
-                          onClick={() => setConfirmForceComplete(true)}
-                          className={`px-2 py-1 text-amber-600 dark:text-amber-400 ${BTN_SECONDARY}`}
-                          title="终止未完成意图并强制转为已完成，自动触发凭据提取"
+                          className="flex items-center justify-between w-full text-left px-3 py-2 rounded-lg hover:bg-subtle"
+                          onClick={() => {
+                            setTaskViewTab('llm_config');
+                            void loadTaskLlm(activeTask.nodeId, activeTask.taskId);
+                          }}
                         >
-                          {forceCompleting ? '结单中…' : '强制结单'}
+                          <span>任务模型</span>
+                          <span className="font-mono text-[10px] text-ink-muted truncate max-w-[96px]">
+                            {activeModelSummary || '默认'}
+                          </span>
                         </button>
-                        <button type="button" disabled={Boolean(pendingAction) || forceCompleting} onClick={() => setConfirmStop(true)}
-                          className={`px-2 py-1 text-rose-600 dark:text-rose-400 ${BTN_SECONDARY}`}>停止</button>
-                      </>
-                    )}
-                    <button type="button" onClick={() => jumpNativeTaskPanel(activeTask.nodeId, activeTask.taskId)}
-                      className={`px-2 py-1 inline-flex items-center gap-1 ${BTN_PRIMARY}`}>
-                      <ExternalLink className="w-3.5 h-3.5" /> 进入子面板
-                    </button>
-                    <details className="relative" onBlur={(e) => {
-                      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) e.currentTarget.open = false;
-                    }}>
-                      <summary aria-label="更多任务操作" className={`cursor-pointer list-none px-2 py-1 ${BTN_SECONDARY}`}>更多 ▾</summary>
-                      <div className="absolute z-10 right-0 mt-1 w-36 rounded-lg border border-line bg-surface shadow-lg p-1 text-ink"
-                        onClick={(e) => e.currentTarget.closest('details')?.removeAttribute('open')}>
-                        <button type="button" className="block w-full text-left px-3 py-2 hover:bg-subtle"
-                          onClick={() => setTaskViewTab('llm_records')}>模型调用记录</button>
-                        <button type="button" className="block w-full text-left px-3 py-2 hover:bg-subtle"
-                          onClick={() => setTaskViewTab('task_intel')}>任务战果</button>
-                        <a className="block px-3 py-2 hover:bg-subtle"
-                          href={withTokenQuery(`/api/sessions/archive/export?node_id=${encodeURIComponent(activeTask.nodeId)}&task_id=${encodeURIComponent(activeTask.taskId)}&format=md`)}>
+                        <button
+                          type="button"
+                          className="block w-full text-left px-3 py-2 rounded-lg hover:bg-subtle"
+                          onClick={() => setTaskViewTab('llm_records')}
+                        >
+                          模型调用记录
+                        </button>
+                        <button
+                          type="button"
+                          className="block w-full text-left px-3 py-2 rounded-lg hover:bg-subtle"
+                          onClick={() => setTaskViewTab('task_intel')}
+                        >
+                          任务战果
+                        </button>
+                        <button
+                          type="button"
+                          className="block w-full text-left px-3 py-2 rounded-lg hover:bg-subtle"
+                          onClick={() => setActiveSession({ kind: 'audit' })}
+                        >
+                          系统审计日志
+                        </button>
+                        <div className="my-1 border-t border-line" />
+                        {mainSegments.length > 1 && (
+                          <div className="px-3 py-1.5 space-y-1">
+                            <div className="text-[10px] text-ink-muted">切换主 Agent 分段</div>
+                            <div className="flex flex-wrap gap-1">
+                              {mainSegments.map((seg) => (
+                                <button
+                                  key={seg.seq}
+                                  type="button"
+                                  onClick={() => setActiveSession({ kind: 'main', seg: seg.seq })}
+                                  className={`px-2 py-0.5 rounded font-mono text-[11px] border ${
+                                    activeSession.kind === 'main' && seg.seq === effectiveMainSeg
+                                      ? 'bg-primary text-primary-ink border-primary'
+                                      : 'bg-subtle border-line text-ink-secondary hover:text-ink'
+                                  }`}
+                                >
+                                  #{seg.seq}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                        <button
+                          type="button"
+                          disabled={dirLoading || Boolean(dirError)}
+                          onClick={() => void handleNewMainSegment()}
+                          className="block w-full text-left px-3 py-2 rounded-lg hover:bg-subtle disabled:opacity-40"
+                        >
+                          新建主 Agent 分段
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDataSource((d) => (d === 'auto' ? 'archive' : 'auto'))}
+                          className="flex items-center justify-between w-full text-left px-3 py-2 rounded-lg hover:bg-subtle"
+                        >
+                          <span>数据来源</span>
+                          <span className="text-[11px] text-ink-muted">
+                            {dataSource === 'auto' ? '直连优先' : '本地归档'}
+                          </span>
+                        </button>
+                        <a
+                          className="block px-3 py-2 rounded-lg hover:bg-subtle"
+                          href={withTokenQuery(`/api/sessions/archive/export?node_id=${encodeURIComponent(activeTask.nodeId)}&task_id=${encodeURIComponent(activeTask.taskId)}&format=md`)}
+                        >
                           导出 Markdown
                         </a>
                       </div>
                     </details>
                   </div>
-
-                  {/* Agent Chat Sub-Channel Switcher (Main segments, Planner, System Audit, Workers) */}
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {(mainSegments.length > 0 ? mainSegments : [{ seq: currentMainSeg, created_at: '' }]).map(
-                        (seg) => {
-                          const active = activeSession.kind === 'main' && seg.seq === effectiveMainSeg;
-                          return (
-                            <button
-                              key={seg.seq}
-                              type="button"
-                              onClick={() => setActiveSession({ kind: 'main', seg: seg.seq })}
-                              className={`px-2.5 py-1 rounded-md border transition-colors whitespace-nowrap ${
-                                active
-                                  ? 'bg-brand text-white border-brand'
-                                  : 'bg-subtle border-line text-ink-secondary hover:text-ink'
-                              }`}
-                            >
-                              主 Agent #{seg.seq}
-                            </button>
-                          );
-                        },
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => void handleNewMainSegment()}
-                        disabled={dirLoading || Boolean(dirError)}
-                        className={`px-2 py-1 text-xs inline-flex items-center gap-1 whitespace-nowrap ${BTN_SECONDARY}`}
-                      >
-                        <Plus className="w-3 h-3" /> 新段
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setActiveSession({ kind: 'plan' })}
-                        className={`px-2.5 py-1 rounded-md border whitespace-nowrap ${
-                          activeSession.kind === 'plan'
-                            ? 'bg-brand text-white border-brand'
-                            : 'bg-subtle border-line text-ink-secondary hover:text-ink'
-                        }`}
-                      >
-                        Planner
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setActiveSession({ kind: 'audit' })}
-                        className={`px-2.5 py-1 rounded-md border whitespace-nowrap ${
-                          activeSession.kind === 'audit'
-                            ? 'bg-brand text-white border-brand'
-                            : 'bg-subtle border-line text-ink-secondary hover:text-ink'
-                        }`}
-                      >
-                        系统审计
-                      </button>
-                      {intents.length > 0 && (
-                        <div className="w-48 shrink-0">
-                          <select
-                            value={activeSession.kind === 'intent' ? activeSession.intentId : ''}
-                            onChange={(e) => {
-                              const iid = e.target.value;
-                              if (!iid) {
-                                setActiveSession({ kind: 'main', seg: currentMainSeg });
-                                return;
-                              }
-                              const hit = intents.find((it) => String(it.id) === iid);
-                              setActiveSession({
-                                kind: 'intent',
-                                intentId: iid,
-                                title: String(hit?.title || hit?.description || `Worker #${iid}`),
-                              });
-                            }}
-                            className={`${SELECT_CLS} h-7 text-xs px-2`}
-                          >
-                            <option value="">切换 Worker ({intents.length})...</option>
-                            {intents.map((it) => (
-                              <option key={String(it.id)} value={String(it.id)}>
-                                #{String(it.id)} {String(it.title || it.description || '')}
-                              </option>
-                            ))}
-                          </select>
-                        </div>
-                      )}
-                      {dirLoading && <RefreshCw className="w-3.5 h-3.5 animate-spin text-ink-muted" />}
-                      <div className="ml-auto flex items-center gap-1.5">
-                        {hasMore && (
-                          <button type="button" disabled={histLoading} onClick={() => void loadHistory(earliestCursor, true)}
-                            className="text-brand-fg hover:underline">更早历史</button>
-                        )}
-                        <select aria-label="会话来源" value={dataSource}
-                          onChange={(e) => setDataSource(e.target.value as 'auto' | 'archive')}
-                          className={`${SELECT_CLS} h-7 w-auto text-xs px-2`}>
-                          <option value="auto">直连优先</option>
-                          <option value="archive">本地归档</option>
-                        </select>
-                        <button type="button" disabled={histSource === 'archive'}
-                          onClick={() => setLiveStreamEnabled((v) => !v)}
-                          className={`px-2 py-1 ${BTN_SECONDARY}`} title="切换会话实时更新">
-                          {histSource === 'archive' ? '只读' : liveStreamEnabled ? '● 实时' : '更新已暂停'}
-                        </button>
-                      </div>
-                    </div>
                 </div>
 
                 {taskViewTab === 'chat' && taskPendingScopes.length > 0 && (
@@ -4946,106 +5231,128 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                               ))}
                             </div>
                           )}
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            {broadcastTemplates.map((tpl) => {
-                              const catMeta = BROADCAST_CATEGORY_META[tpl.category || 'custom'];
-                              return (
-                                <button
-                                  key={tpl.id}
-                                  type="button"
-                                  onClick={() => {
-                                    setActiveChatText(tpl.content);
-                                    composerRef.current?.focus();
-                                  }}
-                                  className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-subtle border border-line text-[11px] text-ink-secondary hover:text-ink hover:border-brand/50 transition-colors"
-                                  title={`[${catMeta.label}] ${tpl.content}`}
-                                >
-                                  <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${catMeta.dot}`} />
-                                  <span className="max-w-[180px] truncate">{tpl.name}</span>
-                                </button>
-                              );
-                            })}
-                            {quickPhrases
-                              .filter((p) => broadcastTemplates.length === 0 || !DEFAULT_QUICK_PHRASES_SET.has(p))
-                              .map((phrase, idx) => (
-                                <span
-                                  key={`${idx}-${phrase}`}
-                                  className="inline-flex items-center rounded-full bg-subtle border border-line text-[11px] text-ink-secondary hover:border-brand/50"
-                                >
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setActiveChatText(phrase);
-                                      composerRef.current?.focus();
-                                    }}
-                                    className="px-2.5 py-0.5 max-w-[220px] truncate hover:text-ink"
-                                    title={phrase}
-                                  >
-                                    {phrase}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => saveQuickPhrases(quickPhrases.filter((p) => p !== phrase))}
-                                    className="pr-2 pl-0.5 text-ink-muted hover:text-rose-500"
-                                    title="删除快捷短语"
-                                  >
-                                    ×
-                                  </button>
-                                </span>
-                              ))}
-                            {addingPhrase ? (
-                              <div className="inline-flex items-center gap-1">
-                                <input
-                                  value={newPhraseInput}
-                                  onChange={(e) => setNewPhraseInput(e.target.value)}
-                                  onKeyDown={(e) => {
-                                    if (e.key === 'Enter' && newPhraseInput.trim()) {
-                                      e.preventDefault();
-                                      saveQuickPhrases([...quickPhrases, newPhraseInput.trim()]);
-                                      setNewPhraseInput('');
-                                      setAddingPhrase(false);
-                                    } else if (e.key === 'Escape') {
-                                      setAddingPhrase(false);
-                                    }
-                                  }}
-                                  placeholder="输入新短语回车保存..."
-                                  className={`${INPUT_CLS} h-6 text-[11px] w-48 px-2`}
-                                />
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    if (newPhraseInput.trim()) {
-                                      saveQuickPhrases([...quickPhrases, newPhraseInput.trim()]);
-                                      setNewPhraseInput('');
-                                    }
-                                    setAddingPhrase(false);
-                                  }}
-                                  className={`px-2 h-6 text-[11px] ${BTN_SECONDARY}`}
-                                >
-                                  保存
-                                </button>
+                          <div className="relative rounded-2xl border border-line-strong bg-subtle/40 px-3.5 pt-2.5 pb-2 space-y-2 focus-within:border-brand/60 transition-colors">
+                            {/* On-demand Quick Prompts Popover (Zero resting chip clutter) */}
+                            {quickPromptsOpen && (
+                              <div className="absolute bottom-full left-0 mb-2 w-full max-w-xl rounded-xl border border-line bg-surface shadow-2xl p-3 space-y-2.5 z-30 text-xs">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-semibold text-ink">快捷指令</span>
+                                  <div className="flex items-center gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setQuickPromptsOpen(false);
+                                        openBroadcastModal();
+                                      }}
+                                      className="text-brand-fg hover:underline inline-flex items-center gap-1"
+                                    >
+                                      <Sliders className="w-3 h-3" /> 管理模板
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setQuickPromptsOpen(false)}
+                                      className="p-0.5 text-ink-muted hover:text-ink"
+                                    >
+                                      <X className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                </div>
+                                <div className="flex flex-wrap gap-1.5 max-h-48 overflow-y-auto">
+                                  {broadcastTemplates.map((tpl) => {
+                                    const catMeta = BROADCAST_CATEGORY_META[tpl.category || 'custom'];
+                                    return (
+                                      <button
+                                        key={tpl.id}
+                                        type="button"
+                                        onClick={() => {
+                                          setActiveChatText(tpl.content);
+                                          setQuickPromptsOpen(false);
+                                          composerRef.current?.focus();
+                                        }}
+                                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-subtle border border-line text-[11px] text-ink-secondary hover:text-ink hover:border-brand/50 transition-colors"
+                                        title={`[${catMeta.label}] ${tpl.content}`}
+                                      >
+                                        <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${catMeta.dot}`} />
+                                        <span className="max-w-[220px] truncate">{tpl.name}</span>
+                                      </button>
+                                    );
+                                  })}
+                                  {quickPhrases
+                                    .filter((p) => broadcastTemplates.length === 0 || !DEFAULT_QUICK_PHRASES_SET.has(p))
+                                    .map((phrase, idx) => (
+                                      <span
+                                        key={`${idx}-${phrase}`}
+                                        className="inline-flex items-center rounded-lg bg-subtle border border-line text-[11px] text-ink-secondary hover:border-brand/50"
+                                      >
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setActiveChatText(phrase);
+                                            setQuickPromptsOpen(false);
+                                            composerRef.current?.focus();
+                                          }}
+                                          className="px-2.5 py-1 max-w-[220px] truncate hover:text-ink"
+                                          title={phrase}
+                                        >
+                                          {phrase}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => saveQuickPhrases(quickPhrases.filter((p) => p !== phrase))}
+                                          className="pr-2 pl-0.5 text-ink-muted hover:text-rose-500"
+                                          title="删除短语"
+                                        >
+                                          ×
+                                        </button>
+                                      </span>
+                                    ))}
+                                </div>
+                                {addingPhrase ? (
+                                  <div className="flex items-center gap-1.5 pt-1 border-t border-line">
+                                    <input
+                                      value={newPhraseInput}
+                                      onChange={(e) => setNewPhraseInput(e.target.value)}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter' && newPhraseInput.trim()) {
+                                          e.preventDefault();
+                                          saveQuickPhrases([...quickPhrases, newPhraseInput.trim()]);
+                                          setNewPhraseInput('');
+                                          setAddingPhrase(false);
+                                        } else if (e.key === 'Escape') {
+                                          setAddingPhrase(false);
+                                        }
+                                      }}
+                                      placeholder="输入新短语后按回车保存"
+                                      className={`${INPUT_CLS} h-7 text-xs flex-1 px-2`}
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        if (newPhraseInput.trim()) {
+                                          saveQuickPhrases([...quickPhrases, newPhraseInput.trim()]);
+                                          setNewPhraseInput('');
+                                        }
+                                        setAddingPhrase(false);
+                                      }}
+                                      className={`px-2.5 h-7 text-xs ${BTN_SECONDARY}`}
+                                    >
+                                      保存
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <div className="pt-1 border-t border-line">
+                                    <button
+                                      type="button"
+                                      onClick={() => setAddingPhrase(true)}
+                                      className="text-[11px] text-ink-muted hover:text-ink inline-flex items-center gap-1"
+                                    >
+                                      <Plus className="w-3 h-3" /> 新增自定义短语
+                                    </button>
+                                  </div>
+                                )}
                               </div>
-                            ) : (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={() => setAddingPhrase(true)}
-                                  className="px-2 py-0.5 rounded-full border border-dashed border-line text-[11px] text-ink-muted hover:text-ink hover:border-line-strong inline-flex items-center gap-1"
-                                >
-                                  <Plus className="w-3 h-3" /> 快捷短语
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={openBroadcastModal}
-                                  className="px-2 py-0.5 rounded-full border border-line bg-surface text-[11px] text-ink-muted hover:text-brand-fg hover:border-brand/40 inline-flex items-center gap-1"
-                                  title="打开群发与战术模板管理弹窗"
-                                >
-                                  <Sliders className="w-3 h-3" /> 管理模板
-                                </button>
-                              </>
                             )}
-                          </div>
-                          <div className="flex items-end gap-2">
+
                             <input
                               ref={chatFileRef}
                               type="file"
@@ -5053,15 +5360,6 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                               className="hidden"
                               onChange={(e) => void handleUploadChatFiles(e.target.files)}
                             />
-                            <button
-                              type="button"
-                              disabled={uploadingChat}
-                              onClick={() => chatFileRef.current?.click()}
-                              className={`h-9 px-3 flex items-center ${BTN_SECONDARY}`}
-                              title="上传附件到当前任务"
-                            >
-                              <Paperclip className={`w-4 h-4 ${uploadingChat ? 'animate-pulse' : ''}`} />
-                            </button>
                             <textarea
                               ref={composerRef}
                               rows={2}
@@ -5071,35 +5369,67 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                                 if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
                                   e.preventDefault();
                                   void handleSendSingleChat();
+                                } else if (e.key === 'Escape' && quickPromptsOpen) {
+                                  setQuickPromptsOpen(false);
                                 }
                               }}
-                              placeholder={`给 ${activeNodeName} · #${activeTask.taskId}（段 #${effectiveMainSeg}）主 Agent 发消息（草稿仅属本任务）...`}
-                              className={`${TEXTAREA_CLS} text-xs resize-none min-h-[38px]`}
+                              placeholder={`给 ${activeNodeName} · #${activeTask.taskId} 主 Agent 发送消息（Ctrl + Enter）`}
+                              className="w-full bg-transparent border-0 text-xs text-ink placeholder:text-ink-muted focus:outline-none resize-none min-h-[38px]"
                             />
-                            {chatRunning && (
-                              <button
-                                type="button"
-                                onClick={() => void handleStopChat()}
-                                title="主 Agent 正在思考或调用工具中，点击立即中断本轮回复"
-                                className="h-9 px-3 rounded-lg border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-400 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap"
-                              >
-                                <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-pulse" />
-                                <Square className="w-3.5 h-3.5" /> 停止回复
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              disabled={!historyView || sendingChat || uploadingChat || (!chatText.trim() && chatAttachments.length === 0)}
-                              onClick={() => void handleSendSingleChat()}
-                              className={`h-9 px-4 text-xs flex items-center gap-1.5 whitespace-nowrap ${BTN_PRIMARY}`}
-                            >
-                              <Send className="w-3.5 h-3.5" /> 发送
-                            </button>
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={uploadingChat}
+                                  onClick={() => chatFileRef.current?.click()}
+                                  className={`h-7 px-2.5 text-xs inline-flex items-center gap-1.5 ${BTN_SECONDARY}`}
+                                  title="上传附件至当前任务"
+                                >
+                                  <Paperclip className={`w-3.5 h-3.5 ${uploadingChat ? 'animate-pulse' : ''}`} />
+                                  <span>附件</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setQuickPromptsOpen((v) => !v)}
+                                  className={`h-7 px-2.5 text-xs inline-flex items-center gap-1 ${
+                                    quickPromptsOpen
+                                      ? 'rounded-lg border border-brand bg-brand-soft text-brand-fg font-medium'
+                                      : BTN_SECONDARY
+                                  }`}
+                                >
+                                  <Sparkles className="w-3 h-3" />
+                                  <span>快捷指令</span>
+                                  <ChevronDown className={`w-3 h-3 transition-transform ${quickPromptsOpen ? 'rotate-180' : ''}`} />
+                                </button>
+                              </div>
+
+                              <div className="flex items-center gap-2">
+                                {chatRunning && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleStopChat()}
+                                    title="中断当前回复"
+                                    className="h-8 px-2.5 rounded-lg border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-400 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
+                                  >
+                                    <Square className="w-3 h-3" /> 停止回复
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  disabled={!historyView || sendingChat || uploadingChat || (!chatText.trim() && chatAttachments.length === 0)}
+                                  onClick={() => void handleSendSingleChat()}
+                                  title="发送 (Ctrl + Enter)"
+                                  className="h-8 w-8 rounded-full bg-primary text-primary-ink hover:opacity-90 disabled:opacity-35 inline-flex items-center justify-center transition-opacity shrink-0"
+                                >
+                                  <ArrowUp className="w-4 h-4" />
+                                </button>
+                              </div>
+                            </div>
                           </div>
                         </>
                       ) : (
                         <div className="flex flex-wrap items-center justify-between gap-2 py-1 text-xs text-ink-muted">
-                          <span>当前正在查看只读历史 / 子通道视图（左侧勾选复选框可随时开启多任务群发）</span>
+                          <span>当前为只读视图（归档或子通道）</span>
                           <button
                             type="button"
                             onClick={() => {
@@ -5108,7 +5438,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                             }}
                             className={`px-3 py-1.5 ${BTN_PRIMARY}`}
                           >
-                            切回主 Agent 实时对话
+                            返回主 Agent 对话
                           </button>
                         </div>
                       )}
@@ -5704,189 +6034,51 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
         </div>
       )}
 
-      {/* Tab 3: Grouped Plaintext Credential Pool (oai: / ant: / gemini: / or:) */}
+      {/* Tab 3: Grouped Plaintext Credential Pool (2-Row Apple Minimal Toolbar) */}
       {tab === 'credentials' && (
         <div className="space-y-3 text-xs">
-          {/* Global Multi-Vault Credential Lookup & Batch Reconciliation Panel */}
-          <CredentialGlobalLookupPanel
-            inputRef={credLookupInputRef}
-            lookupQuery={credLookupQuery}
-            onLookupQueryChange={setCredLookupQuery}
-            revealSecrets={revealSecrets}
-            visibleActiveIds={new Set(visibleCredById.keys())}
-            onLocateActiveItem={handleLocateActiveCredential}
-            onRestoreArchivedItem={async (item) => {
-              await handleRestoreDismissed([item], '归档凭据');
-            }}
-            onSwitchToArchivedVault={(qTok) => {
-              setCredVaultMode('archived');
-              setSearch(qTok);
-            }}
-            onAfterManualAdd={async () => {
-              await Promise.all([loadHubData(), loadArchivedCredentials()]);
-            }}
-            notify={notify}
-          />
-
-          {/* Compact Top Filter Card (Dual-Vault Switcher + Provider Pills + AI Tier Filter + Utilities) */}
+          {/* Compact 2-Row Filter & Action Bar */}
           <div className="bg-surface border border-line rounded-xl p-3 space-y-2.5">
-            {/* Row 0: Dual-Vault Switcher (Active Pool vs Encrypted Historical Archive) */}
-            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-line/70">
-              <div className="inline-flex items-center rounded-lg bg-subtle border border-line p-0.5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setCredVaultMode('active');
-                    setSelectedCredIds({});
-                  }}
-                  className={`px-3 py-1 rounded-md font-semibold transition-colors inline-flex items-center gap-1.5 tabular-nums ${
-                    credVaultMode === 'active'
-                      ? 'bg-surface text-ink shadow-sm border border-line/80'
-                      : 'text-ink-secondary hover:text-ink'
-                  }`}
-                >
-                  <span>⚡ 当前活跃池 ({apiActiveCredsCount})</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setCredVaultMode('archived');
-                    setSelectedCredIds({});
-                  }}
-                  className={`px-3 py-1 rounded-md font-semibold transition-colors inline-flex items-center gap-1.5 tabular-nums ${
-                    credVaultMode === 'archived'
-                      ? 'bg-surface text-brand-fg shadow-sm border border-brand/40'
-                      : 'text-ink-secondary hover:text-ink'
-                  }`}
-                >
-                  <Archive className="w-3.5 h-3.5" />
-                  <span>
-                    历史归档库 ({apiArchivedCreds.length})
-                  </span>
-                </button>
-              </div>
-
-              <div className="text-[11px] text-ink-muted flex flex-wrap items-center gap-2">
-                {credVaultMode === 'archived' ? (
-                  <span>
-                    加密快照 · 节点释放后仍保留 · 防回流已拦截{' '}
-                    <span className="font-mono font-semibold text-ink-secondary">
-                      {intel?.totals?.dismissed_credentials ?? archivedCredentials.length}
-                    </span>{' '}
-                    条
-                  </span>
-                ) : (
-                  <span>
-                    归档后永久保留且同步不回流
-                  </span>
-                )}
-              </div>
-            </div>
-
-            {/* Row 0.5: Per-Machine Source Filter Pills (works in both Active Pool & Historical Archive) */}
-            {credMachinePills.items.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5 pb-2 border-b border-line/70">
-                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-ink-secondary mr-0.5">
-                  <Server className="w-3.5 h-3.5 text-brand-fg" />
-                  <span>按机器查看：</span>
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setNodeFilter('')}
-                  className={`px-2.5 py-0.5 rounded-full border text-[11px] font-medium transition-colors tabular-nums ${
-                    !nodeFilter
-                      ? 'bg-primary text-primary-ink border-primary'
-                      : 'bg-subtle border-line text-ink-secondary hover:text-ink'
-                  }`}
-                >
-                  全部机器 ({credMachinePills.totalCount})
-                </button>
-                {credMachinePills.items.map((m) => {
-                  const active = nodeFilter === m.id;
-                  return (
-                    <button
-                      key={m.id}
-                      type="button"
-                      onClick={() => setNodeFilter(active ? '' : m.id)}
-                      className={`px-2.5 py-0.5 rounded-full border text-[11px] font-mono transition-colors tabular-nums ${
-                        active
-                          ? 'bg-brand text-white border-brand font-semibold'
-                          : m.count > 0
-                            ? 'bg-subtle border-line text-ink-secondary hover:text-ink hover:border-brand/40'
-                            : 'bg-subtle/40 border-line/60 text-ink-muted hover:text-ink-secondary'
-                      }`}
-                      title={`仅查看机器 ${m.name} 产出的凭据（再次点击恢复全部机器）`}
-                    >
-                      {m.name} ({m.count})
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-
+            {/* Row 1: Vault + Read State | Core Actions */}
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-1.5">
-                {(() => {
-                  const firstNonCoreVisible = PROVIDER_ORDER.find((k) => !CORE_SUPPLY_GROUP_SET.has(k));
-                  return (['all', ...PROVIDER_ORDER] as const).map((p) => {
-                    const isCore = p === 'all' || CORE_SUPPLY_GROUP_SET.has(p as SupplyProviderKey);
-                    if (onlySupplyProviders && !isCore) return null;
-                    const cnt = providerCounts[p] || 0;
-                    const active = credProviderFilter === p;
-                    const meta = p === 'all' ? null : SUPPLY_PROVIDER_META[p as SupplyProviderKey];
-                    const pillLabel = p === 'all' ? '全部' : meta?.tabLabel || p;
-                    return (
-                      <React.Fragment key={p}>
-                        {!onlySupplyProviders && p === firstNonCoreVisible && (
-                          <span className="h-4 w-px bg-line/80 mx-0.5 self-center" aria-hidden="true" />
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => setCredProviderFilter(p)}
-                          title={meta ? `${meta.label} · ${meta.pasteHint}` : '显示全部厂商分组'}
-                          className={`px-2.5 py-1 rounded-lg border font-medium transition-colors tabular-nums ${
-                            active
-                              ? 'bg-primary text-primary-ink border-primary'
-                              : cnt === 0
-                                ? 'bg-subtle/40 border-line/60 text-ink-muted hover:text-ink-secondary'
-                                : !isCore
-                                  ? 'bg-subtle/60 border-line/80 text-ink-secondary hover:text-ink'
-                                  : 'bg-subtle border-line text-ink-secondary hover:text-ink'
-                          }`}
-                        >
-                          {pillLabel} ({cnt})
-                        </button>
-                      </React.Fragment>
-                    );
-                  });
-                })()}
-                <label
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-medium cursor-pointer select-none transition-colors ${
-                    onlySupplyProviders
-                      ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-700 dark:text-emerald-300'
-                      : 'bg-subtle border-line text-ink-secondary hover:text-ink'
-                  }`}
-                  title="默认仅显示核心 8 组厂商，取消勾选查看全部"
-                >
-                  <input
-                    type="checkbox"
-                    checked={onlySupplyProviders}
-                    onChange={(e) => updateOnlySupplyProviders(e.target.checked)}
-                  />
-                  <span>
-                    仅看核心厂商
-                    {hiddenNonSupplyCount > 0
-                      ? onlySupplyProviders
-                        ? ` (已藏 ${hiddenNonSupplyCount})`
-                        : ` (可藏 ${hiddenNonSupplyCount})`
-                      : ''}
-                  </span>
-                </label>
-              </div>
-
               <div className="flex flex-wrap items-center gap-2">
+                <div className="inline-flex items-center rounded-lg bg-subtle border border-line p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCredVaultMode('active');
+                      setCredProviderFilter('all');
+                      setCredTierFilter('all');
+                      setSelectedCredIds({});
+                    }}
+                    className={`px-3 py-1 rounded-md font-medium transition-colors tabular-nums ${
+                      credVaultMode === 'active'
+                        ? 'bg-surface text-ink shadow-2xs'
+                        : 'text-ink-muted hover:text-ink'
+                    }`}
+                  >
+                    当前 ({apiActiveCredsCount})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCredVaultMode('archived');
+                      setCredProviderFilter('all');
+                      setCredTierFilter('all');
+                      setSelectedCredIds({});
+                    }}
+                    className={`px-3 py-1 rounded-md font-medium transition-colors tabular-nums ${
+                      credVaultMode === 'archived'
+                        ? 'bg-surface text-ink shadow-2xs'
+                        : 'text-ink-muted hover:text-ink'
+                    }`}
+                  >
+                    已归档 ({apiArchivedVisibleCount})
+                  </button>
+                </div>
+
                 {credVaultMode === 'active' && (
-                  <div className="inline-flex items-center rounded-lg bg-subtle border border-line p-0.5">
+                  <div className="inline-flex items-center rounded-lg bg-subtle border border-line p-0.5 text-[11px]">
                     {(
                       [
                         { key: 'unread', label: '未读', cnt: readStatusCounts.unread },
@@ -5902,8 +6094,8 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                           onClick={() => updateCredReadFilter(opt.key)}
                           className={`px-2.5 py-1 rounded-md font-medium transition-colors tabular-nums ${
                             active
-                              ? 'bg-surface text-ink shadow-sm border border-line/80'
-                              : 'text-ink-secondary hover:text-ink'
+                              ? 'bg-surface text-ink shadow-2xs'
+                              : 'text-ink-muted hover:text-ink'
                           }`}
                         >
                           {opt.label} ({opt.cnt})
@@ -5912,356 +6104,39 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                     })}
                   </div>
                 )}
-
-                <label
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] cursor-pointer select-none ${
-                    hideMockCredentials
-                      ? 'bg-subtle border-line text-ink'
-                      : 'bg-amber-500/10 border-amber-500/30 text-amber-700 dark:text-amber-300'
-                  }`}
-                  title="自动隐藏目标源码中的单元测试假词（如 -test、MockTest、1234567890abcdef 等占位符）"
-                >
-                  <input
-                    type="checkbox"
-                    checked={hideMockCredentials}
-                    onChange={(e) => updateHideMockCredentials(e.target.checked)}
-                  />
-                  <span>
-                    过滤假 Key{hiddenMockCredCount > 0 ? ` (${hiddenMockCredCount})` : ''}
-                  </span>
-                </label>
-
-                <label
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] cursor-pointer select-none ${
-                    hideInvalidCredentials
-                      ? 'bg-subtle border-line text-ink'
-                      : 'bg-rose-500/10 border-rose-500/30 text-rose-600 dark:text-rose-300'
-                  }`}
-                  title="勾选后，在列表与一键复制时自动排除会话中已确认 401/吊销失效的废 Key"
-                >
-                  <input
-                    type="checkbox"
-                    checked={hideInvalidCredentials}
-                    onChange={(e) => updateHideInvalidCredentials(e.target.checked)}
-                  />
-                  <span>
-                    隐藏已失效{hiddenInvalidCredCount > 0 ? ` (${hiddenInvalidCredCount})` : ''}
-                  </span>
-                </label>
-
-                <label
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] cursor-pointer select-none ${
-                    hideOpenAiBonusRisk
-                      ? 'bg-amber-500/15 border-amber-500/40 text-amber-800 dark:text-amber-200 font-medium'
-                      : 'bg-subtle border-line text-ink-secondary hover:text-ink'
-                  }`}
-                  title={OPENAI_CREDITS_BONUS_NOTICE}
-                >
-                  <input
-                    type="checkbox"
-                    checked={hideOpenAiBonusRisk}
-                    onChange={(e) => updateHideOpenAiBonusRisk(e.target.checked)}
-                  />
-                  <span>
-                    过滤赠金高危{hiddenOpenAiBonusRiskCount > 0 ? ` (${hiddenOpenAiBonusRiskCount})` : ''}
-                  </span>
-                </label>
-
-                <button
-                  type="button"
-                  onClick={() => setCredSelectMode((v) => !v)}
-                  className={`px-2.5 py-1 ${credSelectMode ? BTN_ACCENT : BTN_SECONDARY}`}
-                >
-                  {credSelectMode ? '返回纯文本划选' : '手动点选挑拣'}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => updateRevealSecrets()}
-                  className={`px-2.5 py-1 inline-flex items-center gap-1 ${
-                    revealSecrets ? BTN_SECONDARY : BTN_ACCENT
-                  }`}
-                >
-                  {revealSecrets ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                  {revealSecrets ? '打码预览' : '恢复明文'}
-                </button>
-
-                {credVaultMode === 'active' ? (
-                  <>
-                    <button
-                      type="button"
-                      disabled={markingHarvested || queryFilteredCredentials.every((c) => !c.is_harvested)}
-                      onClick={() => void handleResetHarvested()}
-                      className={`px-2.5 py-1 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
-                      title="清空全部已读标记，恢复为未读状态"
-                    >
-                      <RotateCcw className="w-3.5 h-3.5" /> 重置已读
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={dismissingCredentials || !queryFilteredCredentials.some((c) => c.is_harvested)}
-                      onClick={() => {
-                        const readItems = queryFilteredCredentials.filter((c) => c.is_harvested);
-                        void handleDismissCredentials(readItems, '已读凭据');
-                      }}
-                      className={`px-2.5 py-1 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
-                      title="将当前已读凭据移入历史归档库（加密保存快照，且旧 VPS 节点同步不会回流）"
-                    >
-                      <Archive className="w-3.5 h-3.5" /> 归档已读 (
-                      {queryFilteredCredentials.filter((c) => c.is_harvested).length})
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={dismissingCredentials || visibleCredentials.length === 0}
-                      onClick={() => void handleDismissCredentials(visibleCredentials, '当前视图全部凭据')}
-                      className="px-2.5 py-1 rounded-lg border border-line bg-surface hover:border-brand/50 hover:text-brand-fg text-ink-secondary inline-flex items-center gap-1 disabled:opacity-40 transition-colors"
-                      title="将当前筛选视图下的全部凭据移入历史归档库（加密保存快照，且旧 VPS 节点同步不会回流）"
-                    >
-                      <Archive className="w-3.5 h-3.5" /> 归档当前全部 ({visibleCredentials.length})
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={dismissingCredentials || visibleCredentials.length === 0}
-                      onClick={() =>
-                        void handleDismissCredentials(visibleCredentials, '当前视图全部凭据', { purgeOnly: true })
-                      }
-                      className="px-2.5 py-1 rounded-lg border border-line bg-surface hover:border-rose-500/40 hover:text-rose-500 text-ink-secondary inline-flex items-center gap-1 disabled:opacity-40 transition-colors"
-                      title="清理当前列表凭据并保留防重哈希（不入归档）"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" /> 清理并防重 ({visibleCredentials.length})
-                    </button>
-
-                    <a
-                      href={withTokenQuery(
-                        `/api/sessions/credentials/export?format=csv${hideInvalidCredentials ? '&exclude_invalid=1' : ''}${hideOpenAiBonusRisk ? '&exclude_openai_bonus_risk=1' : ''}${nodeFilter ? `&node_id=${encodeURIComponent(nodeFilter)}` : ''}`,
-                      )}
-                      className={`px-2.5 py-1 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
-                    >
-                      <Download className="w-3.5 h-3.5" /> 导出 CSV
-                    </a>
-                  </>
-                ) : (
-                  <>
-                    {archivedRevivablePaid.length > 0 && (
-                      <button
-                        type="button"
-                        disabled={dismissingCredentials}
-                        onClick={() =>
-                          void handleRestoreDismissed(archivedRevivablePaid, '归档库中复测付费可用的凭据')
-                        }
-                        className="px-2.5 py-1 rounded-lg border border-emerald-500/40 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-700 dark:text-emerald-300 font-medium inline-flex items-center gap-1 disabled:opacity-40 transition-colors"
-                        title="仅将实测「付费可用」凭据移回活跃池"
-                      >
-                        <RotateCcw className="w-3.5 h-3.5" /> 移回付费可用 ({archivedRevivablePaid.length})
-                      </button>
-                    )}
-
-                    <button
-                      type="button"
-                      disabled={dismissingCredentials || apiArchivedCreds.length === 0}
-                      onClick={() => void handleRestoreDismissed(apiArchivedCreds, '历史归档凭据')}
-                      className={`px-2.5 py-1 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
-                      title="将历史归档库中的全部 API 凭据移回当前活跃池"
-                    >
-                      <RotateCcw className="w-3.5 h-3.5" /> 全部移回活跃池 ({apiArchivedCreds.length})
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={dismissingCredentials || visibleCredentials.length === 0}
-                      onClick={() =>
-                        void handleDismissCredentials(visibleCredentials, '当前归档视图凭据', { purgeOnly: true })
-                      }
-                      className="px-2.5 py-1 rounded-lg border border-line bg-surface hover:border-rose-500/40 hover:text-rose-500 text-ink-secondary inline-flex items-center gap-1 disabled:opacity-40 transition-colors"
-                      title="清空明文快照，仅留防重哈希"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" /> 清除明文 ({visibleCredentials.length})
-                    </button>
-
-                    <a
-                      href={withTokenQuery(
-                        `/api/sessions/credentials/archived/export?format=csv${hideInvalidCredentials ? '&exclude_invalid=1' : ''}${hideOpenAiBonusRisk ? '&exclude_openai_bonus_risk=1' : ''}${nodeFilter ? `&node_id=${encodeURIComponent(nodeFilter)}` : ''}`,
-                      )}
-                      className={`px-2.5 py-1 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
-                    >
-                      <Download className="w-3.5 h-3.5" /> 导出归档 CSV
-                    </a>
-                  </>
-                )}
               </div>
-            </div>
 
-            {/* Row 2: Tier Classification Pills + Active Live Probe & Auto-Probe Controls */}
-            <div className="pt-2 border-t border-line/70 flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-[11px] font-medium text-ink-secondary mr-0.5">价值分级：</span>
-                {(
-                  [
-                    {
-                      id: 'all',
-                      label: hideInvalidCredentials ? '全部可用/待验' : '全部等级',
-                      cnt: credTierCounts.all,
-                      activeCls: 'bg-primary text-primary-ink border-primary',
-                    },
-                    {
-                      id: 'paid',
-                      label: '💎 付费/可用',
-                      cnt: credTierCounts.paid,
-                      activeCls: 'bg-emerald-600 text-white border-emerald-600',
-                    },
-                    {
-                      id: 'free',
-                      label: '🆓 免费/受限',
-                      cnt: credTierCounts.free,
-                      activeCls: 'bg-amber-600 text-white border-amber-600',
-                    },
-                    {
-                      id: 'unverified',
-                      label: '❓ 待核验',
-                      cnt: credTierCounts.unverified,
-                      activeCls: 'bg-slate-600 text-white border-slate-600',
-                    },
-                    {
-                      id: 'invalid',
-                      label: '💀 已失效',
-                      cnt: credTierCounts.invalid,
-                      activeCls: 'bg-rose-600 text-white border-rose-600',
-                    },
-                  ] as const
-                ).map((t) => {
-                  const active = credTierFilter === t.id;
-                  return (
-                    <button
-                      key={t.id}
-                      type="button"
-                      onClick={() => setCredTierFilter(t.id)}
-                      className={`px-2.5 py-0.5 rounded-full border text-[11px] font-medium transition-colors tabular-nums ${
-                        active ? t.activeCls : 'bg-subtle border-line text-ink-secondary hover:text-ink'
-                      }`}
-                    >
-                      {t.label} ({t.cnt})
-                    </button>
-                  );
-                })}
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2.5">
-                <label
-                  className="inline-flex items-center gap-1.5 text-[11px] text-ink-secondary cursor-pointer select-none"
-                  title="默认开启：新凭据入池后自动执行主动探活（确认真付费/零余额/失效）并用 AI 补充解析后台账号与中转站"
-                >
-                  <input
-                    type="checkbox"
-                    checked={aiClassifyStatus?.auto_enabled !== false}
-                    onChange={(e) => void handleRunAiClassify({ autoEnabled: e.target.checked })}
-                  />
-                  <span>新凭据自动探活/归类</span>
-                </label>
-
-                <label
-                  className="inline-flex items-center gap-1.5 text-[11px] text-ink-secondary cursor-pointer select-none"
-                  title="默认关闭（深度验余额：额外发极小请求精确区分真付费可用 vs 429 零余额）；勾选后仅调用零消费 /models 与 OpenRouter /auth/key"
-                >
-                  <input
-                    type="checkbox"
-                    checked={Boolean(aiClassifyStatus?.zero_cost_only)}
-                    onChange={(e) => void handleRunAiClassify({ zeroCostOnly: e.target.checked })}
-                  />
-                  <span>仅零消费探活</span>
-                </label>
-
-                <label
-                  className="inline-flex items-center gap-1.5 text-[11px] text-ink-secondary cursor-pointer select-none"
-                  title="默认开启：全量重探活跃池时自动跳过已确认「付费可用」的凭据，避免反复探测触发高价值大额号风控（单条/分组点选仍可强测）"
-                >
-                  <input
-                    type="checkbox"
-                    checked={aiClassifyStatus?.skip_paid_on_bulk !== false}
-                    onChange={(e) => void handleRunAiClassify({ skipPaidOnBulk: e.target.checked })}
-                  />
-                  <span>跳过已付费(防风控)</span>
-                </label>
-
-                <label
-                  className="inline-flex items-center gap-1.5 text-[11px] text-ink-secondary cursor-pointer select-none"
-                  title="默认开启：主动探活请求通过在线子机 SSH 隧道分散出口发出（按凭据/项目哈希亲和分散），大幅降低主控单 IP 集中探测暴露风险"
-                >
-                  <input
-                    type="checkbox"
-                    checked={aiClassifyStatus?.distributed_egress !== false}
-                    onChange={(e) => void handleRunAiClassify({ distributedEgress: e.target.checked })}
-                  />
-                  <span>
-                    子机分散出口{' '}
-                    <span className="text-ink-muted">
-                      ({(aiClassifyStatus?.egress_nodes_available ?? 0) > 0
-                        ? `${aiClassifyStatus?.egress_nodes_available}台在线子机`
-                        : '本机直连'})
-                    </span>
-                  </span>
-                </label>
-
                 {credVaultMode === 'archived' ? (
-                  <>
-                    <button
-                      type="button"
-                      disabled={
-                        Boolean(aiClassifyStatus?.running) ||
-                        triggeringAiClassify ||
-                        archivedRecoverableCount === 0
-                      }
-                      onClick={() =>
-                        void handleRunAiClassify({
-                          force: true,
-                          mode: 'all',
-                          scope: 'archived',
-                          archivedFilter: 'recoverable',
-                        })
-                      }
-                      className={`px-2.5 py-1 text-[11px] inline-flex items-center gap-1 ${BTN_SECONDARY}`}
-                      title="仅复测归档库中非「已失效」的凭据（免费/429受限/待核验/付费，跳过已明确失效和假Key，速度最快）"
-                    >
+                  <button
+                    type="button"
+                    disabled={
+                      Boolean(aiClassifyStatus?.running) ||
+                      triggeringAiClassify ||
+                      archivedRecoverableCount === 0
+                    }
+                    onClick={() =>
+                      void handleRunAiClassify({
+                        force: true,
+                        mode: 'all',
+                        scope: 'archived',
+                        archivedFilter: 'recoverable',
+                      })
+                    }
+                    className={`px-3 py-1.5 inline-flex items-center gap-1.5 disabled:opacity-40 ${BTN_ACCENT}`}
+                    title="复测归档库中非失效凭据"
+                  >
+                    {aiClassifyStatus?.running || triggeringAiClassify ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
                       <Zap className="w-3.5 h-3.5" />
-                      <span>仅复测非失效 ({archivedRecoverableCount})</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={
-                        Boolean(aiClassifyStatus?.running) ||
-                        triggeringAiClassify ||
-                        archivedNodeScoped.length === 0
-                      }
-                      onClick={() =>
-                        void handleRunAiClassify({
-                          force: true,
-                          mode: 'all',
-                          scope: 'archived',
-                          archivedFilter: 'all',
-                        })
-                      }
-                      className={`px-2.5 py-1 text-[11px] inline-flex items-center gap-1 ${BTN_ACCENT}`}
-                      title={
-                        aiClassifyStatus?.zero_cost_only
-                          ? '对历史归档库全部非假Key凭据执行零消费实测复查（/models & /auth/key），实时更新状态并标出可复活付费Key'
-                          : '对历史归档库全部非假Key凭据执行深度实测复查（含之前失效/欠费/限流Key，便于原主充值后废物利用）'
-                      }
-                    >
-                      {aiClassifyStatus?.running || triggeringAiClassify ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <Zap className="w-3.5 h-3.5" />
-                      )}
-                      <span>
-                        {aiClassifyStatus?.running
-                          ? `归档复测中 (${aiClassifyStatus.processed}/${aiClassifyStatus.total})…`
-                          : `复测归档库全量 (${archivedNodeScoped.length})`}
-                      </span>
-                    </button>
-                  </>
+                    )}
+                    <span>
+                      {aiClassifyStatus?.running
+                        ? `复测中 (${aiClassifyStatus.processed}/${aiClassifyStatus.total})…`
+                        : `复测非失效 (${archivedRecoverableCount})`}
+                    </span>
+                  </button>
                 ) : (
                   <button
                     type="button"
@@ -6273,11 +6148,11 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                         scope: 'active',
                       })
                     }
-                    className={`px-2.5 py-1 text-[11px] inline-flex items-center gap-1 ${BTN_ACCENT}`}
+                    className={`px-3 py-1.5 inline-flex items-center gap-1.5 disabled:opacity-40 ${BTN_ACCENT}`}
                     title={
                       aiClassifyStatus?.zero_cost_only
-                        ? '对活跃池凭据执行零消费实测探活（/models & /auth/key）+ AI 语义归类'
-                        : '对活跃池凭据执行深度实测验活（自动区分付费可用 / 零余额429 / 401失效）+ AI 语义归类'
+                        ? '对当前凭据执行零消费探活'
+                        : '对当前凭据执行实测验活'
                     }
                   >
                     {aiClassifyStatus?.running || triggeringAiClassify ? (
@@ -6287,223 +6162,557 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                     )}
                     <span>
                       {aiClassifyStatus?.running
-                        ? `实测验活中 (${aiClassifyStatus.processed}/${aiClassifyStatus.total})…`
+                        ? `验活中 (${aiClassifyStatus.processed}/${aiClassifyStatus.total})…`
                         : (aiClassifyStatus?.pending_unclassified || 0) > 0
                           ? `实测新凭据 (${aiClassifyStatus?.pending_unclassified})`
-                          : '重新全量实测验活'}
+                          : '实测验活'}
                     </span>
                   </button>
                 )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCredLookupModalOpen(true);
+                    window.setTimeout(() => credLookupInputRef.current?.focus(), 80);
+                  }}
+                  className={`px-3 py-1.5 inline-flex items-center gap-1.5 ${BTN_SECONDARY}`}
+                >
+                  <Search className="w-3.5 h-3.5" />
+                  <span>查重 / 补录</span>
+                </button>
+
+                {/* Filter Popover */}
+                <details
+                  className="relative"
+                  onBlur={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) e.currentTarget.open = false;
+                  }}
+                >
+                  <summary
+                    className={`cursor-pointer list-none px-2.5 py-1.5 inline-flex items-center gap-1.5 rounded-lg relative ${BTN_SECONDARY}`}
+                    title="显示范围与过滤条件"
+                  >
+                    <Sliders className="w-3.5 h-3.5" />
+                    <span>筛选</span>
+                    {(!onlySupplyProviders || !hideNonAiMisc || !hideMockCredentials || !hideInvalidCredentials || hideOpenAiBonusRisk || credSelectMode) && (
+                      <span className="w-1.5 h-1.5 rounded-full bg-brand" />
+                    )}
+                  </summary>
+                  <div className="absolute z-30 right-0 mt-1.5 w-60 rounded-xl border border-line bg-surface shadow-xl p-2 text-xs text-ink space-y-1">
+                    <label className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg hover:bg-subtle cursor-pointer select-none">
+                      <span>仅看核心厂商</span>
+                      <div className="flex items-center gap-1.5">
+                        {hiddenNonSupplyCount > 0 && (
+                          <span className="text-[10px] font-mono text-ink-muted">{hiddenNonSupplyCount}</span>
+                        )}
+                        <input
+                          type="checkbox"
+                          checked={onlySupplyProviders}
+                          onChange={(e) => updateOnlySupplyProviders(e.target.checked)}
+                        />
+                      </div>
+                    </label>
+                    <label
+                      className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg hover:bg-subtle cursor-pointer select-none"
+                      title="隔离 platform_token / 后台账号等非 LLM API 杂项，不参与 AI 验活与待核验计数"
+                    >
+                      <span>隐藏非 AI 杂项</span>
+                      <div className="flex items-center gap-1.5">
+                        {hiddenNonAiMiscCount > 0 && (
+                          <span className="text-[10px] font-mono text-ink-muted">{hiddenNonAiMiscCount}</span>
+                        )}
+                        <input
+                          type="checkbox"
+                          checked={hideNonAiMisc}
+                          onChange={(e) => updateHideNonAiMisc(e.target.checked)}
+                        />
+                      </div>
+                    </label>
+                    <label className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg hover:bg-subtle cursor-pointer select-none">
+                      <span>过滤测试假 Key</span>
+                      <div className="flex items-center gap-1.5">
+                        {hiddenMockCredCount > 0 && (
+                          <span className="text-[10px] font-mono text-ink-muted">{hiddenMockCredCount}</span>
+                        )}
+                        <input
+                          type="checkbox"
+                          checked={hideMockCredentials}
+                          onChange={(e) => updateHideMockCredentials(e.target.checked)}
+                        />
+                      </div>
+                    </label>
+                    <label className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg hover:bg-subtle cursor-pointer select-none">
+                      <span>隐藏已失效</span>
+                      <div className="flex items-center gap-1.5">
+                        {hiddenInvalidCredCount > 0 && (
+                          <span className="text-[10px] font-mono text-ink-muted">{hiddenInvalidCredCount}</span>
+                        )}
+                        <input
+                          type="checkbox"
+                          checked={hideInvalidCredentials}
+                          onChange={(e) => updateHideInvalidCredentials(e.target.checked)}
+                        />
+                      </div>
+                    </label>
+                    <label
+                      className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg hover:bg-subtle cursor-pointer select-none"
+                      title={OPENAI_CREDITS_BONUS_NOTICE}
+                    >
+                      <span>过滤赠金高危</span>
+                      <div className="flex items-center gap-1.5">
+                        {hiddenOpenAiBonusRiskCount > 0 && (
+                          <span className="text-[10px] font-mono text-ink-muted">{hiddenOpenAiBonusRiskCount}</span>
+                        )}
+                        <input
+                          type="checkbox"
+                          checked={hideOpenAiBonusRisk}
+                          onChange={(e) => updateHideOpenAiBonusRisk(e.target.checked)}
+                        />
+                      </div>
+                    </label>
+                    <div className="my-1 border-t border-line" />
+                    <label className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg hover:bg-subtle cursor-pointer select-none">
+                      <span>多选模式</span>
+                      <input
+                        type="checkbox"
+                        checked={credSelectMode}
+                        onChange={(e) => setCredSelectMode(e.target.checked)}
+                      />
+                    </label>
+                  </div>
+                </details>
+
+                {/* Overflow Menu: Probe Settings + Bulk Archive / Purge / Export */}
+                <details
+                  className="relative"
+                  onBlur={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) e.currentTarget.open = false;
+                  }}
+                >
+                  <summary
+                    aria-label="更多凭据操作"
+                    className={`cursor-pointer list-none h-8 w-8 inline-flex items-center justify-center rounded-lg ${BTN_SECONDARY}`}
+                    title="验活设置、批量归档与导出"
+                  >
+                    <MoreHorizontal className="w-4 h-4" />
+                  </summary>
+                  <div
+                    className="absolute z-30 right-0 mt-1.5 w-52 rounded-xl border border-line bg-surface shadow-xl p-1 text-xs text-ink"
+                    onClick={(e) => e.currentTarget.closest('details')?.removeAttribute('open')}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setCredProbeModalOpen(true)}
+                      className="flex items-center gap-2 w-full px-3 py-2 rounded-lg hover:bg-subtle text-left"
+                    >
+                      <Sliders className="w-3.5 h-3.5 text-ink-muted" /> 验活设置与轮转池
+                    </button>
+
+                    <div className="my-1 border-t border-line" />
+
+                    {credVaultMode === 'active' ? (
+                      <>
+                        <button
+                          type="button"
+                          disabled={markingHarvested || queryFilteredCredentials.every((c) => !c.is_harvested)}
+                          onClick={() => void handleResetHarvested()}
+                          className="flex items-center gap-2 w-full px-3 py-2 rounded-lg hover:bg-subtle text-left disabled:opacity-40"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5 text-ink-muted" /> 重置已读状态
+                        </button>
+                        <button
+                          type="button"
+                          disabled={dismissingCredentials || !visibleCredentials.some((c) => c.is_harvested)}
+                          onClick={() => {
+                            const readItems = visibleCredentials.filter((c) => c.is_harvested);
+                            void handleDismissCredentials(readItems, '当前视图已读凭据');
+                          }}
+                          className="flex items-center justify-between w-full px-3 py-2 rounded-lg hover:bg-subtle text-left disabled:opacity-40"
+                        >
+                          <span className="inline-flex items-center gap-2">
+                            <Archive className="w-3.5 h-3.5 text-ink-muted" /> 归档已读
+                          </span>
+                          <span className="font-mono text-[11px] text-ink-muted tabular-nums">
+                            {visibleCredentials.filter((c) => c.is_harvested).length}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={dismissingCredentials || visibleCredentials.length === 0}
+                          onClick={() => void handleDismissCredentials(visibleCredentials, '当前视图全部凭据')}
+                          className="flex items-center justify-between w-full px-3 py-2 rounded-lg hover:bg-subtle text-left disabled:opacity-40"
+                        >
+                          <span className="inline-flex items-center gap-2">
+                            <Archive className="w-3.5 h-3.5 text-ink-muted" /> 归档当前全部
+                          </span>
+                          <span className="font-mono text-[11px] text-ink-muted tabular-nums">
+                            {visibleCredentials.length}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={dismissingCredentials || visibleCredentials.length === 0}
+                          onClick={() =>
+                            void handleDismissCredentials(visibleCredentials, '当前视图全部凭据', { purgeOnly: true })
+                          }
+                          className="flex items-center justify-between w-full px-3 py-2 rounded-lg hover:bg-rose-500/10 text-rose-600 dark:text-rose-400 text-left disabled:opacity-40"
+                        >
+                          <span className="inline-flex items-center gap-2">
+                            <Trash2 className="w-3.5 h-3.5" /> 清理当前并防重
+                          </span>
+                          <span className="font-mono text-[11px] tabular-nums">{visibleCredentials.length}</span>
+                        </button>
+                        <div className="my-1 border-t border-line" />
+                        <a
+                          href={withTokenQuery(
+                            `/api/sessions/credentials/export?format=csv${hideInvalidCredentials ? '&exclude_invalid=1' : ''}${hideOpenAiBonusRisk ? '&exclude_openai_bonus_risk=1' : ''}${nodeFilter ? `&node_id=${encodeURIComponent(nodeFilter)}` : ''}`,
+                          )}
+                          className="flex items-center gap-2 w-full px-3 py-2 rounded-lg hover:bg-subtle text-left"
+                        >
+                          <Download className="w-3.5 h-3.5 text-ink-muted" /> 导出 CSV
+                        </a>
+                      </>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          disabled={
+                            Boolean(aiClassifyStatus?.running) ||
+                            triggeringAiClassify ||
+                            archivedNodeScoped.length === 0
+                          }
+                          onClick={() =>
+                            void handleRunAiClassify({
+                              force: true,
+                              mode: 'all',
+                              scope: 'archived',
+                              archivedFilter: 'all',
+                            })
+                          }
+                          className="flex items-center justify-between w-full px-3 py-2 rounded-lg hover:bg-subtle text-left disabled:opacity-40"
+                        >
+                          <span className="inline-flex items-center gap-2">
+                            <Zap className="w-3.5 h-3.5 text-brand-fg" /> 复测归档全量
+                          </span>
+                          <span className="font-mono text-[11px] text-ink-muted tabular-nums">
+                            {archivedNodeScoped.length}
+                          </span>
+                        </button>
+                        {archivedRevivablePaid.length > 0 && (
+                          <button
+                            type="button"
+                            disabled={dismissingCredentials}
+                            onClick={() =>
+                              void handleRestoreDismissed(archivedRevivablePaid, '归档库中复测付费可用的凭据')
+                            }
+                            className="flex items-center justify-between w-full px-3 py-2 rounded-lg hover:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 text-left disabled:opacity-40"
+                          >
+                            <span className="inline-flex items-center gap-2">
+                              <RotateCcw className="w-3.5 h-3.5" /> 移回付费可用
+                            </span>
+                            <span className="font-mono text-[11px] tabular-nums">{archivedRevivablePaid.length}</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={dismissingCredentials || apiArchivedCreds.length === 0}
+                          onClick={() => void handleRestoreDismissed(apiArchivedCreds, '历史归档凭据')}
+                          className="flex items-center justify-between w-full px-3 py-2 rounded-lg hover:bg-subtle text-left disabled:opacity-40"
+                        >
+                          <span className="inline-flex items-center gap-2">
+                            <RotateCcw className="w-3.5 h-3.5 text-ink-muted" /> 全部移回活跃
+                          </span>
+                          <span className="font-mono text-[11px] text-ink-muted tabular-nums">
+                            {apiArchivedCreds.length}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={dismissingCredentials || visibleCredentials.length === 0}
+                          onClick={() =>
+                            void handleDismissCredentials(visibleCredentials, '当前归档视图凭据', { purgeOnly: true })
+                          }
+                          className="flex items-center justify-between w-full px-3 py-2 rounded-lg hover:bg-rose-500/10 text-rose-600 dark:text-rose-400 text-left disabled:opacity-40"
+                        >
+                          <span className="inline-flex items-center gap-2">
+                            <Trash2 className="w-3.5 h-3.5" /> 清除当前明文
+                          </span>
+                          <span className="font-mono text-[11px] tabular-nums">{visibleCredentials.length}</span>
+                        </button>
+                        <div className="my-1 border-t border-line" />
+                        <a
+                          href={withTokenQuery(
+                            `/api/sessions/credentials/archived/export?format=csv${hideInvalidCredentials ? '&exclude_invalid=1' : ''}${hideOpenAiBonusRisk ? '&exclude_openai_bonus_risk=1' : ''}${nodeFilter ? `&node_id=${encodeURIComponent(nodeFilter)}` : ''}`,
+                          )}
+                          className="flex items-center gap-2 w-full px-3 py-2 rounded-lg hover:bg-subtle text-left"
+                        >
+                          <Download className="w-3.5 h-3.5 text-ink-muted" /> 导出归档 CSV
+                        </a>
+                      </>
+                    )}
+                  </div>
+                </details>
               </div>
             </div>
 
-            {credVaultMode !== 'archived' && (() => {
-              const skipProvidersList = aiClassifyStatus?.skip_probe_providers ?? ['vertex', 'aws', 'ant'];
-              const skipSet = new Set(skipProvidersList);
-              const autoTiming = aiClassifyStatus?.auto_probe_timing ?? 'after_task_done';
-              const deferredRunning = aiClassifyStatus?.deferred_running_count ?? 0;
-              const targetModels = aiClassifyStatus?.target_probe_models;
-              const oaiTop = targetModels?.openai?.[0] || 'gpt-6.3-astra';
-              const claudeTop = (targetModels?.anthropic || ['claude-fable-5-2', 'claude-opus-5-5']).slice(0, 2).join('/');
-              const geminiTop = targetModels?.gemini?.[0] || 'gemini-4-neon';
-              const openTargetModelsModal = () => {
-                const src = aiClassifyStatus?.target_probe_models || aiClassifyStatus?.default_target_probe_models;
-                const keys = [
-                  'openai',
-                  'anthropic',
-                  'gemini',
-                  'vertex',
-                  'azure_openai',
-                  'azure_claude',
-                  'aws_bedrock',
-                  'zhipu',
-                  'moonshot',
-                  'deepseek',
-                ] as const;
-                const draft: Record<string, string> = {};
-                for (const k of keys) {
-                  draft[k] = Array.isArray(src?.[k]) ? src[k].join(', ') : '';
-                }
-                setTargetModelsDraft(draft);
-                setTargetModelsModalOpen(true);
-              };
-              const providerOptions = [
-                { id: 'vertex', label: 'Vertex' },
-                { id: 'aws', label: 'AWS' },
-                { id: 'ant', label: 'Anthropic' },
-                { id: 'gemini', label: 'Gemini' },
-                { id: 'oai', label: 'OpenAI' },
-                { id: 'azure', label: 'Azure' },
-              ] as const;
-              return (
-                <div className="pt-2 border-t border-line/70 space-y-2 text-[11px]">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span
-                        className="font-medium text-ink-secondary inline-flex items-center gap-1"
-                        title="设置后台自动验活时机（不消耗节点 LLM）"
-                      >
-                        自动验活：
-                      </span>
-                      <div className="inline-flex items-center rounded-md border border-line bg-subtle p-0.5">
-                        <button
-                          type="button"
-                          disabled={triggeringAiClassify}
-                          onClick={() => {
-                            if (autoTiming !== 'after_task_done') {
-                              void handleRunAiClassify({ autoProbeTiming: 'after_task_done' });
-                            }
-                          }}
-                          className={`px-2 py-0.5 rounded text-[11px] transition-colors ${
-                            autoTiming === 'after_task_done'
-                              ? 'bg-brand text-white font-medium shadow-sm'
-                              : 'text-ink-secondary hover:text-ink'
-                          }`}
-                          title="默认：任务运行中不发请求，结单后统一验活"
-                        >
-                          结单后验活
-                        </button>
-                        <button
-                          type="button"
-                          disabled={triggeringAiClassify}
-                          onClick={() => {
-                            if (autoTiming !== 'realtime') {
-                              void handleRunAiClassify({ autoProbeTiming: 'realtime' });
-                            }
-                          }}
-                          className={`px-2 py-0.5 rounded text-[11px] transition-colors ${
-                            autoTiming === 'realtime'
-                              ? 'bg-brand text-white font-medium shadow-sm'
-                              : 'text-ink-secondary hover:text-ink'
-                          }`}
-                          title="巡检到新凭据后立即后台验活"
-                        >
-                          实时验活
-                        </button>
-                      </div>
-                      {autoTiming === 'after_task_done' && deferredRunning > 0 && (
-                        <span
-                          className="px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/30 text-amber-700 dark:text-amber-300 text-[10px]"
-                          title="来自运行中任务，结单后自动验活（也可手动单条验活）"
-                        >
-                          {deferredRunning} 条待结单验活
-                        </span>
-                      )}
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2">
-                      {aiClassifyStatus?.probe_service_configured && (
-                        <span
-                          className={`px-2 py-0.5 rounded-full border text-[10px] font-medium ${
-                            aiClassifyStatus.probe_engine === 'remote_fallback'
-                              ? 'bg-amber-500/15 border-amber-500/35 text-amber-700 dark:text-amber-300'
-                              : 'bg-emerald-500/15 border-emerald-500/35 text-emerald-700 dark:text-emerald-300'
-                          }`}
-                          title={
-                            aiClassifyStatus.probe_engine === 'remote_fallback'
-                              ? '独立测活服务不可达，已降级内置探针'
-                              : '已连接独立测活服务'
-                          }
-                        >
-                          {aiClassifyStatus.probe_engine === 'remote_fallback' ? '测活降级内置' : '独立测活服务'}
-                        </span>
-                      )}
-                      <span className="text-[10px] text-ink-muted hidden xl:inline font-mono">
-                        优先模型：OAI {oaiTop} · Claude {claudeTop} · Gemini {geminiTop}
-                      </span>
-                      <button
-                        type="button"
-                        disabled={triggeringAiClassify}
-                        onClick={openTargetModelsModal}
-                        className={`px-2.5 py-0.5 text-[11px] inline-flex items-center gap-1 ${BTN_SECONDARY}`}
-                        title="自定义各厂商优先验活模型"
-                      >
-                        <Sliders className="w-3 h-3" />
-                        <span>优先验活模型</span>
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span
-                      className="font-medium text-ink-secondary inline-flex items-center gap-1"
-                      title="勾选的厂商跳过自动外联验活，仅本地校验（手动点「验活」仍有效）"
+            {/* Row 2: Fixed Tier Filter Row (Never shifts or wraps unpredictably) + Node Select & Search */}
+            <div className="pt-2 border-t border-line/70 flex flex-wrap items-center justify-between gap-2">
+              <div className="inline-flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    { id: 'all', label: '全部分级', cnt: credTierCounts.all, dot: '' },
+                    { id: 'paid', label: '付费可用', cnt: credTierCounts.paid, dot: 'bg-emerald-500' },
+                    { id: 'free', label: '免费受限', cnt: credTierCounts.free, dot: 'bg-amber-500' },
+                    { id: 'unverified', label: '待核验', cnt: credTierCounts.unverified, dot: 'bg-zinc-400' },
+                    { id: 'invalid', label: '已失效', cnt: credTierCounts.invalid, dot: 'bg-rose-500' },
+                  ] as const
+                ).map((t) => {
+                  const active = credTierFilter === t.id;
+                  const empty = t.id !== 'all' && t.cnt === 0;
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => {
+                        const nextTier = active && t.id !== 'all' ? 'all' : t.id;
+                        setCredTierFilter(nextTier);
+                        setCredProviderFilter('all');
+                      }}
+                      className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium transition-colors inline-flex items-center gap-1.5 tabular-nums whitespace-nowrap ${
+                        active
+                          ? 'bg-primary text-primary-ink border-primary shadow-2xs'
+                          : empty
+                            ? 'bg-subtle/30 border-transparent text-ink-muted/55 hover:text-ink-muted'
+                            : 'bg-subtle/70 border-line/70 text-ink-secondary hover:text-ink'
+                      }`}
                     >
-                      跳过自动验活：
-                    </span>
-                    {providerOptions.map((opt) => {
-                      const checked = skipSet.has(opt.id);
-                      return (
-                        <label
-                          key={opt.id}
-                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border cursor-pointer select-none transition-colors ${
-                            checked
-                              ? 'bg-indigo-500/15 border-indigo-500/35 text-indigo-700 dark:text-indigo-300 font-medium'
-                              : 'bg-subtle border-line text-ink-secondary hover:text-ink'
-                          }`}
-                        >
-                          <input
-                            type="checkbox"
-                            className="w-3 h-3 accent-indigo-600"
-                            checked={checked}
-                            disabled={triggeringAiClassify}
-                            onChange={(e) => {
-                              const next = new Set(skipSet);
-                              if (e.target.checked) next.add(opt.id);
-                              else next.delete(opt.id);
-                              void handleRunAiClassify({ skipProbeProviders: Array.from(next) });
-                            }}
-                          />
-                          <span>{opt.label}</span>
-                        </label>
-                      );
-                    })}
-                    <span className="text-[10px] text-ink-muted hidden sm:inline">
-                      仅本地校验（手动验活不受限）
-                    </span>
-                  </div>
-                </div>
-              );
-            })()}
-
-            {rotationPoolStatus && (
-              <div className="pt-2 border-t border-line/70 flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-medium text-ink-secondary inline-flex items-center gap-1">
-                    <span>⚡ New API 隔离轮转池 ({rotationPoolStatus.group})：</span>
-                  </span>
-                  <span className="px-2 py-0.5 rounded bg-subtle border border-line/80 text-ink tabular-nums">
-                    OAI {rotationPoolStatus.summary.by_family.oai || 0} · Claude {rotationPoolStatus.summary.by_family.claude || 0} · Gemini {rotationPoolStatus.summary.by_family.gemini || 0}
-                  </span>
-                  {!rotationPoolStatus.admin_auth_ready && (
-                    <span
-                      className="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-amber-700 dark:text-amber-300"
-                      title="请前往「模型 → 网关接入」配置管理员 Token"
-                    >
-                      需配置 New API 管理员 Token（模型 → 网关接入）
-                    </span>
-                  )}
-                  {rotationPoolStatus.templates.length > 0 && (
-                    <span className="text-ink-muted hidden md:inline">
-                      已挂载高优链：{rotationPoolStatus.templates.map((t) => `${t.model}(#${t.priority})`).join(' → ')} → 保底
-                    </span>
-                  )}
-                </div>
-                {rotationPoolStatus.summary.total > 0 && (
+                      {t.dot && <span className={`w-1.5 h-1.5 rounded-full ${t.dot}`} />}
+                      <span>{t.label}</span>
+                      <span className="font-mono text-[10.5px] opacity-85">{t.cnt}</span>
+                    </button>
+                  );
+                })}
+                {hideNonAiMisc && nonAiMiscItems.length > 0 && (
                   <button
                     type="button"
-                    disabled={syncingRotationPool || !rotationPoolStatus.admin_auth_ready}
-                    onClick={() => void handleSyncRotationPool()}
-                    className={`px-2 py-0.5 text-[11px] inline-flex items-center gap-1 disabled:opacity-40 ${BTN_SECONDARY}`}
-                    title="从 New API 同步各通道启用/自动熔断状态并更新任务默认轮转链"
+                    onClick={() => setNonAiMiscDrawerOpen((v) => !v)}
+                    className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium transition-colors inline-flex items-center gap-1.5 tabular-nums whitespace-nowrap ${
+                      nonAiMiscDrawerOpen
+                        ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/40'
+                        : 'bg-subtle/70 border-line/70 text-ink-muted hover:text-ink'
+                    }`}
+                    title="非 LLM 平台 Token / 后台账号等已隔离出核心 AI 凭据计数，点此展开查看或一键彻底清理"
                   >
-                    <RefreshCw className={`w-3 h-3 ${syncingRotationPool ? 'animate-spin' : ''}`} />
-                    同步渠道状态
+                    {nonAiMiscDrawerOpen ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
+                    <span>非 AI 杂项</span>
+                    <span className="font-mono text-[10.5px] opacity-85">{nonAiMiscItems.length}</span>
                   </button>
                 )}
               </div>
-            )}
+
+              <div className="flex items-center gap-1.5 shrink-0 w-full sm:w-auto">
+                {credMachinePills.items.length > 0 && (
+                  <select
+                    aria-label="按节点筛选凭据"
+                    value={nodeFilter}
+                    onChange={(e) => setNodeFilter(e.target.value)}
+                    className={`${SELECT_CLS} h-8 text-xs max-w-[155px]`}
+                  >
+                    <option value="">全部节点 ({credMachinePills.totalCount})</option>
+                    {credMachinePills.items.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.name} ({m.count})
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <div className="relative flex-1 sm:w-52">
+                  <Search className="w-3.5 h-3.5 text-ink-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                    placeholder="搜索 Key、模型或任务..."
+                    className={`${INPUT_CLS} pl-8 pr-7 h-8 text-xs`}
+                  />
+                  {search && (
+                    <button
+                      type="button"
+                      onClick={() => setSearch('')}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-ink-muted hover:text-ink"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Row 3: Dedicated Provider Row (Separated cleanly from Tier Row) */}
+            <div className="pt-2 border-t border-line/70 flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setCredProviderFilter('all')}
+                className={`px-2.5 py-1 rounded-lg border font-medium transition-colors tabular-nums ${
+                  credProviderFilter === 'all'
+                    ? 'bg-primary text-primary-ink border-primary'
+                    : 'bg-subtle border-line text-ink-secondary hover:text-ink'
+                }`}
+              >
+                全部 ({providerCounts.all || 0})
+              </button>
+              {PROVIDER_ORDER.map((p) => {
+                const isCore = CORE_SUPPLY_GROUP_SET.has(p as SupplyProviderKey);
+                if (onlySupplyProviders && !isCore && credProviderFilter !== p) return null;
+                const cnt = providerCounts[p] || 0;
+                if (cnt === 0 && !isCore && credProviderFilter !== p) return null;
+                const active = credProviderFilter === p;
+                const meta = SUPPLY_PROVIDER_META[p as SupplyProviderKey];
+                return (
+                  <button
+                    key={p}
+                    type="button"
+                    onClick={() => setCredProviderFilter(active ? 'all' : p)}
+                    title={meta ? `${meta.label} · ${meta.pasteHint}` : p}
+                    className={`px-2.5 py-1 rounded-lg border font-medium transition-colors tabular-nums ${
+                      active
+                        ? 'bg-primary text-primary-ink border-primary'
+                        : cnt === 0
+                          ? 'bg-subtle/35 border-line/60 text-ink-muted/60 hover:text-ink-secondary'
+                          : 'bg-subtle border-line text-ink-secondary hover:text-ink'
+                    }`}
+                  >
+                    {meta?.tabLabel || p} ({cnt})
+                  </button>
+                );
+              })}
+            </div>
           </div>
+
+          {hideNonAiMisc && nonAiMiscDrawerOpen && nonAiMiscItems.length > 0 && (
+            <div className="bg-surface border border-amber-500/30 rounded-xl p-3 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="space-y-0.5">
+                  <div className="font-medium text-ink flex items-center gap-2">
+                    <span>非 AI 杂项折叠区 ({nonAiMiscItems.length})</span>
+                    <span className="px-1.5 py-0.5 rounded bg-subtle border border-line text-[10px] text-ink-muted font-normal">
+                      已隔离出 AI 待核验计数
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-ink-muted">
+                    包含 platform_token / 后台账号 / task_credentials 等非 LLM 接口凭据（彻底清理仅保留去重哈希，不占历史归档区）
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={dismissingCredentials}
+                    onClick={() =>
+                      void handleDismissCredentials(nonAiMiscItems, '非 AI 杂项凭据', { purgeOnly: true })
+                    }
+                    className="px-2.5 py-1 rounded-lg border border-rose-500/35 bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-400 text-[11px] font-medium inline-flex items-center gap-1.5 disabled:opacity-40"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    <span>一键彻底清理杂项 ({nonAiMiscItems.length})</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNonAiMiscDrawerOpen(false)}
+                    className={`px-2.5 py-1 text-[11px] ${BTN_SECONDARY}`}
+                  >
+                    收起
+                  </button>
+                </div>
+              </div>
+              <div className="divide-y divide-line border border-line rounded-lg overflow-hidden">
+                {nonAiMiscGroups.map((grp) => {
+                  const isOpen = Boolean(expandedMiscGroups[grp.key]);
+                  return (
+                    <div key={grp.key} className="bg-subtle/25">
+                      <div className="px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedMiscGroups((prev) => ({ ...prev, [grp.key]: !prev[grp.key] }))
+                            }
+                            className="inline-flex items-center gap-1.5 font-medium text-ink hover:text-brand-fg truncate"
+                          >
+                            {isOpen ? <ChevronDown className="w-3.5 h-3.5 shrink-0" /> : <ChevronRight className="w-3.5 h-3.5 shrink-0" />}
+                            <span className="truncate">{grp.label}</span>
+                            <span className="font-mono text-[11px] text-ink-muted tabular-nums">({grp.items.length})</span>
+                          </button>
+                          <span className="px-1.5 py-0.5 rounded bg-surface border border-line text-[10px] font-mono text-ink-muted">
+                            {grp.items[0]?.kind || 'misc'}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedMiscGroups((prev) => ({ ...prev, [grp.key]: !prev[grp.key] }))
+                            }
+                            className="px-2 py-0.5 rounded border border-line bg-surface hover:bg-subtle text-[11px] text-ink-secondary"
+                          >
+                            {isOpen ? '收起详情' : '展开查看'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={dismissingCredentials}
+                            onClick={() =>
+                              void handleDismissCredentials(grp.items, `${grp.label} 杂项凭据`, { purgeOnly: true })
+                            }
+                            className="px-2 py-0.5 rounded border border-line bg-surface hover:border-rose-500/40 text-ink-secondary hover:text-rose-500 text-[11px] inline-flex items-center gap-1 disabled:opacity-40"
+                          >
+                            <Trash2 className="w-3 h-3" /> 彻底清理
+                          </button>
+                        </div>
+                      </div>
+                      {isOpen && (
+                        <div className="px-3 pb-2.5 pt-1 space-y-1.5 border-t border-line/60 bg-surface/60">
+                          {grp.items.map((c) => (
+                            <div
+                              key={c.id}
+                              className="flex flex-wrap items-center justify-between gap-2 text-[11px] py-1 border-b border-line/40 last:border-b-0"
+                            >
+                              <div className="min-w-0 flex-1 space-y-0.5">
+                                <div className="font-mono text-ink truncate">
+                                  {formatCredentialLine(c)}
+                                </div>
+                                <div className="text-[10.5px] text-ink-muted truncate">
+                                  {[c.domain, c.ai_tag?.summary || c.note].filter(Boolean).join(' · ') || c.kind}
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => void copySingleCredentialField(c.secret, '杂项凭据', { itemForMarkRead: c })}
+                                  className="px-2 py-0.5 rounded border border-line bg-subtle hover:bg-muted-bg text-ink-secondary text-[10.5px]"
+                                >
+                                  复制
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={dismissingCredentials}
+                                  onClick={() =>
+                                    void handleDismissCredentials([c], c.label || c.kind, { purgeOnly: true })
+                                  }
+                                  className="px-1.5 py-0.5 rounded border border-line bg-subtle hover:border-rose-500/40 text-ink-muted hover:text-rose-500 text-[10.5px]"
+                                  title="彻底清理（保留防重哈希）"
+                                >
+                                  清理
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {/* Main Credential Display Area */}
           {groupedCredentials.length === 0 ? (
@@ -6519,7 +6728,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                       ? '暂无已读记录。'
                       : credReadFilter === 'unread' && readStatusCounts.all > 0
                         ? `${readStatusCounts.all} 条记录已全部已读。`
-                        : '暂无记录，点击右上角「同步会话」拉取。'}
+                        : '暂无记录，点击右上角「同步」拉取。'}
               </div>
               {!loadingIntel && credReadFilter !== 'all' && readStatusCounts.all > 0 && (
                 <div>
@@ -6535,132 +6744,73 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
             </div>
           ) : !credSelectMode ? (
             <div className="bg-surface border border-line rounded-xl">
-              {/* Sticky Single Consolidated Toolbar + Contextual Selection/Confirm Bars */}
+              {/* Clean Sticky Copy Bar */}
               <div className="sticky top-0 z-20 bg-surface/95 backdrop-blur border-b border-line rounded-t-xl">
                 <div className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-semibold text-ink">
-                      纯文本分组视图（可直接拖鼠标框选复制）
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <span className="font-medium text-ink tabular-nums">
+                      共 {visibleCredentials.length} 条凭据
                     </span>
                     <span className="inline-flex items-center gap-1.5 text-[11px] text-ink-muted">
                       <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-500" /> 未读
-                      <span className="ml-1">✓ 已读（左侧小点点击可单条切换，不进入鼠标选区）</span>
+                      <span className="ml-1">✓ 已读</span>
+                      <span className="hidden sm:inline ml-1">· 可直接划选复制</span>
                     </span>
                   </div>
 
-                  {/* Consolidated Top-Right Copy Mode Switch + Quick Group Copy + Post-Copy Mark Switch */}
-                  <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-2">
                     <div
                       className="inline-flex items-center rounded-lg bg-subtle border border-line p-0.5 text-[11px]"
-                      title="表单直填：纯 Key 一行一个或合规 Key URL 批量格式（无分组头与中文备注）；对账转发：附带分组头、等级与中转备注"
+                      title="纯格式：仅复制 Key 或表单批量行；含备注：附带分组头与实测说明"
                     >
                       <button
                         type="button"
                         onClick={() => updateCredCopyMode('supply')}
-                        className={`px-2 py-0.5 rounded-md font-medium transition-colors ${
+                        className={`px-2.5 py-0.5 rounded-md font-medium transition-colors ${
                           credCopyMode === 'supply'
-                            ? 'bg-emerald-600 text-white shadow-sm'
-                            : 'text-ink-secondary hover:text-ink'
+                            ? 'bg-surface text-ink shadow-2xs'
+                            : 'text-ink-muted hover:text-ink'
                         }`}
                       >
-                        表单直填（纯格式）
+                        纯格式
                       </button>
                       <button
                         type="button"
                         onClick={() => updateCredCopyMode('audit')}
-                        className={`px-2 py-0.5 rounded-md font-medium transition-colors ${
+                        className={`px-2.5 py-0.5 rounded-md font-medium transition-colors ${
                           credCopyMode === 'audit'
-                            ? 'bg-surface text-ink shadow-sm border border-line/80'
-                            : 'text-ink-secondary hover:text-ink'
+                            ? 'bg-surface text-ink shadow-2xs'
+                            : 'text-ink-muted hover:text-ink'
                         }`}
                       >
-                        对账转发
+                        含备注
                       </button>
                     </div>
 
-                    <button
-                      type="button"
-                      disabled={visibleCredentials.length === 0}
-                      onClick={() =>
-                        void copyCredentialsBatch(
-                          visibleCredentials,
-                          `当前全部 (${visibleCredentials.length} 条)`,
-                          { mode: credCopyMode, strictSupply: credCopyMode === 'supply' },
-                        )
-                      }
-                      className={`px-2.5 py-1 text-[11px] font-medium inline-flex items-center gap-1 ${BTN_PRIMARY}`}
-                    >
-                      <Copy className="w-3 h-3" /> 复制当前 ({visibleCredentials.length})
-                    </button>
-
-                    {groupedCredentials.map(({ group, items }) => {
-                      const meta = SUPPLY_PROVIDER_META[group];
-                      return (
-                        <button
-                          key={group}
-                          type="button"
-                          onClick={() => {
-                            scrollToCredentialGroup(group);
-                            void copyCredentialsBatch(
-                              items,
-                              `${meta.tabLabel} (${items.length} 条)`,
-                              {
-                                mode: credCopyMode,
-                                strictSupply: credCopyMode === 'supply' && meta.isSupplySupported,
-                              },
-                            );
-                          }}
-                          title={`复制 ${meta.label}（${meta.pasteHint}）并跳转到对应分组`}
-                          className={`px-2 py-1 text-[11px] ${BTN_SECONDARY}`}
-                        >
-                          复制 {meta.tabLabel} ({items.length})
-                        </button>
-                      );
-                    })}
-
                     {credCopyMode === 'audit' && (
                       <>
-                        <label
-                          className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] cursor-pointer select-none transition-colors ${
-                            credCopyWithHeaders
-                              ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
-                              : 'bg-subtle border-line text-ink-secondary hover:text-ink'
-                          }`}
-                          title="对账模式：跨多组复制时附带分组头"
-                        >
+                        <label className="inline-flex items-center gap-1 text-[11px] text-ink-secondary cursor-pointer select-none">
                           <input
                             type="checkbox"
                             checked={credCopyWithHeaders}
                             onChange={(e) => updateCredCopyWithHeaders(e.target.checked)}
                           />
-                          <span>带分组头</span>
+                          <span>分组头</span>
                         </label>
-
-                        <label
-                          className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] cursor-pointer select-none transition-colors ${
-                            credCopyWithMeta
-                              ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
-                              : 'bg-subtle border-line text-ink-secondary hover:text-ink'
-                          }`}
-                          title="对账模式：附带「付费/免费/实测说明」与中转地址"
-                        >
+                        <label className="inline-flex items-center gap-1 text-[11px] text-ink-secondary cursor-pointer select-none">
                           <input
                             type="checkbox"
                             checked={credCopyWithMeta}
                             onChange={(e) => updateCredCopyWithMeta(e.target.checked)}
                           />
-                          <span>带分级/备注</span>
+                          <span>分级备注</span>
                         </label>
                       </>
                     )}
 
                     <label
-                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-medium cursor-pointer select-none transition-colors ${
-                        autoMarkReadOnCopy
-                          ? 'bg-brand-soft/60 border-brand-fg/30 text-brand-fg'
-                          : 'bg-subtle border-line text-ink-secondary hover:text-ink'
-                      }`}
-                      title="开启后，点击完成复制或框选 Ctrl+C 时自动标为已读（部分字段分步复制不自动消失，避免填半截消失）"
+                      className="inline-flex items-center gap-1.5 text-[11px] text-ink-secondary cursor-pointer select-none"
+                      title="复制后自动将对应条目设为已读"
                     >
                       <input
                         type="checkbox"
@@ -6680,35 +6830,31 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                           void setCredentialsHarvestState(
                             undoSecrets,
                             false,
-                            `已撤销刚才自动标为已读的 ${undoSecrets.length} 条记录`,
+                            `已撤销 ${undoSecrets.length} 条已读标记`,
                           );
                         }}
                         className={`px-2 py-1 text-[11px] inline-flex items-center gap-1 ${BTN_SECONDARY}`}
-                        title={`撤销刚才对「${lastAutoMarked.label}」的自动已读标记`}
                       >
-                        <RotateCcw className="w-3 h-3" /> 撤销已读 ({lastAutoMarked.secrets.length})
+                        <RotateCcw className="w-3 h-3" /> 撤销 ({lastAutoMarked.secrets.length})
                       </button>
                     )}
-                  </div>
-                </div>
 
-                {/* Masked Mode Warning Banner */}
-                {!revealSecrets && (
-                  <div className="px-4 py-1.5 border-t border-amber-500/30 bg-amber-500/10 flex flex-wrap items-center justify-between gap-2 text-[11px] text-amber-700 dark:text-amber-300">
-                    <span>
-                      当前处于打码预览模式（右上角复制按钮与 Ctrl+C 仍会自动复制真实明文，但屏幕显示为掩码）。
-                    </span>
                     <button
                       type="button"
-                      onClick={() => updateRevealSecrets(true)}
-                      className="font-semibold underline hover:opacity-80"
+                      disabled={visibleCredentials.length === 0}
+                      onClick={() =>
+                        void copyCredentialsBatch(
+                          visibleCredentials,
+                          `当前全部 (${visibleCredentials.length} 条)`,
+                          { mode: credCopyMode, strictSupply: credCopyMode === 'supply' },
+                        )
+                      }
+                      className={`px-3 py-1 text-[11px] font-medium inline-flex items-center gap-1.5 ${BTN_PRIMARY}`}
                     >
-                      立即切换为明文显示
+                      <Copy className="w-3 h-3" /> 复制全部 ({visibleCredentials.length})
                     </button>
                   </div>
-                )}
-
-                {/* Removed pop-in mouse box-selection banner to eliminate card layout shift; native Ctrl+C still triggers plaintext copy & silent mark-read */}
+                </div>
               </div>
 
               {/* Drag-Selectable Pure Text Stream with Non-Selectable Visual Read Markers */}
@@ -6766,14 +6912,11 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                         })()
                       : null;
                   const isGroupCollapsed = Boolean(collapsedCredGroups[group]);
-                  const isHighlighted = highlightedCredGroup === group;
                   return (
                     <div
                       key={group}
                       id={`cred-group-${group}`}
-                      className={`${groupIdx > 0 ? 'mt-4' : ''} scroll-mt-24 rounded-lg transition-all duration-300 ${
-                        isHighlighted ? 'ring-1 ring-brand/60 bg-brand-soft/25 p-1.5 -mx-1.5' : ''
-                      }`}
+                      className={`${groupIdx > 0 ? 'mt-5' : ''} scroll-mt-24 rounded-lg`}
                     >
                       <div
                         className="select-none leading-6 flex flex-wrap items-center justify-between gap-2 py-1 border-b border-line/60 mb-1"
@@ -6837,19 +6980,19 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                                     : 'text-ink-muted hover:text-ink'
                                 }`}
                               >
-                                ✅ 合规可交货 ({compliantAzureItems.length})
+                                合规域名 ({compliantAzureItems.length})
                               </button>
                               <button
                                 type="button"
                                 onClick={() => updateAzureDomainFilter('legacy')}
-                                title="仅显示旧 *.openai.azure.com 域名（供自用中转站）"
+                                title="仅显示旧 *.openai.azure.com 域名"
                                 className={`px-1.5 py-0.5 rounded transition-colors ${
                                   azureDomainFilter === 'legacy'
                                     ? 'bg-amber-500/20 text-amber-700 dark:text-amber-300 font-semibold'
                                     : 'text-ink-muted hover:text-ink'
                                 }`}
                               >
-                                ⚠️ 旧 openai ({legacyAzureCount})
+                                旧域名 ({legacyAzureCount})
                               </button>
                             </span>
                           )}
@@ -7127,34 +7270,20 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                         </div>
                       </div>
 
-                      {!isGroupCollapsed && group === 'oai' && (
+                      {!isGroupCollapsed && group === 'oai' && !hideOpenAiBonusRisk && hiddenOpenAiBonusRiskCount > 0 && (
                         <div
                           onMouseDown={(e) => e.preventDefault()}
-                          className="select-none mb-1.5 px-2.5 py-1 rounded border border-amber-500/30 bg-amber-500/10 text-[11px] font-sans text-amber-800 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2"
+                          className="select-none mb-1.5 px-2.5 py-1 rounded-lg border border-amber-500/30 bg-amber-500/10 text-[11px] font-sans text-amber-800 dark:text-amber-200 flex items-center justify-between gap-2"
                           style={{ userSelect: 'none', WebkitUserSelect: 'none' }}
                         >
-                          <span>
-                            ⚠️ 模型提示：请勿接入已开通 OpenAI API Credits 赠金福利（Data Sharing）的账号（涉 gpt-4o、gpt-4o-mini-tts 等 20 模型）。普通 Key 无法远程读后台开关，仅 sk-admin 可实锤；建议优先供高 Tier / Azure。
-                          </span>
-                          {!hideOpenAiBonusRisk && hiddenOpenAiBonusRiskCount > 0 && (
-                            <button
-                              type="button"
-                              onClick={() => updateHideOpenAiBonusRisk(true)}
-                              className="px-2 py-0.5 rounded bg-amber-600 hover:bg-amber-700 text-white text-[10px] font-medium shrink-0"
-                            >
-                              一键隔离高危 ({hiddenOpenAiBonusRiskCount})
-                            </button>
-                          )}
-                        </div>
-                      )}
-
-                      {!isGroupCollapsed && (group === 'gemini' || group === 'vertex') && (
-                        <div
-                          onMouseDown={(e) => e.preventDefault()}
-                          className="select-none mb-1.5 px-2.5 py-1 rounded border border-violet-500/30 bg-violet-500/10 text-[11px] font-sans text-violet-800 dark:text-violet-200"
-                          style={{ userSelect: 'none', WebkitUserSelect: 'none' }}
-                        >
-                          💡 大小额判定：深度探活自动实测 <span className="font-mono font-semibold">gemini-4-neon</span> —— 标「🔥 大额·支持4-neon」可走平台「Google Vertex（大额）」/ Gemini 大额谈价通道；标「小额·常规」请走小额/常规通道。
+                          <span>检测到 {hiddenOpenAiBonusRiskCount} 条疑似赠金福利账号</span>
+                          <button
+                            type="button"
+                            onClick={() => updateHideOpenAiBonusRisk(true)}
+                            className="px-2 py-0.5 rounded bg-amber-600 hover:bg-amber-700 text-white text-[10px] font-medium shrink-0"
+                          >
+                            一键过滤
+                          </button>
                         </div>
                       )}
 
@@ -7190,29 +7319,29 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                                   if (c.ai_tag?.tier === 'paid' && (hasNeon || /大额|支持4-neon/i.test(s))) {
                                     return {
                                       level: 'big' as const,
-                                      badge: '🔥 大额·支持4-neon',
-                                      hint: '实测可调用 gemini-4-neon：可走平台「Google Vertex（大额）」或 Gemini 大额单独谈价通道',
+                                      badge: '大额 · 4-neon',
+                                      hint: '实测可调用 gemini-4-neon',
                                     };
                                   }
                                   if (/4-neon限流/.test(s)) {
                                     return {
                                       level: 'rate_limited' as const,
-                                      badge: '⏳ 4-neon限流',
-                                      hint: '常规模型可用，探活时 gemini-4-neon 遇到 429 限流，建议稍后单独点「验活」复测',
+                                      badge: '4-neon 限流',
+                                      hint: '常规模型可用，gemini-4-neon 遇到 429 限流',
                                     };
                                   }
                                   if (hasNeon || /大额候选|含4-neon/i.test(s)) {
                                     return {
                                       level: 'big_candidate' as const,
-                                      badge: '🔥 大额候选·含4-neon',
-                                      hint: '模型列表含 gemini-4-neon，建议执行深度验活确认可实际调用',
+                                      badge: '含 4-neon',
+                                      hint: '模型列表含 gemini-4-neon，建议深度验活确认',
                                     };
                                   }
                                   if (/小额|无4-neon/i.test(s)) {
                                     return {
                                       level: 'small' as const,
-                                      badge: '小额·常规',
-                                      hint: '实测不支持 gemini-4-neon：请走平台「Google Vertex（小额）」或常规 Gemini 通道',
+                                      badge: '常规',
+                                      hint: '不支持 gemini-4-neon',
                                     };
                                   }
                                   return null;
@@ -7229,22 +7358,22 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                                   if (billM?.[1]) {
                                     return {
                                       kind: 'billing' as const,
-                                      badge: `🌐 账单 ${billM[1]}${dateSuffix}`,
-                                      hint: '通过 GCP Cloud Billing API 只读实测到的结算币种（最接近账号官方注册地）',
+                                      badge: `账单 ${billM[1]}${dateSuffix}`,
+                                      hint: '通过 GCP Cloud Billing API 实测结算币种',
                                     };
                                   }
                                   if (refM?.[1]) {
                                     return {
                                       kind: 'resource' as const,
-                                      badge: `📍 参考 ${refM[1]}${dateSuffix}`,
-                                      hint: '该项目未开放 Cloud Billing API，此区域由 Storage / Compute 资源部署地与项目创建时间推断，仅供参考（非 100% 原始注册国）',
+                                      badge: `参考 ${refM[1]}${dateSuffix}`,
+                                      hint: '由资源部署地推断，仅供参考',
                                     };
                                   }
                                   if (dateM?.[1]) {
                                     return {
                                       kind: 'age' as const,
-                                      badge: `📅 ${dateM[1]}建项`,
-                                      hint: '项目创建年月（未读到账单币种或资源部署区域）',
+                                      badge: `${dateM[1]} 建项`,
+                                      hint: '项目创建年月',
                                     };
                                   }
                                   return null;
@@ -7255,8 +7384,8 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                             group === 'vertex' &&
                             (modelsList.some((m) => /claude/i.test(m)) || /支持Claude/i.test(c.ai_tag?.summary || ''))
                               ? {
-                                  badge: '🟣 支持Claude',
-                                  hint: '实测可调用 Vertex AI Anthropic Claude 模型（通常仅已升级正式付费结算账号可开通）',
+                                  badge: '支持 Claude',
+                                  hint: '实测可调用 Vertex AI Anthropic Claude 模型',
                                 }
                               : null;
                           const vertexStatusWarnBadge =
@@ -7266,36 +7395,36 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                                   if (/未绑结算/.test(s)) {
                                     return {
                                       tone: 'rose' as const,
-                                      badge: '⚠️ 未绑结算',
-                                      hint: 'Cloud Billing API 返回该项目未绑定有效结算账户（billingEnabled=false）',
+                                      badge: '未绑结算',
+                                      hint: '该项目未绑定有效结算账户',
                                     };
                                   }
                                   if (/账单已关闭/.test(s)) {
                                     return {
                                       tone: 'rose' as const,
-                                      badge: '⚠️ 账单已关闭',
-                                      hint: '关联结算账号已关闭或欠费（open=false），无法产生计费调用',
+                                      badge: '账单已关闭',
+                                      hint: '关联结算账号已关闭或欠费',
                                     };
                                   }
                                   if (/无预测权限/.test(s)) {
                                     return {
                                       tone: 'amber' as const,
-                                      badge: '⚠️ 无预测权限',
-                                      hint: '仅可只读列出模型但缺少 aiplatform.endpoints.predict 推理权限（403），不能实际生文',
+                                      badge: '无推理权限',
+                                      hint: '缺少推理权限（403）',
                                     };
                                   }
                                   if (/配额耗尽/.test(s)) {
                                     return {
                                       tone: 'amber' as const,
-                                      badge: '⚠️ 配额耗尽429',
-                                      hint: '常规生成或项目配额返回 429 / 0 RPM，当前额度不足或已被限流',
+                                      badge: '配额耗尽 429',
+                                      hint: '项目配额返回 429',
                                     };
                                   }
                                   if (/疑似试用/.test(s)) {
                                     return {
                                       tone: 'amber' as const,
-                                      badge: '⚠️ 疑似试用账单',
-                                      hint: '账单名称包含 Trial / Free Tier / 试用字样，通常为试用赠金号（配额与模型权限可能受限）',
+                                      badge: '疑似试用账单',
+                                      hint: '账单名称含试用字样',
                                     };
                                   }
                                   return null;
@@ -7425,20 +7554,16 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                                       .join(' · ')
                                   }
                                 >
-                                  {c.ai_tag.model_used?.startsWith('probe:') &&
-                                  c.ai_tag.model_used !== 'probe:bypass_stealth'
-                                    ? '⚡ '
-                                    : ''}
                                   {c.ai_tag.model_used === 'probe:bypass_stealth'
-                                    ? '🛡️ 免探直通'
+                                    ? '免探直通'
                                     : c.ai_tag.tier === 'paid'
-                                      ? '💎 付费'
+                                      ? '付费'
                                       : c.ai_tag.tier === 'free'
-                                        ? '🆓 免费/受限'
+                                        ? '免费受限'
                                         : c.ai_tag.tier === 'invalid'
-                                          ? '💀 已失效'
+                                          ? '已失效'
                                           : c.ai_tag.tier === 'mock'
-                                            ? '🧪 假Key'
+                                            ? '假 Key'
                                             : '待核验'}
                                   {c.ai_tag.sub_provider && (group === 'sk' || group === 'other')
                                     ? ` · ${c.ai_tag.sub_provider}`
@@ -7581,18 +7706,18 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                               <>
                                 {azureInfo.urlStatus === 'ok' ? (
                                   <span className="px-1.5 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/30 text-[10px] text-emerald-700 dark:text-emerald-300">
-                                    ✅ 合规域名
+                                    合规域名
                                   </span>
                                 ) : azureInfo.urlStatus === 'legacy_openai_only' ? (
                                   <span
                                     className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-[10px] text-amber-700 dark:text-amber-300"
-                                    title="下游表单仅接受 cognitiveservices.azure.com 或 services.ai.azure.com，拒绝 openai.azure.com"
+                                    title="仅接受 cognitiveservices.azure.com 或 services.ai.azure.com"
                                   >
-                                    ⚠️ 旧 openai 域名·表单不支持
+                                    旧 openai 域名
                                   </span>
                                 ) : (
                                   <span className="px-1.5 py-0.5 rounded bg-amber-500/10 border border-amber-500/30 text-[10px] text-amber-700 dark:text-amber-300">
-                                    ⚠️ 非标准 Azure 域名
+                                    非标准域名
                                   </span>
                                 )}
 
@@ -7712,9 +7837,9 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                                 {awsInfo.subtype === 'asia' && (
                                   <span
                                     className="px-1.5 py-0.5 rounded bg-rose-500/10 border border-rose-500/30 text-[10px] text-rose-600 dark:text-rose-300"
-                                    title="下游 AWS Bedrock 表单仅接受 ABSK 或长期 AKIA+SK，不支持临时 ASIA 会话令牌"
+                                    title="临时会话令牌，仅支持 ABSK 或长期 AKIA+SK"
                                   >
-                                    ⚠️ 临时 ASIA·表单不支持
+                                    临时 ASIA
                                   </span>
                                 )}
                               </>
@@ -7997,6 +8122,13 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                       className={`px-2 py-0.5 text-[11px] ${BTN_SECONDARY}`}
                     >
                       清空勾选
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCredSelectMode(false)}
+                      className={`px-2 py-0.5 text-[11px] ${BTN_SECONDARY}`}
+                    >
+                      退出多选
                     </button>
                   </div>
 
@@ -8305,11 +8437,11 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                                 }`}
                               >
                                 {c.ai_tag.tier === 'paid'
-                                  ? '💎 付费'
+                                  ? '付费'
                                   : c.ai_tag.tier === 'free'
-                                    ? '🆓 免费/受限'
+                                    ? '免费受限'
                                     : c.ai_tag.tier === 'invalid'
-                                      ? '💀 已失效'
+                                      ? '已失效'
                                       : '待核验'}
                                 {c.ai_tag.sub_provider && (group === 'sk' || group === 'other')
                                   ? ` · ${c.ai_tag.sub_provider}`
@@ -8422,6 +8554,21 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
           onRestoreAccounts={handleRestoreDismissed}
           onCopyText={copySingleCredentialField}
           notify={notify}
+        />
+      )}
+
+      {/* Tab 3c: Dedicated Slack Token Pool */}
+      {tab === 'slack' && (
+        <SlackTokenPanel
+          activeItems={activeSlackItems}
+          archivedItems={archivedSlackItems}
+          loadingArchived={loadingArchivedCreds}
+          nodes={nodes}
+          highlightedCredId={highlightedCredId}
+          dismissing={dismissingCredentials}
+          onDismissItems={handleDismissCredentials}
+          onRestoreItems={handleRestoreDismissed}
+          onCopyText={copySingleCredentialField}
         />
       )}
 
@@ -9444,6 +9591,280 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
       </Modal>
 
       <Modal
+        open={credLookupModalOpen}
+        onClose={() => setCredLookupModalOpen(false)}
+        title="凭据查重与补录"
+        subtitle="比对当前活跃池、已归档与防重清理记录，支持补录缺失凭据"
+        maxWidth="max-w-3xl"
+      >
+        <CredentialGlobalLookupPanel
+          inputRef={credLookupInputRef}
+          lookupQuery={credLookupQuery}
+          onLookupQueryChange={setCredLookupQuery}
+          revealSecrets={true}
+          visibleActiveIds={new Set(visibleCredById.keys())}
+          onLocateActiveItem={(item) => {
+            setCredLookupModalOpen(false);
+            handleLocateActiveCredential(item);
+          }}
+          onRestoreArchivedItem={async (item) => {
+            await handleRestoreDismissed([item], '归档凭据');
+          }}
+          onSwitchToArchivedVault={(qTok) => {
+            setCredLookupModalOpen(false);
+            setCredVaultMode('archived');
+            setSearch(qTok);
+          }}
+          onAfterManualAdd={async () => {
+            await Promise.all([loadHubData(), loadArchivedCredentials()]);
+          }}
+          notify={notify}
+        />
+      </Modal>
+
+      <Modal
+        open={credProbeModalOpen}
+        onClose={() => setCredProbeModalOpen(false)}
+        title="验活设置与轮转池"
+        subtitle="配置后台自动验活时机、风控策略、优先模型与 New API 隔离轮转池"
+        maxWidth="max-w-2xl"
+      >
+        {(() => {
+          const skipProvidersList = aiClassifyStatus?.skip_probe_providers ?? ['vertex', 'aws', 'ant'];
+          const skipSet = new Set(skipProvidersList);
+          const autoTiming = aiClassifyStatus?.auto_probe_timing ?? 'after_task_done';
+          const deferredRunning = aiClassifyStatus?.deferred_running_count ?? 0;
+          const targetModels = aiClassifyStatus?.target_probe_models;
+          const oaiTop = targetModels?.openai?.[0] || 'gpt-6.3-astra';
+          const claudeTop = (targetModels?.anthropic || ['claude-fable-5-2', 'claude-opus-5-5']).slice(0, 2).join('/');
+          const geminiTop = targetModels?.gemini?.[0] || 'gemini-4-neon';
+          const openTargetModelsModal = () => {
+            const src = aiClassifyStatus?.target_probe_models || aiClassifyStatus?.default_target_probe_models;
+            const keys = [
+              'openai',
+              'anthropic',
+              'gemini',
+              'vertex',
+              'azure_openai',
+              'azure_claude',
+              'aws_bedrock',
+              'aws_claude',
+              'openrouter',
+              'zhipu',
+              'moonshot',
+              'deepseek',
+            ] as const;
+            const draft: Record<string, string> = {};
+            for (const k of keys) {
+              draft[k] = Array.isArray(src?.[k]) ? src[k].join(', ') : '';
+            }
+            setTargetModelsDraft(draft);
+            setCredProbeModalOpen(false);
+            setTargetModelsModalOpen(true);
+          };
+          const providerOptions = [
+            { id: 'vertex', label: 'Vertex' },
+            { id: 'aws', label: 'AWS' },
+            { id: 'ant', label: 'Anthropic' },
+            { id: 'gemini', label: 'Gemini' },
+            { id: 'oai', label: 'OpenAI' },
+            { id: 'azure', label: 'Azure' },
+          ] as const;
+
+          return (
+            <div className="space-y-4 text-xs">
+              <div className="rounded-xl border border-line bg-subtle/40 p-3.5 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="font-medium text-ink">自动验活时机</div>
+                    <div className="text-[11px] text-ink-muted">新凭据入池后的后台探活方式</div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <div className="inline-flex items-center rounded-lg border border-line bg-surface p-0.5">
+                      <button
+                        type="button"
+                        disabled={triggeringAiClassify}
+                        onClick={() => {
+                          if (autoTiming !== 'after_task_done') {
+                            void handleRunAiClassify({ autoProbeTiming: 'after_task_done' });
+                          }
+                        }}
+                        className={`px-2.5 py-1 rounded-md text-[11px] transition-colors ${
+                          autoTiming === 'after_task_done'
+                            ? 'bg-primary text-primary-ink font-medium'
+                            : 'text-ink-muted hover:text-ink'
+                        }`}
+                      >
+                        结单后验活
+                      </button>
+                      <button
+                        type="button"
+                        disabled={triggeringAiClassify}
+                        onClick={() => {
+                          if (autoTiming !== 'realtime') {
+                            void handleRunAiClassify({ autoProbeTiming: 'realtime' });
+                          }
+                        }}
+                        className={`px-2.5 py-1 rounded-md text-[11px] transition-colors ${
+                          autoTiming === 'realtime'
+                            ? 'bg-primary text-primary-ink font-medium'
+                            : 'text-ink-muted hover:text-ink'
+                        }`}
+                      >
+                        实时验活
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                {autoTiming === 'after_task_done' && deferredRunning > 0 && (
+                  <div className="text-[11px] text-amber-600 dark:text-amber-300">
+                    当前有 {deferredRunning} 条来自运行中任务的凭据，将在任务结束后自动验活。
+                  </div>
+                )}
+
+                <div className="pt-2 border-t border-line/70 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <label className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-surface border border-line cursor-pointer select-none">
+                    <span>新凭据自动验活</span>
+                    <input
+                      type="checkbox"
+                      checked={aiClassifyStatus?.auto_enabled !== false}
+                      onChange={(e) => void handleRunAiClassify({ autoEnabled: e.target.checked })}
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-surface border border-line cursor-pointer select-none">
+                    <span>无效自动归档</span>
+                    <input
+                      type="checkbox"
+                      checked={aiClassifyStatus?.auto_archive_invalid !== false}
+                      onChange={(e) => void handleRunAiClassify({ autoArchiveInvalid: e.target.checked })}
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-surface border border-line cursor-pointer select-none">
+                    <span>仅零消费探活</span>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(aiClassifyStatus?.zero_cost_only)}
+                      onChange={(e) => void handleRunAiClassify({ zeroCostOnly: e.target.checked })}
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-surface border border-line cursor-pointer select-none">
+                    <span>批量重探跳过已付费</span>
+                    <input
+                      type="checkbox"
+                      checked={aiClassifyStatus?.skip_paid_on_bulk !== false}
+                      onChange={(e) => void handleRunAiClassify({ skipPaidOnBulk: e.target.checked })}
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-surface border border-line cursor-pointer select-none">
+                    <span>
+                      子机分散出口
+                      <span className="ml-1 text-[10px] text-ink-muted">
+                        ({(aiClassifyStatus?.egress_nodes_available ?? 0) > 0
+                          ? `${aiClassifyStatus?.egress_nodes_available} 台`
+                          : '直连'})
+                      </span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={aiClassifyStatus?.distributed_egress !== false}
+                      onChange={(e) => void handleRunAiClassify({ distributedEgress: e.target.checked })}
+                    />
+                  </label>
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-line bg-subtle/40 p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="font-medium text-ink">跳过自动外联验活</div>
+                    <div className="text-[11px] text-ink-muted">勾选厂商仅做本地校验，手动单条验活不受限</div>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {providerOptions.map((opt) => {
+                    const checked = skipSet.has(opt.id);
+                    return (
+                      <label
+                        key={opt.id}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border cursor-pointer select-none transition-colors ${
+                          checked
+                            ? 'bg-brand-soft border-brand/40 text-brand-fg font-medium'
+                            : 'bg-surface border-line text-ink-secondary hover:text-ink'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          className="w-3 h-3"
+                          checked={checked}
+                          disabled={triggeringAiClassify}
+                          onChange={(e) => {
+                            const next = new Set(skipSet);
+                            if (e.target.checked) next.add(opt.id);
+                            else next.delete(opt.id);
+                            void handleRunAiClassify({ skipProbeProviders: Array.from(next) });
+                          }}
+                        />
+                        <span>{opt.label}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-line bg-subtle/40 p-3.5 flex flex-wrap items-center justify-between gap-2">
+                <div className="space-y-0.5 min-w-0">
+                  <div className="font-medium text-ink">优先验活模型</div>
+                  <div className="text-[11px] text-ink-muted font-mono truncate">
+                    OAI {oaiTop} · Claude {claudeTop} · Gemini {geminiTop}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  {aiClassifyStatus?.probe_service_configured && (
+                    <span className="px-2 py-0.5 rounded-full border border-line bg-surface text-[10px] text-ink-secondary">
+                      {aiClassifyStatus.probe_engine === 'remote_fallback' ? '内置探针降级' : '独立测活服务'}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    disabled={triggeringAiClassify}
+                    onClick={openTargetModelsModal}
+                    className={`px-3 py-1.5 text-xs ${BTN_SECONDARY}`}
+                  >
+                    编辑模型
+                  </button>
+                </div>
+              </div>
+
+              {rotationPoolStatus && (
+                <div className="rounded-xl border border-line bg-subtle/40 p-3.5 flex flex-wrap items-center justify-between gap-2">
+                  <div className="space-y-1 min-w-0">
+                    <div className="font-medium text-ink">
+                      New API 隔离轮转池 ({rotationPoolStatus.group})
+                    </div>
+                    <div className="text-[11px] text-ink-muted tabular-nums">
+                      OAI {rotationPoolStatus.summary.by_family.oai || 0} · Claude {rotationPoolStatus.summary.by_family.claude || 0} · Gemini {rotationPoolStatus.summary.by_family.gemini || 0}
+                      {!rotationPoolStatus.admin_auth_ready ? ' · 需在「模型 → 高级选项」配置管理员 Token' : ''}
+                    </div>
+                  </div>
+                  {rotationPoolStatus.summary.total > 0 && (
+                    <button
+                      type="button"
+                      disabled={syncingRotationPool || !rotationPoolStatus.admin_auth_ready}
+                      onClick={() => void handleSyncRotationPool()}
+                      className={`px-3 py-1.5 inline-flex items-center gap-1.5 disabled:opacity-40 ${BTN_SECONDARY}`}
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${syncingRotationPool ? 'animate-spin' : ''}`} />
+                      同步渠道状态
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })()}
+      </Modal>
+
+      <Modal
         open={targetModelsModalOpen}
         onClose={() => setTargetModelsModalOpen(false)}
         title="优先验活模型"
@@ -9459,7 +9880,9 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
               { key: 'vertex', label: 'Google Vertex AI', placeholder: 'gemini-4-neon' },
               { key: 'azure_openai', label: 'Azure OpenAI', placeholder: 'gpt-6.3-astra, gpt-6.2-astra, gpt-6-astra, gpt-6-luna' },
               { key: 'azure_claude', label: 'Azure Claude', placeholder: 'claude-fable-5-2, claude-opus-5-5' },
-              { key: 'aws_bedrock', label: 'AWS Bedrock (识别高亮)', placeholder: 'anthropic.claude-opus-5-5, anthropic.claude-fable-5' },
+              { key: 'aws_bedrock', label: 'AWS Bedrock', placeholder: 'openai.gpt-6.2-astra, amazon.nova-pro-v1:0' },
+              { key: 'aws_claude', label: 'Claude on AWS', placeholder: 'anthropic.claude-opus-5-5, anthropic.claude-fable-5' },
+              { key: 'openrouter', label: 'OpenRouter', placeholder: 'openai/gpt-6.3-astra, anthropic/claude-opus-5-5' },
               { key: 'zhipu', label: '智谱 Zhipu', placeholder: 'glm-5.4' },
               { key: 'moonshot', label: 'Moonshot (Kimi)', placeholder: 'kimi-k3.1-pro-highspeed' },
               { key: 'deepseek', label: 'DeepSeek (V4.1 Flash)', placeholder: 'deepseek-flash' },

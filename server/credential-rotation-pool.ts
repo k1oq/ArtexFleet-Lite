@@ -700,10 +700,12 @@ export async function removeCredentialsFromRotationPool(
     cred_key_hashes?: string[];
     items?: Array<Pick<SupplyCredentialLike, 'secret' | 'domain' | 'username'> & { cred_key_hash?: string }>;
     group?: string;
+    force_local?: boolean;
   },
   ops: RotationGatewayOps = DEFAULT_ROTATION_GATEWAY_OPS,
 ): Promise<{
   removed: number;
+  failed: Array<{ cred_key_hash: string; channel_id: number; reason: string }>;
   warnings: string[];
   status: CredentialRotationPoolStatus;
 }> {
@@ -726,6 +728,7 @@ export async function removeCredentialsFromRotationPool(
   const canCallGateway = Boolean(secrets.base_url.trim()) && ops.hasAdminCredentials(secrets);
   const existingMap = db.getCredentialRotationEntriesMap();
   const warnings: string[] = [];
+  const failed: Array<{ cred_key_hash: string; channel_id: number; reason: string }> = [];
   let removed = 0;
 
   for (const h of hashSet) {
@@ -733,8 +736,13 @@ export async function removeCredentialsFromRotationPool(
     if (!entry) continue;
     if (entry.new_api_channel_id > 0 && canCallGateway) {
       const delRes = await ops.deleteChannel(secrets, entry.new_api_channel_id);
-      if (!delRes.deleted && delRes.warning) {
-        warnings.push(`删除 New API 渠道 #${entry.new_api_channel_id} 失败: ${delRes.warning}`);
+      if (!delRes.deleted) {
+        const reason = delRes.warning || '远端网关未确认删除';
+        warnings.push(`删除 New API 渠道 #${entry.new_api_channel_id} 失败（已保留本地记录便于重试）: ${reason}`);
+        failed.push({ cred_key_hash: h, channel_id: entry.new_api_channel_id, reason });
+        if (!input.force_local) {
+          continue;
+        }
       }
     }
     if (db.deleteCredentialRotationEntry(h)) {
@@ -747,6 +755,7 @@ export async function removeCredentialsFromRotationPool(
 
   return {
     removed,
+    failed,
     warnings,
     status: getCredentialRotationPoolState(db, group),
   };

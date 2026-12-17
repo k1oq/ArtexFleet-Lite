@@ -387,7 +387,7 @@ test('resolveDeployResources handles 2c4g, 4c8g sweetspot, 8c16g, unlimited, and
   assert.equal(def.profile, '4c8g');
   assert.equal(def.unlimitedMemory, false);
   assert.equal(def.artexMemLimit, '6963m');
-  assert.equal(def.postgresMemLimit, '512m');
+  assert.equal(def.postgresMemLimit, '1536m');
   assert.equal(def.workers, 6);
 
   const low = resolveDeployResources({ resource_profile: '2c4g' });
@@ -397,7 +397,7 @@ test('resolveDeployResources handles 2c4g, 4c8g sweetspot, 8c16g, unlimited, and
 
   const high = resolveDeployResources({ resource_profile: '8c16g' });
   assert.equal(high.artexMemLimit, '13312m');
-  assert.equal(high.postgresMemLimit, '1024m');
+  assert.equal(high.postgresMemLimit, '2048m');
   assert.equal(high.workers, 10);
 
   const unlimited = resolveDeployResources({ resource_profile: 'unlimited' });
@@ -418,7 +418,7 @@ test('resolveDeployResources handles 2c4g, 4c8g sweetspot, 8c16g, unlimited, and
 
   const limitedYaml = renderV04BundleComposeYaml();
   assert.ok(limitedYaml.includes('${ARTEX_MEM_LIMIT:-6963m}'));
-  assert.ok(limitedYaml.includes('${POSTGRES_MEM_LIMIT:-512m}'));
+  assert.ok(limitedYaml.includes('${POSTGRES_MEM_LIMIT:-1536m}'));
 
   const unlimitedYaml = renderV04BundleComposeYaml({ unlimitedMemory: true });
   assert.ok(!unlimitedYaml.includes('mem_limit:'));
@@ -501,7 +501,7 @@ test('bundle archive upload extracts armor presets cache and preview reflects pr
       })
     ).json()) as { env_preview: string; compose_preview: string };
     assert.ok(presetPreview.env_preview.includes('ARTEX_MEM_LIMIT=6963m'));
-    assert.ok(presetPreview.env_preview.includes('POSTGRES_MEM_LIMIT=512m'));
+    assert.ok(presetPreview.env_preview.includes('POSTGRES_MEM_LIMIT=1536m'));
     assert.ok(presetPreview.compose_preview.includes('破甲预设: 老杨预设'));
 
     const unlimitedPreview = (await (

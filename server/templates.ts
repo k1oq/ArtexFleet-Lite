@@ -45,8 +45,8 @@ export function resolveDeployResources(input?: {
       unlimitedMemory: false,
       artexMemLimit: '13312m',
       artexMemSwapLimit: '13824m',
-      postgresMemLimit: '1024m',
-      postgresMemSwapLimit: '1536m',
+      postgresMemLimit: '2048m',
+      postgresMemSwapLimit: '2560m',
       workers: clampInt(input?.artex_workers, 1, 32, 10),
     };
   }
@@ -63,7 +63,7 @@ export function resolveDeployResources(input?: {
   }
   if (profile === 'custom') {
     const artexMb = clampInt(input?.artex_mem_mb, 512, 131072, 6963);
-    const pgMb = clampInt(input?.postgres_mem_mb, 128, 16384, 512);
+    const pgMb = clampInt(input?.postgres_mem_mb, 128, 16384, 1536);
     return {
       profile,
       unlimitedMemory: false,
@@ -79,8 +79,8 @@ export function resolveDeployResources(input?: {
     unlimitedMemory: false,
     artexMemLimit: '6963m',
     artexMemSwapLimit: '7168m',
-    postgresMemLimit: '512m',
-    postgresMemSwapLimit: '768m',
+    postgresMemLimit: '1536m',
+    postgresMemSwapLimit: '2048m',
     workers: clampInt(input?.artex_workers, 1, 32, 6),
   };
 }
@@ -412,7 +412,7 @@ export function renderImageComposeYaml(opts: RenderComposeOptions): string {
   if (opts.deployArch === 'v03_lite') {
     const pgMemBlock = opts.unlimitedMemory
       ? ''
-      : '\n    mem_limit: ${POSTGRES_MEM_LIMIT:-512m}\n    memswap_limit: ${POSTGRES_MEMSWAP_LIMIT:-768m}';
+      : '\n    mem_limit: ${POSTGRES_MEM_LIMIT:-1536m}\n    memswap_limit: ${POSTGRES_MEMSWAP_LIMIT:-2048m}';
     const artexMemBlock = opts.unlimitedMemory
       ? ''
       : '\n    mem_limit: ${ARTEX_MEM_LIMIT:-6963m}\n    memswap_limit: ${ARTEX_MEMSWAP_LIMIT:-7168m}';
@@ -605,7 +605,7 @@ export function renderV04BundleComposeYaml(opts: RenderV04BundleComposeOptions =
   const runtimeImage = (opts.runtimeImage || 'artex-fleet-runtime:v1').trim() || 'artex-fleet-runtime:v1';
   const pgMemBlock = opts.unlimitedMemory
     ? ''
-    : '\n    mem_limit: ${POSTGRES_MEM_LIMIT:-512m}\n    memswap_limit: ${POSTGRES_MEMSWAP_LIMIT:-768m}';
+    : '\n    mem_limit: ${POSTGRES_MEM_LIMIT:-1536m}\n    memswap_limit: ${POSTGRES_MEMSWAP_LIMIT:-2048m}';
   const artexMemBlock = opts.unlimitedMemory
     ? ''
     : '\n    mem_limit: ${ARTEX_MEM_LIMIT:-6963m}\n    memswap_limit: ${ARTEX_MEMSWAP_LIMIT:-7168m}';

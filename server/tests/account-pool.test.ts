@@ -702,3 +702,156 @@ test('probeAccountLive supports Codex/Claude/Gemini refresh rotation, free-downg
   assert.equal(otherRes.probed, false);
   assert.equal(otherRes.tier, 'unverified');
 });
+
+test('CredentialClassifierManager auto-probes incoming API keys & accounts and auto-archives invalid items', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'artex-auto-archive-invalid-'));
+  const masterKey = crypto.randomBytes(32);
+  const db = new FleetDB(path.join(dir, 'fleet.db'), masterKey);
+
+  try {
+    const validKey = 'sk-proj-' + 'k9Xm4pQr7vTz2wLn8bHc5jDf3gYs6uAe1nKp0mVx9rWq4t';
+    const deadKey = 'sk-proj-' + 'z3Bn8mKj5vPx2cRt9wLq4hGf7dYs1uAe6nKm0pVx8rWq2t';
+    const validAcctSecret = JSON.stringify({
+      claudeAiOauth: {
+        refreshToken: 'sk-ant-ort01-r9Xm4pQr7vTz2wLn8bHc5jDf3gYs6uAe1nKp0mVx9rWq4t',
+        subscriptionType: 'max',
+      },
+      email: 'alive@acme-corp.io',
+    });
+    const rotatedAcctSecret = JSON.stringify({
+      claudeAiOauth: {
+        refreshToken: 'sk-ant-ort01-q7Lm2pWn5vKz8xJc4bHt6jRf9gYs3uDe0nKp1mVx2rWq8t',
+        subscriptionType: 'max',
+      },
+      email: 'alive@acme-corp.io',
+    });
+    const deadAcctSecret = JSON.stringify({
+      claudeAiOauth: {
+        refreshToken: 'sk-ant-ort01-p4Vn9mKj2vRx7cLt5wQq8hGf3dYs6uAe1nKm9pVx4rWq0t',
+        subscriptionType: 'pro',
+      },
+      email: 'dead@acme-corp.io',
+    });
+
+    const classifier = new CredentialClassifierManager(
+      db,
+      undefined,
+      async (item) => {
+        if (item.secret === deadKey) {
+          return {
+            probed: true,
+            tier: 'invalid',
+            sub_provider: 'OpenAI',
+            base_url: 'https://api.openai.com',
+            summary: '401 invalid_api_key',
+            probe_mode: 'zero_cost',
+          };
+        }
+        return {
+          probed: true,
+          tier: 'paid',
+          sub_provider: 'OpenAI',
+          base_url: 'https://api.openai.com',
+          summary: '实测付费可用',
+          probe_mode: 'zero_cost',
+        };
+      },
+      {
+        accountProbeFn: async (item) => {
+          if (item.secret === deadAcctSecret) {
+            return {
+              probed: true,
+              tier: 'invalid',
+              sub_provider: 'Claude Pro',
+              base_url: 'https://api.anthropic.com',
+              summary: 'invalid_grant · 账号已失效',
+              probe_mode: 'zero_cost',
+            };
+          }
+          return {
+            probed: true,
+            tier: 'paid',
+            sub_provider: 'Claude Max',
+            base_url: 'https://api.anthropic.com',
+            summary: '有效 · 已回写新RT',
+            probe_mode: 'zero_cost',
+            rotated: true,
+            updated_secret: rotatedAcctSecret,
+            updated_username: 'alive@acme-corp.io',
+          };
+        },
+      },
+    );
+
+    const items = [
+      {
+        id: 'k-valid',
+        source: 'session_extract' as const,
+        kind: 'openai_key',
+        provider_group: 'oai',
+        label: 'OpenAI API Key',
+        domain: '',
+        username: '',
+        secret: validKey,
+        note: '',
+        sources: [{ node_id: 'n1', node_name: 'node-1', task_id: '1' }],
+      },
+      {
+        id: 'k-dead',
+        source: 'session_extract' as const,
+        kind: 'openai_key',
+        provider_group: 'oai',
+        label: 'OpenAI API Key',
+        domain: '',
+        username: '',
+        secret: deadKey,
+        note: '',
+        sources: [{ node_id: 'n1', node_name: 'node-1', task_id: '1' }],
+      },
+      {
+        id: 'a-valid',
+        source: 'session_extract' as const,
+        kind: 'claude_oauth_json',
+        provider_group: 'claude_oauth',
+        label: 'Claude Code OAuth',
+        domain: '',
+        username: 'alive@acme-corp.io',
+        secret: validAcctSecret,
+        note: '',
+        sources: [{ node_id: 'n1', node_name: 'node-1', task_id: '2' }],
+      },
+      {
+        id: 'a-dead',
+        source: 'session_extract' as const,
+        kind: 'claude_oauth_json',
+        provider_group: 'claude_oauth',
+        label: 'Claude Code OAuth',
+        domain: '',
+        username: 'dead@acme-corp.io',
+        secret: deadAcctSecret,
+        note: '',
+        sources: [{ node_id: 'n1', node_name: 'node-1', task_id: '2' }],
+      },
+    ];
+
+    const res = await classifier.classifyCredentials(items, { force: false, mode: 'all', applySkipProviders: false });
+    assert.equal(res.probed, 4);
+    assert.equal(res.archived, 2);
+
+    const archived = db.listArchivedCredentials();
+    const archivedSecrets = new Set(archived.map((c) => c.secret));
+    assert.equal(archivedSecrets.has(deadKey), true, 'Invalid API key should be auto-archived');
+    assert.equal(archivedSecrets.has(deadAcctSecret), true, 'Invalid account should be auto-archived');
+    assert.equal(archivedSecrets.has(validKey), false, 'Valid API key must remain active');
+    assert.equal(archivedSecrets.has(validAcctSecret), false, 'Valid account must remain active');
+    assert.equal(archivedSecrets.has(rotatedAcctSecret), false, 'Rotated valid account must remain active');
+
+    // Rotated Refresh Token must be persisted in account_secret_overrides
+    const overrides = db.getAccountSecretOverridesMap();
+    const origAcctHash = computeCredentialTagKey(items[2]);
+    assert.equal(overrides.get(origAcctHash)?.secret, rotatedAcctSecret);
+  } finally {
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -1287,3 +1287,195 @@ test('force-complete prefers ArtexStar native POST /api/tasks/:id/force-complete
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('force-complete retries hard cancel and falls back to orphan intent reconciler when soft+hard cancel both fail', async () => {
+  const intentCalls: Array<{ intentId: string; mode: unknown }> = [];
+  const reconciledCalls: Array<{ taskId: string; intentIds: string[] }> = [];
+  const chatMessages: string[] = [];
+
+  const runningIntents = new Set(['6001', '6002']);
+  let taskStatus = 'running';
+  let paused = false;
+
+  const mockArtex = http.createServer(async (req, res) => {
+    const pathname = new URL(req.url || '/', 'http://127.0.0.1').pathname;
+    if (req.method === 'POST' && pathname === '/api/auth/login') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ token: 'tok-orphan' }));
+      return;
+    }
+    if (req.method === 'GET' && pathname === '/api/tasks') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([{ id: 12, name: 'OrphanTask', status: taskStatus, paused }]));
+      return;
+    }
+    if (req.method === 'GET' && pathname === '/api/tasks/12') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id: 12, name: 'OrphanTask', status: taskStatus, paused }));
+      return;
+    }
+    if (req.method === 'POST' && pathname === '/api/tasks/12/force-complete') {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'unsupported on 0.4.8' }));
+      return;
+    }
+    if (req.method === 'POST' && pathname === '/api/tasks/12/constraints') {
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.method === 'GET' && pathname === '/api/tasks/12/goals') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([{ id: 7212, state: 'met', text: 'already met' }]));
+      return;
+    }
+    if (req.method === 'GET' && pathname === '/api/exploration/intents') {
+      const tid = new URL(req.url || '/', 'http://127.0.0.1').searchParams.get('task') || '';
+      if (tid !== '12') {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'unexpected task id' }));
+        return;
+      }
+      const items = [
+        { id: 6001, state: runningIntents.has('6001') ? 'running' : 'stopped' },
+        { id: 6002, state: runningIntents.has('6002') ? 'running' : 'stopped' },
+      ];
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ items, has_more: false }));
+      return;
+    }
+    const intentMatch = pathname.match(/^\/api\/tasks\/12\/intents\/(\d+)\/control$/);
+    if (req.method === 'POST' && intentMatch) {
+      const intentId = intentMatch[1];
+      const body = await readJsonBody(req);
+      intentCalls.push({ intentId, mode: body.mode });
+      if (intentId === '6001' && body.mode === 'hard') {
+        runningIntents.delete('6001');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      res.writeHead(409, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'intent not active in memory' }));
+      return;
+    }
+    if (req.method === 'POST' && pathname === '/api/tasks/12/control') {
+      const body = await readJsonBody(req);
+      if (body.action === 'pause') {
+        paused = true;
+        taskStatus = 'paused';
+      } else if (body.action === 'resume') {
+        paused = false;
+        taskStatus = runningIntents.size === 0 ? 'done' : 'running';
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id: '12', paused, status: taskStatus }));
+      return;
+    }
+    if (req.method === 'GET' && pathname === '/api/tasks/12/chat/status') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ running: false }));
+      return;
+    }
+    if (req.method === 'POST' && pathname === '/api/chat') {
+      const body = await readJsonBody(req);
+      chatMessages.push(String(body.message || ''));
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, reply: 'harvested', mode: 'sync' }));
+      return;
+    }
+    if (req.method === 'GET' && (pathname === '/api/tasks/12/findings' || pathname === '/api/tasks/12/credentials')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([]));
+      return;
+    }
+    if (req.method === 'GET' && pathname === '/api/tasks/12/activity') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ items: [], has_more: false }));
+      return;
+    }
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: `unexpected ${req.method} ${pathname}` }));
+  });
+
+  await new Promise<void>((r) => mockArtex.listen(0, '127.0.0.1', r));
+  const aAddr = mockArtex.address();
+  assert.ok(aAddr && typeof aAddr !== 'string');
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-fc-orphan-'));
+  const config = createTestConfig(dir);
+  const masterKey = crypto.randomBytes(32);
+  const db = new FleetDB(path.join(dir, 'fleet.db'), masterKey);
+  const tunnels = new TunnelManager(db);
+  const artexClient = new ArtexClient(db, tunnels);
+  const orchestrator = new FleetOrchestrator(db, config, tunnels, artexClient);
+  orchestrator.setForceCompleteTimingForTest({
+    initialPollMs: [5, 5],
+    postPauseDelayMs: 5,
+    resumeRetryDelaysMs: [10],
+    postResumePollMs: [5, 5],
+    delayedCheckMs: [],
+  });
+  orchestrator.setHarvestHookTimingForTest({ pollIntervalMs: 5, maxPolls: 2, guardTtlMs: 5_000 });
+  orchestrator.setOrphanIntentReconcilerForTest(async (_node, taskId, intentIds) => {
+    reconciledCalls.push({ taskId, intentIds: [...intentIds] });
+    for (const id of intentIds) runningIntents.delete(id);
+    return intentIds.length;
+  });
+
+  const scheduler = new AutoSyncScheduler(db, orchestrator);
+  const app = createApiApp({ config, db, masterKey, tunnels, artexClient, orchestrator, scheduler });
+  const srv = app.listen(0, '127.0.0.1');
+  await new Promise<void>((r) => srv.once('listening', r));
+  const srvAddr = srv.address();
+  assert.ok(srvAddr && typeof srvAddr !== 'string');
+  const baseUrl = `http://127.0.0.1:${srvAddr.port}`;
+
+  try {
+    const node = db.createNode({
+      name: 'orphan-test-node',
+      host: '127.0.0.1',
+      access_mode: 'direct',
+      artex_url: `http://127.0.0.1:${aAddr.port}`,
+      artex_password: 'pw',
+    });
+    db.setTaskStatusBaseline(node.id, '12', 'running', '');
+
+    const resp = await fetch(`${baseUrl}/api/nodes/${encodeURIComponent(node.id)}/tasks/12/force-complete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: 'orphan close' }),
+    });
+    assert.equal(resp.status, 200);
+    const body = (await resp.json()) as Record<string, unknown>;
+    assert.equal(body.ok, true);
+    assert.equal(body.mode, 'api_instant');
+    assert.equal(body.completed, true);
+    assert.equal(body.cancelled_intents, 2);
+    assert.equal(body.orphan_intents_reconciled, 1);
+
+    assert.ok(intentCalls.some((c) => c.intentId === '6001' && c.mode === 'soft'));
+    assert.ok(intentCalls.some((c) => c.intentId === '6001' && c.mode === 'hard'));
+    assert.ok(intentCalls.some((c) => c.intentId === '6002' && c.mode === 'soft'));
+    assert.ok(intentCalls.some((c) => c.intentId === '6002' && c.mode === 'hard'));
+    assert.deepEqual(reconciledCalls, [{ taskId: '12', intentIds: ['6002'] }]);
+
+    for (let i = 0; i < 40; i++) {
+      const logs = db.listStatusHookLogs(10);
+      if (logs.some((l) => l.task_id === '12' && l.status === 'sent')) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    const logs12 = db.listStatusHookLogs(10).filter((l) => l.task_id === '12');
+    assert.equal(logs12.length, 1);
+    assert.equal(logs12[0].rule_id, 'hook-running-to-done');
+    assert.equal(logs12[0].status, 'sent');
+    assert.equal(chatMessages.length, 1);
+  } finally {
+    scheduler.stop();
+    tunnels.closeAll();
+    db.close();
+    await new Promise<void>((r) => srv.close(() => r()));
+    await new Promise<void>((r) => mockArtex.close(() => r()));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

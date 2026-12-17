@@ -83,6 +83,7 @@ export function buildRemoteTaskDiskScanScript(
   deployDir: string,
   taskId: string,
   explorationId?: string,
+  extraConvIds: string[] = [],
 ): string {
   const safeDir = sanitizeRemoteDeployDir(deployDir);
   const safeTid = String(taskId).trim();
@@ -90,23 +91,35 @@ export function buildRemoteTaskDiskScanScript(
   if (!SAFE_NUMERIC_TASK_ID_RE.test(safeTid)) {
     throw new Error(`非法任务 ID: ${taskId}`);
   }
+  const cleanExtraConvIds = Array.from(
+    new Set((extraConvIds || []).map((c) => String(c).trim()).filter((c) => SAFE_NUMERIC_TASK_ID_RE.test(c))),
+  );
 
   const pyScript = `
-import json, os, re, sys
+import hashlib, json, os, re, shutil, subprocess, sys
 
 base_dir = ${JSON.stringify(safeDir)}
 task_id = ${JSON.stringify(safeTid)}
 exp_id = ${JSON.stringify(safeExp)}
+extra_conv_ids = ${JSON.stringify(cleanExtraConvIds)}
 task_dir = os.path.join(base_dir, "data", "tasks", task_id)
 trans_dir = os.path.join(base_dir, "data", "transcripts")
 
 SKIP_EXT = {
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".svg",
-    ".pdf", ".zip", ".tar", ".gz", ".bz2", ".xz", ".7z", ".rar",
+    ".pdf", ".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar",
     ".woff", ".woff2", ".ttf", ".eot", ".otf",
     ".mp4", ".mp3", ".avi", ".mov", ".wav", ".mkv",
     ".bin", ".exe", ".dll", ".so", ".dylib", ".pyc", ".class",
-    ".sqlite", ".sqlite3", ".db", ".pcap", ".cap"
+    ".sqlite", ".sqlite3", ".db", ".pcap", ".cap",
+    ".onnx", ".pt", ".pth", ".safetensors", ".pack", ".idx",
+    ".parquet", ".arrow", ".h5", ".hdf5", ".tflite", ".deb", ".rpm",
+    ".apk", ".iso", ".dmg", ".o", ".a", ".obj", ".jar", ".war"
+}
+SKIP_DIRS = {
+    ".git", "node_modules", "__pycache__", ".next",
+    ".venv", "venv", "site-packages", "dist-packages",
+    ".ipynb_checkpoints", ".cargo", ".gradle", ".cache"
 }
 
 KEY_RE = re.compile(
@@ -114,25 +127,27 @@ KEY_RE = re.compile(
     r"sk-proj-[A-Za-z0-9_-]{20,220}"
     r"|sk-svcacct-[A-Za-z0-9_-]{20,220}"
     r"|sk-admin-[A-Za-z0-9_-]{20,220}"
-    r"|sk-ant-(?:api\\d{2}|oat\\d{2})-[A-Za-z0-9_-]{20,220}"
+    r"|sk-ant-(?:api\\d{2}|oat\\d{2}|ort\\d{2})-[A-Za-z0-9_-]{20,220}"
     r"|sk-or-v1-[0-9a-fA-F]{64}"
     r"|AIzaSy[0-9A-Za-z_-]{33}"
     r"|AQ\\.Ab8[A-Za-z0-9._-]{20,200}"
     r"|ABSK[A-Za-z0-9+/=_-]{20,220}"
+    r"|[A-Za-z0-9]{4,68}JQQJ99[A-Za-z0-9]{10,85}"
     r"|(?:AKIA|ASIA)[0-9A-Z]{16}"
     r"|gsk_[A-Za-z0-9]{40,120}"
     r"|xai-[A-Za-z0-9]{40,120}"
     r"|hf_[A-Za-z0-9]{30,80}"
     r"|sk-[A-Za-z0-9]{32,64}"
     r"|https?://[a-z0-9-]+\\.(?:openai\\.azure\\.com|cognitiveservices\\.azure\\.com|services\\.ai\\.azure\\.com)"
-    r'|"private_key"\\s*:\\s*"-----BEGIN PRIVATE KEY-----'
+    r'|(?:\\\\)?"claudeAiOauth(?:\\\\)?"\\s*:\\s*\\{'
+    r'|(?:\\\\)?"private_key(?:\\\\)?"\\s*:\\s*(?:\\\\)?"-----BEGIN PRIVATE KEY-----'
     r'|(?:OPENAI|ANTHROPIC|GEMINI|DEEPSEEK|DASHSCOPE|ZHIPU|OPENROUTER|AZURE_OPENAI|AWS_SECRET_ACCESS)_?(?:API_)?KEY\\s*[:=]\\s*[\\x27"]?[A-Za-z0-9._+/=-]{16,}'
     r")"
 )
 ZHIPU_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-f]{32}\\.[A-Za-z0-9]{16}(?![A-Za-z0-9])")
 FAST_HINTS = (
-    "sk-", "AIzaSy", "AQ.Ab8", "ABSK", "AKIA", "ASIA", "gsk_", "xai-", "hf_",
-    "azure.com", "PRIVATE KEY", "_KEY", "API_KEY"
+    "sk-", "sk-ant-ort", "AIzaSy", "AQ.Ab8", "ABSK", "JQQJ99", "AKIA", "ASIA", "gsk_", "xai-", "hf_",
+    "azure.com", "claudeAiOauth", "PRIVATE KEY", "_KEY", "API_KEY"
 )
 ZHIPU_HINTS = ("bigmodel", "zhipu", "glm-", "zhipuai")
 
@@ -140,19 +155,74 @@ disk_bytes = 0
 files_scanned = 0
 snippets = []
 seen_tokens = set()
-MAX_FILES = 4000
-MAX_FILE_BYTES = 5 * 1024 * 1024
-MAX_SNIPPETS = 220
+scanned_paths = set()
+CHUNK_BYTES = 2 * 1024 * 1024
+OVERLAP_BYTES = 8192
+MAX_FILES = 20000
+MAX_SCAN_FILE_BYTES = 200 * 1024 * 1024
+MAX_REPO_SCAN_BYTES = 30 * 1024 * 1024
+MAX_SNIPPETS = 400
+MAX_PER_FILE = 30
+
+def extract_block_matches(text, rel_label, has_more, file_cnt):
+    if len(snippets) >= MAX_SNIPPETS or file_cnt >= MAX_PER_FILE:
+        return file_cnt
+    matches = []
+    if any(h in text for h in FAST_HINTS):
+        for m in KEY_RE.finditer(text):
+            matches.append(m)
+            if len(matches) >= MAX_PER_FILE * 4:
+                break
+    lower_text = text.lower() if len(matches) < MAX_PER_FILE * 4 else ""
+    if lower_text and any(zh in lower_text for zh in ZHIPU_HINTS):
+        for m in ZHIPU_RE.finditer(text):
+            matches.append(m)
+            if len(matches) >= MAX_PER_FILE * 4:
+                break
+
+    for m in matches:
+        if len(snippets) >= MAX_SNIPPETS or file_cnt >= MAX_PER_FILE:
+            break
+        if has_more and m.end() > len(text) - 512:
+            continue
+        tok = m.group(0)
+        if "BEGIN PRIVATE KEY" in tok:
+            s_idx = text.rfind("{", max(0, m.start() - 2000), m.start())
+            e_idx = text.find("}", m.end(), min(len(text), m.end() + 2600))
+            ctx = text[s_idx:e_idx + 1] if (s_idx != -1 and e_idx != -1) else text[max(0, m.start() - 400):min(len(text), m.end() + 2000)]
+            dedup_tok = "sa:" + hashlib.sha256(ctx.encode("utf-8", errors="ignore")).hexdigest()[:24]
+        elif "claudeAiOauth" in tok:
+            s_idx = text.rfind("{", max(0, m.start() - 200), m.start())
+            em = re.search(r"\\}\\s*\\}", text[m.end():min(len(text), m.end() + 1400)])
+            ctx = text[s_idx:m.end() + em.end()] if (s_idx != -1 and em is not None) else text[max(0, m.start() - 120):min(len(text), m.end() + 900)]
+            dedup_tok = "oauth:" + hashlib.sha256(ctx.encode("utf-8", errors="ignore")).hexdigest()[:24]
+        else:
+            dedup_tok = tok[:80]
+            ctx = text[max(0, m.start() - 220):min(len(text), m.end() + 260)]
+        if dedup_tok in seen_tokens:
+            continue
+        seen_tokens.add(dedup_tok)
+        snippets.append({"file": rel_label, "text": ctx})
+        file_cnt += 1
+    return file_cnt
 
 def scan_file(fpath, rel_label):
-    global files_scanned
-    if files_scanned >= MAX_FILES or len(snippets) >= MAX_SNIPPETS:
+    global disk_bytes, files_scanned
+    norm_p = os.path.normpath(fpath)
+    if norm_p in scanned_paths:
         return
+    scanned_paths.add(norm_p)
     try:
-        st = os.stat(fpath)
+        st = os.lstat(fpath)
     except OSError:
         return
-    if st.st_size == 0 or st.st_size > MAX_FILE_BYTES:
+    if os.path.islink(fpath):
+        return
+    disk_bytes += st.st_size
+    if st.st_size == 0 or files_scanned >= MAX_FILES or len(snippets) >= MAX_SNIPPETS:
+        return
+    limit = MAX_REPO_SCAN_BYTES if ("/repos/" in rel_label or "/forks/" in rel_label) else MAX_SCAN_FILE_BYTES
+    if st.st_size > limit:
         return
     _, ext = os.path.splitext(fpath.lower())
     if ext in SKIP_EXT:
@@ -163,65 +233,55 @@ def scan_file(fpath, rel_label):
             head = f.read(512)
             if b"\\x00" in head:
                 return
-            rest = f.read(MAX_FILE_BYTES - len(head))
-            text = (head + rest).decode("utf-8", errors="ignore")
+            f.seek(0)
+            tail = b""
+            file_cnt = 0
+            while len(snippets) < MAX_SNIPPETS and file_cnt < MAX_PER_FILE:
+                buf = f.read(CHUNK_BYTES)
+                if not buf:
+                    break
+                block = tail + buf
+                has_more = len(buf) == CHUNK_BYTES
+                text = block.decode("utf-8", errors="ignore")
+                file_cnt = extract_block_matches(text, rel_label, has_more, file_cnt)
+                tail = block[-OVERLAP_BYTES:] if len(block) > OVERLAP_BYTES else block
     except OSError:
         return
 
-    matches = []
-    if any(h in text for h in FAST_HINTS):
-        for m in KEY_RE.finditer(text):
-            matches.append(m)
-            if len(matches) >= MAX_SNIPPETS:
-                break
-    lower_text = text.lower() if len(matches) < MAX_SNIPPETS else ""
-    if lower_text and any(zh in lower_text for zh in ZHIPU_HINTS):
-        for m in ZHIPU_RE.finditer(text):
-            matches.append(m)
-            if len(matches) >= MAX_SNIPPETS:
-                break
-
-    for m in matches:
-        if len(snippets) >= MAX_SNIPPETS:
-            break
-        tok = m.group(0)
-        dedup_tok = tok[:80]
-        if dedup_tok in seen_tokens:
-            continue
-        seen_tokens.add(dedup_tok)
-        if "BEGIN PRIVATE KEY" in tok:
-            s_idx = text.rfind("{", max(0, m.start() - 2000), m.start())
-            e_idx = text.find("}", m.end(), min(len(text), m.end() + 2600))
-            if s_idx != -1 and e_idx != -1:
-                ctx = text[s_idx:e_idx + 1]
-            else:
-                ctx = text[max(0, m.start() - 400):min(len(text), m.end() + 2000)]
-        else:
-            ctx = text[max(0, m.start() - 180):min(len(text), m.end() + 220)]
-        snippets.append({"file": rel_label, "text": ctx})
+conv_ids = list(extra_conv_ids)
+seen_cids = set(conv_ids)
+if sys.platform != "win32" and shutil.which("docker") and task_id.isdigit():
+    try:
+        pgc = subprocess.check_output("docker ps --format '{{.Names}}' | grep -i postgres | head -n 1", shell=True, text=True, timeout=5, stderr=subprocess.DEVNULL).strip()
+        if pgc:
+            raw_cids = subprocess.check_output(
+                f'docker exec {pgc} psql -U artex -d artex -At -c "SELECT id FROM conversations WHERE task_id = {int(task_id)} ORDER BY id;"',
+                shell=True, text=True, timeout=5, stderr=subprocess.DEVNULL
+            ).strip()
+            for line in raw_cids.splitlines():
+                cid = line.strip()
+                if cid.isdigit() and cid not in seen_cids:
+                    seen_cids.add(cid)
+                    conv_ids.append(cid)
+    except Exception:
+        pass
 
 if os.path.isdir(task_dir):
     for root, dirs, files in os.walk(task_dir):
-        for fn in files:
+        dirs[:] = [dn for dn in sorted(dirs) if dn not in SKIP_DIRS]
+        for fn in sorted(files):
             fp = os.path.join(root, fn)
-            try:
-                disk_bytes += os.lstat(fp).st_size
-            except OSError:
-                pass
-            rel = os.path.relpath(fp, task_dir)
+            rel = os.path.relpath(fp, task_dir).replace("\\\\", "/")
             scan_file(fp, f"tasks/{task_id}/{rel}")
 
 if os.path.isdir(trans_dir):
-    prefixes = {f"exp{exp_id}-", f"exp{task_id}-"}
+    prefixes = (f"exp{exp_id}-", f"exp{task_id}-")
+    conv_names = {f"conv-{cid}.jsonl" for cid in conv_ids}
     try:
-        for fn in os.listdir(trans_dir):
-            if any(fn.startswith(p) for p in prefixes):
+        for fn in sorted(os.listdir(trans_dir)):
+            if any(fn.startswith(p) for p in prefixes) or fn in conv_names:
                 fp = os.path.join(trans_dir, fn)
                 if os.path.isfile(fp):
-                    try:
-                        disk_bytes += os.lstat(fp).st_size
-                    except OSError:
-                        pass
                     scan_file(fp, f"transcripts/{fn}")
     except OSError:
         pass
@@ -246,6 +306,7 @@ export function parseRemoteTaskDiskScanOutput(
     taskName: string;
     knownCredHashes: Set<string>;
     knownFullSecrets?: string[];
+    notePrefix?: string;
   },
 ): {
   diskBytes: number;
@@ -282,7 +343,7 @@ export function parseRemoteTaskDiskScanOutput(
       kind: 'tool_result',
       tool: 'disk_scan',
       is_error: false,
-      summary: txt.slice(0, 300),
+      summary: '',
       detail: txt,
       input_tokens: 0,
       output_tokens: 0,
@@ -295,13 +356,84 @@ export function parseRemoteTaskDiskScanOutput(
 
   const extracted =
     syntheticActivities.length > 0 ? extractCredentialsAndKeys([], syntheticActivities, [], []) : [];
+  extracted.sort((a, b) => (b.secret || '').length - (a.secret || '').length);
 
   const rescued: SafeDeleteRescuedCredential[] = [];
   const seenLocal = new Set<string>();
-  const knownLongSecrets = (ctx.knownFullSecrets || []).filter((s) => s.length >= 40);
-  const isTruncatedSubstringOfKnown = (secret: string): boolean => {
-    const clean = (secret || '').trim();
-    if (!clean || clean.includes('|') || clean.startsWith('{')) return false;
+  const knownLongSecrets: string[] = [];
+  const knownBareSecrets = new Set<string>();
+  const knownAzurePairs = new Set<string>();
+  const knownOauthTokens = new Set<string>();
+
+  const registerKnownSecret = (raw: string): void => {
+    const s = (raw || '').trim();
+    if (!s) return;
+    if (s.length >= 40) knownLongSecrets.push(s);
+    if (/^relay\|https?:\/\/[^|]+\|([^|]{18,})/i.test(s)) {
+      const bare = s.split('|')[2]?.trim() || '';
+      if (bare.length >= 18) knownBareSecrets.add(bare);
+    } else if (/^https?:\/\/[^|]+\|([^|]{16,})(?:\|.*)?$/i.test(s)) {
+      const [ep = '', key = ''] = s.split('|');
+      const normEp = ep.trim().toLowerCase().replace(/\/+$/, '');
+      const cleanKey = key.trim();
+      if (normEp && cleanKey) knownAzurePairs.add(`${normEp}|${cleanKey}`);
+    } else if (!s.includes('|') && !s.startsWith('{') && s.length >= 18) {
+      knownBareSecrets.add(s);
+    }
+    if (s.startsWith('{') && s.includes('claudeAiOauth')) {
+      try {
+        const obj = JSON.parse(s) as { claudeAiOauth?: { accessToken?: unknown; refreshToken?: unknown } };
+        const oauth = obj?.claudeAiOauth;
+        if (oauth && typeof oauth === 'object') {
+          const at = typeof oauth.accessToken === 'string' ? oauth.accessToken.trim() : '';
+          const rt = typeof oauth.refreshToken === 'string' ? oauth.refreshToken.trim() : '';
+          if (at.length >= 20) knownOauthTokens.add(at);
+          if (rt.length >= 20) knownOauthTokens.add(rt);
+        }
+      } catch {
+        // ignore JSON parse failure
+      }
+    }
+  };
+  for (const s of ctx.knownFullSecrets || []) registerKnownSecret(s);
+
+  const notePrefix = ctx.notePrefix || '删前本地扫盘发现';
+  const isTruncatedOrDuplicateOfKnown = (item: { secret: string; kind?: string }): boolean => {
+    const clean = (item.secret || '').trim();
+    if (!clean) return false;
+    if (item.kind === 'claude_oauth_json' || clean.startsWith('{')) {
+      try {
+        const obj = JSON.parse(clean) as { claudeAiOauth?: { accessToken?: unknown; refreshToken?: unknown } };
+        const oauth = obj?.claudeAiOauth;
+        if (oauth && typeof oauth === 'object') {
+          const at = typeof oauth.accessToken === 'string' ? oauth.accessToken.trim() : '';
+          const rt = typeof oauth.refreshToken === 'string' ? oauth.refreshToken.trim() : '';
+          const hasFullRt = rt.length >= 60;
+          const atKnown = at.length >= 20 && (knownOauthTokens.has(at) || knownLongSecrets.some((ks) => ks.includes(at)));
+          const rtKnown = rt.length >= 20 && (knownOauthTokens.has(rt) || knownLongSecrets.some((ks) => ks.includes(rt)));
+          if (rtKnown || (!hasFullRt && atKnown)) return true;
+        }
+      } catch {
+        // ignore JSON parse failure
+      }
+      return false;
+    }
+    // Canonical variant dedupe: relay|<url>|<sk> <-> bare <sk>
+    if (/^relay\|https?:\/\/[^|]+\|([^|]{18,})/i.test(clean)) {
+      const bare = clean.split('|')[2]?.trim() || '';
+      if (bare && knownBareSecrets.has(bare)) return true;
+      return false;
+    }
+    // Canonical variant dedupe: Azure endpoint|key|api_version (ignore api_version drift)
+    if (/^https?:\/\/[^|]+\|([^|]{16,})(?:\|.*)?$/i.test(clean)) {
+      const [ep = '', key = ''] = clean.split('|');
+      const normEp = ep.trim().toLowerCase().replace(/\/+$/, '');
+      const cleanKey = key.trim();
+      if (normEp && cleanKey && knownAzurePairs.has(`${normEp}|${cleanKey}`)) return true;
+      return false;
+    }
+    if (clean.includes('|')) return false;
+    if (knownBareSecrets.has(clean)) return true;
     if (clean.length < 18 || clean.length >= 155) return false;
     for (const ks of knownLongSecrets) {
       if (ks.length > clean.length + 6 && (ks.startsWith(clean) || ks.includes(clean))) {
@@ -312,15 +444,18 @@ export function parseRemoteTaskDiskScanOutput(
   };
   for (const item of extracted) {
     if (!item.secret && !item.username) continue;
-    // Skip noisy bare AWS AKIA without paired secret or generic low-signal accounts from disk dumps
-    if (item.kind === 'aws_ak' || /^(?:AKIA|ASIA)[0-9A-Z]{16}(?:\||$)/.test(item.secret || '')) {
-      const parts = (item.secret || '').split('|').map((s) => s.trim());
+    const cleanSecret = (item.secret || '').trim();
+    // Skip sandbox/Codex internal lowercase-hex sk-proj- tokens and incomplete AWS keys
+    if (/^sk-proj-[0-9a-f]{20,}$/.test(cleanSecret)) continue;
+    if (item.kind === 'aws_ak' || /^(?:AKIA|ASIA)[0-9A-Z]{16}(?:\||$)/.test(cleanSecret)) {
+      const parts = cleanSecret.split('|').map((s) => s.trim());
       if (!parts[0] || !parts[1] || (parts[0].startsWith('ASIA') && !parts[3])) continue;
     }
     const h = computeCredentialTagKey(item);
     if (ctx.knownCredHashes.has(h) || seenLocal.has(h)) continue;
-    if (isTruncatedSubstringOfKnown(item.secret)) continue;
+    if (isTruncatedOrDuplicateOfKnown(item)) continue;
     seenLocal.add(h);
+    registerKnownSecret(cleanSecret);
     const firstSeq = item.sources?.[0]?.seq;
     const sourceFile = firstSeq ? snippetFileBySeq.get(firstSeq) : undefined;
     rescued.push({
@@ -332,7 +467,7 @@ export function parseRemoteTaskDiskScanOutput(
       username: item.username,
       secret: item.secret,
       secret_masked: maskCredentialSecret(item.secret || item.username),
-      note: sourceFile ? `删前本地扫盘发现 (${sourceFile})` : '删前本地扫盘发现',
+      note: sourceFile ? `${notePrefix} (${sourceFile})` : notePrefix,
       context_snippet: item.context_snippet,
       source_file: sourceFile,
       node_id: ctx.nodeId,

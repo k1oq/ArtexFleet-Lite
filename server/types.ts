@@ -515,6 +515,8 @@ export type CredentialProbeTargetProvider =
   | 'azure_openai'
   | 'azure_claude'
   | 'aws_bedrock'
+  | 'aws_claude'
+  | 'openrouter'
   | 'zhipu'
   | 'moonshot'
   | 'deepseek';
@@ -530,6 +532,7 @@ export interface CredentialAiClassifyStatus {
   pending_unclassified: number;
   deferred_running_count?: number;
   auto_enabled: boolean;
+  auto_archive_invalid?: boolean;
   auto_probe_timing?: CredentialProbeAutoTiming;
   zero_cost_only: boolean;
   distributed_egress?: boolean;
@@ -626,7 +629,7 @@ export type FleetLogCategory =
   | 'intercept'
   | 'sync'
   | 'node'
-  | 'recon'
+  | 'kb'
   | 'system';
 
 export interface FleetLogRecord {
@@ -834,6 +837,7 @@ export interface FleetSettings {
   pending_scope_auto_policy?: InterceptAutoPolicy;
   pending_scope_auto_notify_agent?: boolean;
   task_auto_complete_guard?: TaskAutoCompleteGuardConfig;
+  kb_sync?: KBSyncConfig;
   notify_webhook_url: string;
   ui_mode?: FleetUiMode;
   enabled_modules: FleetEnabledModules;
@@ -853,10 +857,14 @@ export interface FleetSettings {
 }
 
 export interface FleetSettingsPatch
-  extends Omit<Partial<FleetSettings>, 'enabled_modules' | 'auto_sync_scope' | 'task_auto_complete_guard'> {
+  extends Omit<
+    Partial<FleetSettings>,
+    'enabled_modules' | 'auto_sync_scope' | 'task_auto_complete_guard' | 'kb_sync'
+  > {
   enabled_modules?: Partial<FleetEnabledModules>;
   auto_sync_scope?: Partial<AutoSyncScopeConfig>;
   task_auto_complete_guard?: Partial<TaskAutoCompleteGuardConfig>;
+  kb_sync?: Partial<KBSyncConfig>;
   custom_registry_password?: string;
   custom_git_token?: string;
   artex_license_code?: string;
@@ -1338,6 +1346,21 @@ export interface XlsxSheetSummary {
   sample_headers: string[];
 }
 
+export interface SplitXlsxPartItem {
+  attachment: TemplateAttachmentRecord;
+  targets_count: number;
+  credentials_count: number;
+}
+
+export interface SplitXlsxResponse {
+  parts: SplitXlsxPartItem[];
+  total_targets: number;
+  fresh_targets: number;
+  skipped_duplicates: number;
+  truncated_targets: number;
+  selected_sheets: string[];
+}
+
 export type CanonicalTaskStatus = 'running' | 'done' | 'paused' | 'stopped' | 'failed' | 'queued' | 'any';
 
 export interface StatusHookRuleRecord {
@@ -1368,4 +1391,98 @@ export interface StatusHookLogRecord {
   error: string;
   triggered_at: string;
   completed_at: string;
+}
+
+export type KBSyncMode = 'off' | 'semi_auto' | 'full_auto';
+export type KBScopeType = 'generic' | 'incident';
+export type KBReviewStatus = 'pending' | 'approved' | 'rejected' | 'deleted';
+
+export interface KBSyncConfig {
+  mode: KBSyncMode;
+  interval_hours: number;
+}
+
+export interface FleetKBEntry {
+  code: string;
+  title: string;
+  component: string;
+  category: string;
+  polarity: 'positive' | 'context' | 'negative';
+  kind: string;
+  severity: string;
+  tags: string[];
+  cve: string;
+  summary: string;
+  usage: string;
+  content: string;
+  verified: boolean;
+  scope_type: KBScopeType;
+  scope_reason: string;
+  review_status: KBReviewStatus;
+  origin_node_id: string;
+  origin_node_name: string;
+  source: string;
+  hit_count: number;
+  synced_nodes: string[];
+  created_at: string;
+  updated_at: string;
+  last_synced_at: string;
+}
+
+export interface FleetKBStats {
+  total: number;
+  approved: number;
+  pending: number;
+  rejected: number;
+  deleted: number;
+  generic: number;
+  incident: number;
+}
+
+export interface KBSyncNodeSummary {
+  node_id: string;
+  node_name: string;
+  ok: boolean;
+  supported: boolean;
+  pulled: number;
+  skipped_incidents: number;
+  new_entries: number;
+  updated_entries: number;
+  pushed: number;
+  deleted_on_node: number;
+  error?: string;
+}
+
+export interface KBSyncRunSummary {
+  ok: boolean;
+  action: 'sync' | 'pull' | 'push';
+  mode: KBSyncMode;
+  trigger: 'scheduler' | 'manual';
+  synced_at: string;
+  pulled_total: number;
+  skipped_incidents: number;
+  new_entries: number;
+  auto_approved: number;
+  queued_pending: number;
+  pushed_total: number;
+  tombstones_deleted: number;
+  stats: FleetKBStats;
+  by_node: KBSyncNodeSummary[];
+}
+
+export interface KBClusterDeleteResult {
+  ok: boolean;
+  code: string;
+  review_status: KBReviewStatus;
+  deleted_nodes: number;
+  total_nodes: number;
+  by_node: Array<{
+    node_id: string;
+    node_name: string;
+    ok: boolean;
+    supported: boolean;
+    existed: boolean;
+    deleted: boolean;
+    error?: string;
+  }>;
 }

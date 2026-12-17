@@ -231,8 +231,8 @@ test('AWS Bedrock handles flagship->fallback downgrade, profile retry, countToke
     'anthropic.claude-sonnet-4-5-20250929-v1:0',
     'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
   ]);
-  assert.equal(res1.tier, 'paid');
-  assert.match(res1.summary, /Claude-sonnet-4-5·缺countTokens\(us-east-1\)/);
+  assert.equal(res1.tier, 'free');
+  assert.match(res1.summary, /仅低阶可用.*Claude-sonnet-4-5.*us-east-1/);
 
   // 2. All models 403 not available in ap-south-1 AND fallback us-east-1 & us-west-2 -> free '无可用Claude模型'
   const allUnavailRes = await probeCredentialLive(makeAwsCred(`${ak}|${sk}|ap-south-1`), {

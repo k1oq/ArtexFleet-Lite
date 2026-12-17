@@ -8,6 +8,7 @@ import type { FleetConfig } from './config.js';
 import { ROTATION_POOL_TEMPLATE_ORDER } from './credential-rotation-pool.js';
 import { generateArtexPassword, generateRandomSecret, sha256File } from './crypto.js';
 import {
+  classifyArchivedActivityCredSignal,
   normalizeHeartbeatSeconds,
   normalizeTargetGatePair,
   normalizeTaskLifecycleStatus,
@@ -16,6 +17,8 @@ import {
 import {
   appendSandboxAttachmentHints,
   buildMultiGroupDispatchPlan,
+  computeCredentialTagKey,
+  extractCredentialsAndKeys,
   formatAttachmentsDescriptionBlock,
   inferTaskScope,
   normalizeDispatchGroups,
@@ -24,6 +27,7 @@ import { runPreflight } from './preflight.js';
 import { countFindingsFromReportMarkdown } from './reports.js';
 import { taskTiming } from './task-time.js';
 import { SSHConnection, shellQuote } from './ssh.js';
+import { buildRemoteTaskDiskScanScript, parseRemoteTaskDiskScanOutput } from './task-cleanup.js';
 import {
   composeArgs,
   extractSetupToken,
@@ -75,6 +79,12 @@ import {
   extractScopesFromAttachmentBuffer,
 } from './xlsx-scope.js';
 
+function isSameReportTaskName(existingName?: string | null, nextName?: string | null): boolean {
+  const a = String(existingName || '').trim();
+  const b = String(nextName || '').trim();
+  return !a || !b || a === b;
+}
+
 export type JobStreamEvent =
   | { type: 'snapshot'; job: JobRecord }
   | { type: 'log'; jobId: string; nodeId: string; chunk: string }
@@ -110,6 +120,79 @@ function isRetryableTransportError(err: unknown): boolean {
   return /fetch failed|econnreset|econnrefused|etimedout|epipe|socket|und_err|other side closed|terminated|network/i.test(
     parts.join(' '),
   );
+}
+
+export interface NodeDispatchFairnessStats {
+  last_any_at: string;
+  last_top_at: string;
+  total_count: number;
+}
+
+export function isTopPriorityShardFileName(fileName: string): boolean {
+  return /_P0?1of\d+/i.test(String(fileName || ''));
+}
+
+export function orderIdleStatusesForFairDispatch(
+  idleStatuses: NodeIdleStatus[],
+  dbStats: ReadonlyMap<string, NodeDispatchFairnessStats>,
+  memLastAnyMs: ReadonlyMap<string, number>,
+  memLastTopMs: ReadonlyMap<string, number>,
+  roundRobinCursor: number,
+  nodeById?: ReadonlyMap<string, NodePublic>,
+): NodeIdleStatus[] {
+  if (idleStatuses.length <= 1) return [...idleStatuses];
+
+  // Build a deterministic, cohort-interleaved ring independent of nodes.created_at DESC.
+  const byId = [...idleStatuses].sort((a, b) => a.node_id.localeCompare(b.node_id));
+  const buckets = new Map<string, NodeIdleStatus[]>();
+  for (const st of byId) {
+    const node = nodeById?.get(st.node_id);
+    const cohort = node && /star/i.test(node.artex_version || '') ? 'star' : 'std';
+    const arr = buckets.get(cohort) || [];
+    arr.push(st);
+    buckets.set(cohort, arr);
+  }
+
+  const interleaved: NodeIdleStatus[] = [];
+  const cohortKeys = Array.from(buckets.keys()).sort();
+  if (cohortKeys.length > 1) {
+    let idx = 0;
+    while (interleaved.length < byId.length) {
+      for (const key of cohortKeys) {
+        const list = buckets.get(key)!;
+        if (idx < list.length) interleaved.push(list[idx]);
+      }
+      idx++;
+    }
+  } else {
+    interleaved.push(...byId);
+  }
+
+  const len = interleaved.length;
+  const offset = ((Math.floor(roundRobinCursor) % len) + len) % len;
+  const ring = [...interleaved.slice(offset), ...interleaved.slice(0, offset)];
+  const ringRank = new Map<string, number>();
+  ring.forEach((st, i) => ringRank.set(st.node_id, i));
+
+  const parseTimeMs = (raw?: string): number => {
+    if (!raw) return 0;
+    const ms = Date.parse(raw);
+    return Number.isFinite(ms) && ms > 0 ? ms : 0;
+  };
+
+  return [...idleStatuses].sort((a, b) => {
+    const aDb = dbStats.get(a.node_id);
+    const bDb = dbStats.get(b.node_id);
+    const aTopMs = Math.max(parseTimeMs(aDb?.last_top_at), memLastTopMs.get(a.node_id) || 0);
+    const bTopMs = Math.max(parseTimeMs(bDb?.last_top_at), memLastTopMs.get(b.node_id) || 0);
+    if (aTopMs !== bTopMs) return aTopMs - bTopMs;
+
+    const aAnyMs = Math.max(parseTimeMs(aDb?.last_any_at), memLastAnyMs.get(a.node_id) || 0);
+    const bAnyMs = Math.max(parseTimeMs(bDb?.last_any_at), memLastAnyMs.get(b.node_id) || 0);
+    if (aAnyMs !== bAnyMs) return aAnyMs - bAnyMs;
+
+    return (ringRank.get(a.node_id) ?? 0) - (ringRank.get(b.node_id) ?? 0);
+  });
 }
 
 function applyNativeTaskOptions(
@@ -164,19 +247,31 @@ export async function runWithConcurrency<T>(
   await Promise.all(loops);
 }
 
+function isHighSignalToolResultSummary(summary: string): boolean {
+  const s = (summary || '').trim();
+  if (!s) return false;
+  if (classifyArchivedActivityCredSignal('tool_result', s, '') >= 1) return true;
+  return /artex-creds|sk-|AIza|AKIA|ASIA|ABSK|AQ\.Ab8|JQQJ99|claudeAiOauth|PRIVATE KEY|api[_-]?key|apikey|secret|token|credential|decrypted|\.env/i.test(
+    s,
+  );
+}
+
 export async function hydrateLazyActivityDetails(
   artexClient: Pick<ArtexClient, 'getActivityDetail'>,
   node: NodePublic,
   taskId: string,
   items: Array<Record<string, unknown>>,
   existingMap: Map<number, string>,
-  opts: { maxText?: number; maxToolResult?: number } = {},
+  opts: { maxText?: number; maxToolResult?: number; highSignalToolResultBudget?: number } = {},
 ): Promise<Map<number, string>> {
   const maxText = opts.maxText ?? 24;
   const maxToolResult = opts.maxToolResult ?? 12;
+  const highSignalBudget = Math.max(0, opts.highSignalToolResultBudget ?? 0);
+  const totalToolResultCap = Math.max(maxToolResult, highSignalBudget);
   const resolved = new Map<number, string>();
   const textSeqs: number[] = [];
-  const toolResultSeqs: number[] = [];
+  const highSignalToolResultSeqs: number[] = [];
+  const normalToolResultSeqs: number[] = [];
 
   for (let i = items.length - 1; i >= 0; i--) {
     const a = items[i];
@@ -198,11 +293,26 @@ export async function hydrateLazyActivityDetails(
     if (kind === 'text' || kind === 'result') {
       if (textSeqs.length < maxText) textSeqs.push(seq);
     } else if (kind === 'tool_result') {
-      if (toolResultSeqs.length < maxToolResult) toolResultSeqs.push(seq);
+      const sum = typeof a.summary === 'string' ? a.summary : '';
+      if (isHighSignalToolResultSummary(sum)) {
+        if (highSignalToolResultSeqs.length < totalToolResultCap) {
+          highSignalToolResultSeqs.push(seq);
+        }
+      } else if (normalToolResultSeqs.length < maxToolResult) {
+        normalToolResultSeqs.push(seq);
+      }
     }
   }
 
-  const toFetch = Array.from(new Set([...textSeqs, ...toolResultSeqs]));
+  const pickedToolResults = [...highSignalToolResultSeqs];
+  if (pickedToolResults.length < maxToolResult) {
+    for (const seq of normalToolResultSeqs) {
+      if (pickedToolResults.length >= maxToolResult) break;
+      pickedToolResults.push(seq);
+    }
+  }
+
+  const toFetch = Array.from(new Set([...textSeqs, ...pickedToolResults]));
   if (toFetch.length > 0) {
     await runWithConcurrency(toFetch, 4, async (seq) => {
       try {
@@ -764,6 +874,10 @@ export class FleetOrchestrator {
    */
   private readonly recentDispatchedTasks = new Map<string, { taskId: string; expiresAt: number }>();
   private recentDispatchGuardTtlMs = 15_000;
+  private readonly lastNodeDispatchMs = new Map<string, number>();
+  private readonly lastNodeTopDispatchMs = new Map<string, number>();
+  private dispatchFairCursor = 0;
+  private dispatchMonoMs = 0;
   private fileBatchQueue: Promise<unknown> = Promise.resolve();
   private autoWatchRunning = false;
   private readonly pendingSnapshots = new Map<string, symbol>();
@@ -806,6 +920,14 @@ export class FleetOrchestrator {
     postResumePollMs: [300, 600] as number[],
     delayedCheckMs: [6_000, 15_000, 30_000, 60_000, 90_000, 120_000] as number[],
   };
+  private orphanIntentReconcilerForTest:
+    | ((node: NodePublic, taskId: string, intentIds: string[]) => Promise<number>)
+    | null = null;
+  private readonly terminalDiskRescueInFlight = new Set<string>();
+  private readonly terminalDiskRescuedAt = new Map<string, number>();
+  private terminalDiskRescueRunnerForTest:
+    | ((node: NodePublic, taskId: string, cmd: string) => Promise<{ code: number; stdout: string; stderr: string }>)
+    | null = null;
   private readonly sessionReads = new Set<Set<string>>();
   private readonly modelWrites = new Map<string, Promise<unknown>>();
   private afterCredentialCollectHook?: (nodeIds?: string[]) => void;
@@ -824,6 +946,34 @@ export class FleetOrchestrator {
     });
   }
 
+  private nextDispatchStampMs(): number {
+    this.dispatchMonoMs = Math.max(Date.now(), this.dispatchMonoMs + 1);
+    return this.dispatchMonoMs;
+  }
+
+  private recordNodeFairDispatch(nodeId: string, fileName: string, isTopSlot: boolean): void {
+    const stamp = this.nextDispatchStampMs();
+    this.lastNodeDispatchMs.set(nodeId, stamp);
+    if (isTopSlot || isTopPriorityShardFileName(fileName)) {
+      this.lastNodeTopDispatchMs.set(nodeId, stamp);
+    }
+    this.dispatchFairCursor = (this.dispatchFairCursor + 1) % 1_000_000;
+  }
+
+  private sortIdleStatusesFairly(idleStatuses: NodeIdleStatus[]): NodeIdleStatus[] {
+    if (idleStatuses.length <= 1) return [...idleStatuses];
+    const dbStats = this.db.getNodeDispatchFairnessStats();
+    const nodeById = new Map(this.db.listNodes().map((n) => [n.id, n]));
+    return orderIdleStatusesForFairDispatch(
+      idleStatuses,
+      dbStats,
+      this.lastNodeDispatchMs,
+      this.lastNodeTopDispatchMs,
+      this.dispatchFairCursor,
+      nodeById,
+    );
+  }
+
   private resolveTaskFindingsCount(nodeId: string, taskId: string, reportMd: string): number {
     const snap = this.db.listSnapshots().find((s) => s.node_id === nodeId);
     if (snap && Array.isArray(snap.findings)) {
@@ -839,15 +989,17 @@ export class FleetOrchestrator {
     return countFindingsFromReportMarkdown(reportMd);
   }
 
-  private async cacheCompletedTaskReportQuiet(
+  async cacheCompletedTaskReportQuiet(
     node: NodePublic,
     taskId: string,
     taskName: string,
     taskStatus: string,
+    opts?: { onlyWhenEmpty?: boolean },
   ): Promise<void> {
     try {
       const existing = this.db.getTaskReport(node.id, taskId);
-      if (existing?.markdown?.trim() && existing.findings_count > 0) {
+      const sameTask = isSameReportTaskName(existing?.task_name, taskName);
+      if (existing?.markdown?.trim() && sameTask && (opts?.onlyWhenEmpty || existing.findings_count > 0)) {
         return;
       }
       const reportMd = await this.artexClient.getTaskReport(node, taskId);
@@ -884,6 +1036,12 @@ export class FleetOrchestrator {
     patch: Partial<{ pollIntervalMs: number; maxPolls: number; guardTtlMs: number }>,
   ): void {
     this.harvestHookTiming = { ...this.harvestHookTiming, ...patch };
+  }
+
+  setOrphanIntentReconcilerForTest(
+    fn: ((node: NodePublic, taskId: string, intentIds: string[]) => Promise<number>) | null,
+  ): void {
+    this.orphanIntentReconcilerForTest = fn;
   }
 
   markForceCompleteWakeupGuard(nodeId: string, taskId: string, ttlMs = 90_000): void {
@@ -981,6 +1139,14 @@ export class FleetOrchestrator {
 
   setAfterCredentialCollectHook(fn: (nodeIds?: string[]) => void): void {
     this.afterCredentialCollectHook = fn;
+  }
+
+  setTerminalDiskRescueRunnerForTest(
+    fn?:
+      | ((node: NodePublic, taskId: string, cmd: string) => Promise<{ code: number; stdout: string; stderr: string }>)
+      | null,
+  ): void {
+    this.terminalDiskRescueRunnerForTest = fn ?? null;
   }
 
   constructor(
@@ -3819,31 +3985,17 @@ fi
               });
             }
 
-            // Safety net: for completed/stopped/failed/paused tasks, cache task report markdown once for credential extraction
+            // Safety net: for completed/stopped/failed/paused tasks, cache task report markdown once per (taskId, taskName) for credential extraction
             const normTaskStatus = String(task.status || '').toLowerCase();
             if (['done', 'completed', 'finished', 'failed', 'error', 'stopped', 'cancelled', 'canceled', 'paused'].includes(normTaskStatus)) {
-              const existingReport = this.db.getTaskReport(node.id, taskId);
-              if (!existingReport?.markdown?.trim()) {
-                try {
-                  const reportMd = await this.artexClient.getTaskReport(node, taskId);
-                  if (reportMd && reportMd.trim()) {
-                    const resolvedTaskName = String(task.name || task.description || `Task #${taskId}`);
-                    this.db.upsertTaskReport({
-                      node_id: node.id,
-                      task_id: taskId,
-                      node_name: node.name,
-                      task_name: resolvedTaskName,
-                      task_status: String(task.status || ''),
-                      findings_count: this.resolveTaskFindingsCount(node.id, taskId, reportMd),
-                      markdown: reportMd,
-                      fetched_at: nowIso(),
-                      error: '',
-                    });
-                  }
-                } catch {
-                  // Non-fatal: some tasks may not have generated a report yet
-                }
-              }
+              const resolvedTaskName = String(task.name || task.description || `Task #${taskId}`);
+              await this.cacheCompletedTaskReportQuiet(
+                node,
+                taskId,
+                resolvedTaskName,
+                String(task.status || ''),
+                { onlyWhenEmpty: true },
+              );
             }
           }
 
@@ -3926,7 +4078,7 @@ fi
     const pullSession = async (node: NodePublic, taskId: string, sessionKey: string): Promise<number> => {
       let before = 0;
       let inserted = 0;
-      let detailBudget = 40;
+      let detailBudget = 60;
       const now = nowIso();
 
       while (true) {
@@ -3944,6 +4096,7 @@ fi
               ? await hydrateLazyActivityDetails(this.artexClient, node, taskId, fresh, existingMap, {
                   maxText: pageBudget,
                   maxToolResult: 0,
+                  highSignalToolResultBudget: Math.min(12, detailBudget),
                 })
               : new Map<number, string>();
           detailBudget = Math.max(0, detailBudget - hydrated.size);
@@ -4304,6 +4457,49 @@ fi
     };
   }
 
+  private async reconcileOrphanRunningIntentsViaSSH(
+    node: NodePublic,
+    taskId: string,
+    intentIds: string[],
+  ): Promise<number> {
+    const cleanIds = Array.from(new Set(intentIds.map((id) => id.trim()).filter((id) => /^\d+$/.test(id))));
+    if (cleanIds.length === 0) return 0;
+    if (this.orphanIntentReconcilerForTest) {
+      return await this.orphanIntentReconcilerForTest(node, taskId, cleanIds);
+    }
+    if (!/^\d+$/.test(taskId.trim())) return 0;
+    const secrets = this.db.getNodeSecrets(node.id);
+    if (!secrets || (!secrets.ssh_password && !secrets.ssh_private_key)) return 0;
+
+    let conn: SSHConnection | null = null;
+    try {
+      conn = await SSHConnection.connect(node, secrets, 15_000);
+      const useSudo = Boolean(node.use_sudo && node.ssh_user !== 'root');
+      const idList = cleanIds.join(',');
+      const tidNum = taskId.trim();
+      const sql =
+        `UPDATE exploration_nodes SET state='stopped', completed_at=COALESCE(completed_at, NOW()), updated_at=NOW() ` +
+        `WHERE exploration_id=(SELECT exploration_id FROM tasks WHERE id=${tidNum}) ` +
+        `AND kind='intent' AND state IN ('running','active','claimed') ` +
+        `AND id IN (${idList}) AND updated_at < NOW() - INTERVAL '30 minutes';`;
+      const cmd =
+        `PGC=$(docker ps --format '{{.Names}}' | grep -i postgres | head -n 1); ` +
+        `[ -n "$PGC" ] || exit 0; ` +
+        `docker exec "$PGC" psql -U artex -d artex -c ${shellQuote(sql)}`;
+      const res = await conn.exec(cmd, {
+        sudo: useSudo,
+        sudoPassword: secrets.sudo_password,
+        timeoutMs: 25_000,
+      });
+      const m = res.stdout.match(/\bUPDATE\s+(\d+)\b/);
+      return m ? parseInt(m[1], 10) : 0;
+    } catch {
+      return 0;
+    } finally {
+      conn?.close();
+    }
+  }
+
   async forceCompleteTask(
     node: NodePublic,
     taskId: string,
@@ -4316,6 +4512,7 @@ fi
     constraint_added: boolean;
     total_active_intents: number;
     cancelled_intents: number;
+    orphan_intents_reconciled?: number;
     cancel_errors: string[];
     open_goals_found: number;
     deleted_open_goals: number;
@@ -4414,20 +4611,27 @@ fi
         ),
       );
 
-    const cancelIntentBatch = async (ids: string[]): Promise<number> => {
+    const cancelIntentBatch = async (ids: string[]): Promise<{ cancelled: number; failedIds: string[] }> => {
       let cancelled = 0;
-      if (ids.length === 0) return cancelled;
+      const failedIds: string[] = [];
+      if (ids.length === 0) return { cancelled, failedIds };
       await runWithConcurrency(ids, 4, async (iid) => {
         try {
           await this.artexClient.controlTaskIntent(node, taskId, iid, 'cancel', reason, 'soft');
           cancelled++;
-        } catch (err) {
-          if (cancelErrors.length < 5) {
-            cancelErrors.push(`#${iid}: ${err instanceof Error ? err.message : String(err)}`);
+        } catch {
+          try {
+            await this.artexClient.controlTaskIntent(node, taskId, iid, 'cancel', reason, 'hard');
+            cancelled++;
+          } catch (err) {
+            failedIds.push(iid);
+            if (cancelErrors.length < 5) {
+              cancelErrors.push(`#${iid}: ${err instanceof Error ? err.message : String(err)}`);
+            }
           }
         }
       });
-      return cancelled;
+      return { cancelled, failedIds };
     };
 
     const deleteOpenGoalsBatch = async (
@@ -4460,7 +4664,9 @@ fi
     const targetIntentIds = collectActiveIntentIds(intentItems);
     const seenIntentIds = new Set(targetIntentIds);
     let totalActiveIntents = targetIntentIds.length;
-    let cancelledIntents = await cancelIntentBatch(targetIntentIds);
+    const initialCancel = await cancelIntentBatch(targetIntentIds);
+    let cancelledIntents = initialCancel.cancelled;
+    let orphanIntentsReconciled = 0;
 
     let openGoalsFound = 0;
     let deletedOpenGoals = 0;
@@ -4468,6 +4674,14 @@ fi
       const initialGoals = await deleteOpenGoalsBatch(goalsRes.value);
       openGoalsFound = initialGoals.found;
       deletedOpenGoals = initialGoals.deleted;
+    }
+
+    if (initialCancel.failedIds.length > 0 && goalsRes.status === 'fulfilled' && deleteGoalErrors.length === 0) {
+      const reconciled = await this.reconcileOrphanRunningIntentsViaSSH(node, taskId, initialCancel.failedIds);
+      if (reconciled > 0) {
+        orphanIntentsReconciled += reconciled;
+        cancelledIntents += reconciled;
+      }
     }
 
     const taskGuardKey = `${node.id}:${taskId}`;
@@ -4605,7 +4819,15 @@ fi
               }
             }
             if (stragglerIds.length > 0) {
-              postPauseCancelledIntents = await cancelIntentBatch(stragglerIds);
+              const postCancel = await cancelIntentBatch(stragglerIds);
+              postPauseCancelledIntents = postCancel.cancelled;
+              if (postCancel.failedIds.length > 0) {
+                const reconciled = await this.reconcileOrphanRunningIntentsViaSSH(node, taskId, postCancel.failedIds);
+                if (reconciled > 0) {
+                  orphanIntentsReconciled += reconciled;
+                  postPauseCancelledIntents += reconciled;
+                }
+              }
               cancelledIntents += postPauseCancelledIntents;
             }
           }
@@ -4725,13 +4947,14 @@ fi
               ? ` · 卡死唤醒=pause→补清${postPauseCancelledIntents}意图→resume`
               : ' · 卡死唤醒=pause→resume'
           : '';
+      const orphanSummary = orphanIntentsReconciled > 0 ? ` · 孤儿意图SSH兜底修复=${orphanIntentsReconciled}` : '';
       this.db.addLog({
         level: leftPaused ? 'warn' : 'info',
         category: 'system',
         node_id: node.id,
         node_name: node.name,
         title: `极速结单任务 ${node.name} #${taskId}`,
-        detail: `模式=API直通秒结单 · 约束=${constraintAdded ? '已写入' : '跳过'} · 软终止意图=${cancelledIntents}/${totalActiveIntents} · 移除未达成目标=${deletedOpenGoals}/${openGoalsFound}${wakeupSummary} · 状态=${completed ? '已完成（已触发收获钩子）' : backgroundWakeupQueued ? '后台唤醒中（已秒回）' : leftPaused ? '滞留暂停态（已安排后台自动恢复）' : '待引擎落终态'}`,
+        detail: `模式=API直通秒结单 · 约束=${constraintAdded ? '已写入' : '跳过'} · 软终止意图=${cancelledIntents}/${totalActiveIntents}${orphanSummary} · 移除未达成目标=${deletedOpenGoals}/${openGoalsFound}${wakeupSummary} · 状态=${completed ? '已完成（已触发收获钩子）' : backgroundWakeupQueued ? '后台唤醒中（已秒回）' : leftPaused ? '滞留暂停态（已安排后台自动恢复）' : '待引擎落终态'}`,
       });
 
       return {
@@ -4741,6 +4964,7 @@ fi
         constraint_added: constraintAdded,
         total_active_intents: totalActiveIntents,
         cancelled_intents: cancelledIntents,
+        ...(orphanIntentsReconciled > 0 ? { orphan_intents_reconciled: orphanIntentsReconciled } : {}),
         cancel_errors: cancelErrors,
         open_goals_found: openGoalsFound,
         deleted_open_goals: deletedOpenGoals,
@@ -4847,6 +5071,158 @@ fi
     };
   }
 
+  private async rescueCompletedTaskDiskCredentialsQuiet(
+    node: NodePublic,
+    taskId: string,
+    taskName: string,
+    toStatus: string,
+    explorationId?: string,
+  ): Promise<number> {
+    const cleanTid = String(taskId || '').trim();
+    if (!/^[1-9]\d{0,9}$/.test(cleanTid)) return 0;
+    const rawExpId = String(explorationId || '').trim();
+    const cleanExpId = /^[1-9]\d{0,9}$/.test(rawExpId) ? rawExpId : cleanTid;
+    const dedupKey = `${node.id}:${cleanTid}`;
+    if (this.terminalDiskRescueInFlight.has(dedupKey)) return 0;
+    const prevAt = this.terminalDiskRescuedAt.get(dedupKey);
+    if (prevAt && Date.now() - prevAt < 10 * 60_000) return 0;
+
+    const runner = this.terminalDiskRescueRunnerForTest;
+    let secrets: NodeSecrets | null = null;
+    if (!runner) {
+      try {
+        secrets = this.db.getNodeSecrets(node.id);
+      } catch {
+        return 0;
+      }
+      if (!secrets || (!secrets.ssh_password && !secrets.ssh_private_key)) return 0;
+    }
+
+    this.terminalDiskRescueInFlight.add(dedupKey);
+    try {
+      const knownCredHashes = new Set<string>(this.db.getDismissedCredentialHashes());
+      const knownFullSecrets: string[] = [];
+      const pushKnown = (c: { secret?: string; domain?: string; username?: string }) => {
+        knownCredHashes.add(computeCredentialTagKey(c));
+        const s = (c.secret || '').trim();
+        if (s.length >= 18) knownFullSecrets.push(s);
+      };
+      for (const c of this.db.listArchivedCredentials()) pushKnown(c);
+      for (const c of this.db.listPreservedCredentials()) pushKnown(c);
+      for (const c of this.db.listManualCredentials()) pushKnown(c);
+      const candActs = this.db.listCredentialCandidateActivities({ nodeId: node.id, taskId: cleanTid });
+      const rep = this.db.getTaskReport(node.id, cleanTid);
+      const repInput = rep?.markdown ? [rep] : [];
+      for (const c of extractCredentialsAndKeys([], candActs, [], repInput)) pushKnown(c);
+
+      const cmd = buildRemoteTaskDiskScanScript(node.deploy_dir || '/opt/artex', cleanTid, cleanExpId);
+      let execRes: { code: number; stdout: string; stderr: string };
+      if (runner) {
+        execRes = await runner(node, cleanTid, cmd);
+      } else {
+        let conn: SSHConnection | null = null;
+        try {
+          conn = await SSHConnection.connect(node, secrets!, 15_000);
+          const useSudo = Boolean(node.use_sudo && node.ssh_user !== 'root');
+          execRes = await conn.exec(cmd, {
+            sudo: useSudo,
+            sudoPassword: secrets!.sudo_password,
+            timeoutMs: 45_000,
+          });
+        } finally {
+          conn?.close();
+        }
+      }
+      if (execRes.code !== 0) {
+        const stderrHint = (execRes.stderr || '').replace(/\s+/g, ' ').trim().slice(0, 180);
+        try {
+          this.db.addLog({
+            level: 'warn',
+            category: 'session',
+            node_id: node.id,
+            node_name: node.name,
+            title: `结单扫盘补捞执行失败：${taskName} (${toStatus})`,
+            detail: `task=${cleanTid} exit=${execRes.code}${stderrHint ? ` stderr=${stderrHint}` : ''}`,
+          });
+        } catch {
+          // ignore closed db
+        }
+        return 0;
+      }
+
+      const parsed = parseRemoteTaskDiskScanOutput(execRes.stdout, {
+        nodeId: node.id,
+        nodeName: node.name,
+        taskId: cleanTid,
+        taskName,
+        knownCredHashes,
+        knownFullSecrets,
+        notePrefix: '结单自动扫盘补捞',
+      });
+      // Re-check dismissed hashes right before persistence to close TOCTOU window if archived mid-scan.
+      const latestDismissed = new Set<string>(this.db.getDismissedCredentialHashes());
+      const rescuedToSave = parsed.rescued.filter((rc) => !latestDismissed.has(rc.cred_hash));
+      if (toStatus === 'done' || rescuedToSave.length > 0) {
+        this.terminalDiskRescuedAt.set(dedupKey, Date.now());
+      }
+      if (rescuedToSave.length === 0) return 0;
+
+      const saved = this.db.upsertPreservedCredentials(
+        rescuedToSave.map((rc) => ({
+          source: 'session_extract' as const,
+          kind: rc.kind,
+          provider_group: rc.provider_group,
+          label: rc.label,
+          domain: rc.domain,
+          username: rc.username,
+          secret: rc.secret,
+          note: rc.note || '结单自动扫盘补捞',
+          context_snippet: rc.context_snippet || rc.note || '',
+          sources: [
+            {
+              node_id: node.id,
+              node_name: node.name,
+              task_id: cleanTid,
+              task_name: taskName,
+            },
+          ],
+        })),
+      );
+      if (saved > 0) {
+        this.db.addLog({
+          level: 'info',
+          category: 'session',
+          node_id: node.id,
+          node_name: node.name,
+          title: `结单自动扫盘补捞 ${saved} 条遗漏凭据：${taskName} (${toStatus})`,
+          detail: rescuedToSave
+            .slice(0, 12)
+            .map((r) => `${r.secret_masked} (${r.source_file || r.kind})`)
+            .join(', '),
+        });
+        this.afterCredentialCollectHook?.([node.id]);
+      }
+      return saved;
+    } catch (err) {
+      const msg = (err instanceof Error ? err.message : String(err)).replace(/\s+/g, ' ').trim().slice(0, 180);
+      try {
+        this.db.addLog({
+          level: 'warn',
+          category: 'session',
+          node_id: node.id,
+          node_name: node.name,
+          title: `结单扫盘补捞异常：${taskName} (${toStatus})`,
+          detail: `task=${cleanTid} err=${msg || 'unknown'}`,
+        });
+      } catch {
+        // ignore closed db
+      }
+      return 0;
+    } finally {
+      this.terminalDiskRescueInFlight.delete(dedupKey);
+    }
+  }
+
   evaluateTaskStatusTransitions(node: NodePublic, tasks: Array<Record<string, unknown>>): void {
     if (!Array.isArray(tasks) || tasks.length === 0) return;
     let rules: StatusHookRuleRecord[] = [];
@@ -4920,6 +5296,8 @@ fi
         } catch {
           // ignore closed db during test teardown
         }
+        const expId = String(t.exploration_id ?? t.explorationId ?? taskId).trim() || taskId;
+        void this.rescueCompletedTaskDiskCredentialsQuiet(node, taskId, taskName, curStatus, expId);
       }
 
       if (enabledRules.length === 0) continue;
@@ -5258,10 +5636,6 @@ fi
     });
   }
 
-  /**
-   * Returns true if a recently created task on `nodeId` is still within the short
-   * visibility-lag window and has not yet appeared in `visibleTaskIds`.
-   */
   private hasUnseenRecentDispatch(nodeId: string, visibleTaskIds: Set<string>): boolean {
     const rec = this.recentDispatchedTasks.get(nodeId);
     if (!rec) return false;
@@ -5433,7 +5807,7 @@ fi
       return { batch: current, dispatched_now: 0, skipped_pending: current.counts.pending, node_statuses: nodeStatuses };
     }
     const pendingItems = current.items.filter((i) => i.status === 'pending');
-    const idleStatuses = nodeStatuses.filter((s) => s.is_idle);
+    const idleStatuses = this.sortIdleStatusesFairly(nodeStatuses.filter((s) => s.is_idle));
     const pairCount = Math.min(pendingItems.length, idleStatuses.length);
     const nowStr = new Date().toISOString();
 
@@ -5687,6 +6061,7 @@ fi
             group_label: batch.label || '附件 1:1 分发',
             template_name: batch.template_name || '',
           });
+          this.recordNodeFairDispatch(node.id, item.file_name, pairIdx === 0);
           this.db.addLog({
             level: 'info',
             category: 'file_watch',
@@ -5864,13 +6239,15 @@ fi
         node_ids: opts.node_ids,
         paused_as_idle: true,
       }));
-    const idleStatuses = nodeStatuses.filter(
-      (s) =>
-        s.is_idle &&
-        s.running_count === 0 &&
-        !this.inFlightFileNodes.has(s.node_id) &&
-        !this.isNodeInHarvest(s.node_id) &&
-        !this.hasActiveForceCompleteWakeupGuard(s.node_id),
+    const idleStatuses = this.sortIdleStatusesFairly(
+      nodeStatuses.filter(
+        (s) =>
+          s.is_idle &&
+          s.running_count === 0 &&
+          !this.inFlightFileNodes.has(s.node_id) &&
+          !this.isNodeInHarvest(s.node_id) &&
+          !this.hasActiveForceCompleteWakeupGuard(s.node_id),
+      ),
     );
     if (idleStatuses.length === 0) {
       throw new Error('当前无空闲（无运行中任务）的在线 ARTEX 节点');
@@ -5938,7 +6315,7 @@ fi
           }
           const files = this.readStoredAttachmentFiles([src.attachmentId]);
           if (files.length === 0) {
-            throw new Error(`任务附件文件不存在 (${src.fileName})`);
+            throw new Error(`工作表附件文件不存在 (${src.fileName})`);
           }
           const file = files[0];
           const scopeMode = tpl?.scope_mode || 'auto';
@@ -6111,6 +6488,7 @@ fi
             group_label: taskName,
             template_name: tpl?.name || '',
           });
+          this.recordNodeFairDispatch(node.id, src.fileName, pairIdx === 0);
           this.db.addLog({
             level: 'info',
             category: 'dispatch',

@@ -35,7 +35,7 @@ function renderPlainWithBareKeyBadges(
 export function renderInline(text: string, lineContext?: string): React.ReactNode[] {
   const tokens: React.ReactNode[] = [];
   const regex =
-    /(`[^`]+`|\*\*[^*]+\*\*|__[^_]+__|\[([^\]]+)\]\((https?:\/\/[^\s)]+|mailto:[^\s)]+)\))/g;
+    /(`[^`]+`|\*\*[^*]+\*\*|__[^_]+__|\[([^\]]+)\]\((https?:\/\/[^\s)]+|mailto:[^\s)]+)\)|<br\s*\/?>)/gi;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   let keyIdx = 0;
@@ -47,7 +47,9 @@ export function renderInline(text: string, lineContext?: string): React.ReactNod
       tokens.push(...renderPlainWithBareKeyBadges(text.slice(lastIndex, match.index), ctxLine, nextKey));
     }
     const raw = match[0];
-    if (raw.startsWith('`') && raw.endsWith('`')) {
+    if (/^<br\s*\/?>$/i.test(raw)) {
+      tokens.push(<br key={nextKey()} />);
+    } else if (raw.startsWith('`') && raw.endsWith('`')) {
       const innerCode = raw.slice(1, -1);
       tokens.push(
         <React.Fragment key={nextKey()}>

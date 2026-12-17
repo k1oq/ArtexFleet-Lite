@@ -6,7 +6,7 @@ import { pipeline } from 'node:stream/promises';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { normalizeArtexBaseUrl, probeDirectArtexUrl, type ArtexClient } from './artex-client.js';
 import type { FleetConfig } from './config.js';
-import { CredentialClassifierManager } from './credential-classifier.js';
+import { CredentialClassifierManager, isSlackTokenCredential } from './credential-classifier.js';
 import { probeAccountLive } from './credential-prober.js';
 import { EgressProxyBridge } from './egress-proxy-bridge.js';
 import { ProbeEgressRouter } from './probe-egress-router.js';
@@ -74,6 +74,12 @@ import {
 import { runPreflight } from './preflight.js';
 import { SSHConnection, shellQuote } from './ssh.js';
 import type { AutoSyncScheduler } from './scheduler.js';
+import {
+  checkKBNoSecrets,
+  classifyKBScopeType,
+  FleetKBSyncService,
+  normalizeKBSlugCode,
+} from './kb-sync.js';
 import { TaskCleanupManager } from './task-cleanup.js';
 import {
   composeArgs,
@@ -106,6 +112,9 @@ import type {
   FleetSettingsPatch,
   GatewayProtocol,
   InterceptAutoPolicy,
+  KBReviewStatus,
+  KBScopeType,
+  KBSyncMode,
   LLMTemplateInput,
   NodeInput,
   NodePublic,
@@ -125,7 +134,6 @@ import {
   extractCanonicalTargetsFromBuffer,
   extractCredentialsFromBuffer,
   extractScopesFromAttachmentBuffer,
-  inspectXlsxSheets,
   type CanonicalAssetTarget,
 } from './xlsx-scope.js';
 
@@ -231,6 +239,7 @@ export interface RouterDeps {
   artexClient: ArtexClient;
   orchestrator: FleetOrchestrator;
   scheduler?: AutoSyncScheduler;
+  kbSync?: FleetKBSyncService;
   credentialClassifier?: CredentialClassifierManager;
   probeEgressRouter?: ProbeEgressRouter;
   egressProxyBridge?: EgressProxyBridge;
@@ -239,6 +248,7 @@ export interface RouterDeps {
 
 export function createApiApp(deps: RouterDeps): express.Express {
   const { config, db, masterKey, tunnels, nodeProxies, artexClient, orchestrator, scheduler } = deps;
+  const kbSync = deps.kbSync ?? new FleetKBSyncService(db, artexClient);
   const probeEgressRouter = deps.probeEgressRouter ?? new ProbeEgressRouter(db, tunnels);
   const egressProxyBridge = deps.egressProxyBridge ?? new EgressProxyBridge(probeEgressRouter);
   const credentialClassifier =
@@ -249,6 +259,33 @@ export function createApiApp(deps: RouterDeps): express.Express {
       probeServiceUrl: config.probeServiceUrl,
       probeServiceToken: config.probeServiceToken,
     });
+  credentialClassifier.setOnInvalidArchivedHook((keyHash, item) => {
+    try {
+      const entry = db.getCredentialRotationEntriesMap().get(keyHash);
+      if (!entry) return;
+      void removeCredentialsFromRotationPool(db, { cred_key_hashes: [keyHash] })
+        .then((rm) => {
+          try {
+            db.addLog({
+              level: rm.failed.length > 0 ? 'warn' : 'info',
+              category: 'session',
+              title:
+                rm.failed.length > 0
+                  ? `失效凭据自动归档后移出轮转池失败（已保留本地记录待重试）`
+                  : `失效凭据自动归档并已联动移出轮转池`,
+              detail: `${item.label || item.kind} · 渠道 #${entry.new_api_channel_id}${rm.warnings.length > 0 ? ` · ${rm.warnings[0]}` : ''}`,
+            });
+          } catch {
+            // ignore closed db
+          }
+        })
+        .catch(() => {
+          // non-fatal background cleanup
+        });
+    } catch {
+      // ignore closed db
+    }
+  });
   const taskCleanup = deps.taskCleanup ?? new TaskCleanupManager(db, artexClient);
   const app = express();
 
@@ -1456,6 +1493,263 @@ export function createApiApp(deps: RouterDeps): express.Express {
     res.json({ ok: true });
   });
 
+  const resolveLlmEndpointHelper = (rawBaseUrl: string, format: string): { root: string; v1: string } => {
+    let clean = rawBaseUrl.trim().replace(/\/+$/, '');
+    if (!clean) {
+      clean = format === 'anthropic' ? 'https://api.anthropic.com' : 'https://api.openai.com/v1';
+    }
+    clean = clean
+      .replace(/\/chat\/completions$/i, '')
+      .replace(/\/responses$/i, '')
+      .replace(/\/v1\/messages$/i, '')
+      .replace(/\/messages$/i, '')
+      .replace(/\/models$/i, '')
+      .replace(/\/+$/, '');
+    const parsed = new URL(clean);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error('接口地址仅支持 HTTP 或 HTTPS 协议');
+    }
+    const root = clean.replace(/\/v1$/i, '');
+    const v1 = /\/v\d+(?:beta\d*)?$/i.test(clean) ? clean : `${clean}/v1`;
+    return { root, v1 };
+  };
+
+  const formatShortUpstreamError = (status: number, bodyText: string): string => {
+    let msg = '';
+    try {
+      const j = JSON.parse(bodyText) as { error?: { message?: string } | string; message?: string };
+      if (typeof j?.error === 'string') msg = j.error;
+      else if (typeof j?.error?.message === 'string') msg = j.error.message;
+      else if (typeof j?.message === 'string') msg = j.message;
+    } catch {
+      // non-JSON body
+    }
+    const brief = msg.replace(/\s+/g, ' ').trim().slice(0, 90);
+    if (status === 401) return brief ? `密钥无效：${brief}` : '密钥无效 (401)';
+    if (status === 403) return brief ? `访问受限：${brief}` : '访问受限 (403)';
+    if (status === 404) return brief ? `接口或模型不可用：${brief}` : '接口或模型不可用 (404)';
+    if (status === 429) return brief ? `请求频率超限：${brief}` : '请求频率超限 (429)';
+    return brief ? `${brief} (HTTP ${status})` : `HTTP ${status}`;
+  };
+
+  const formatFetchError = (err: unknown, timeoutLabel: string): string => {
+    if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+      return `请求超时 (${timeoutLabel})`;
+    }
+    const cause = (err as { cause?: { code?: string; message?: string } })?.cause;
+    const code = String(cause?.code || (err as { code?: string })?.code || '');
+    const rawMsg = String(cause?.message || (err instanceof Error ? err.message : String(err)) || '');
+    if (code === 'ENOTFOUND') return '无法解析目标域名，请核对地址';
+    if (code === 'ECONNREFUSED') return '目标服务拒绝连接';
+    if (code === 'ECONNRESET' || code === 'UND_ERR_SOCKET') return '连接已由远端重置，请重试';
+    if (code === 'ETIMEDOUT' || code === 'UND_ERR_CONNECT_TIMEOUT' || code === 'UND_ERR_HEADERS_TIMEOUT') {
+      return `连接超时 (${timeoutLabel})`;
+    }
+    if (/CERT|TLS|SSL/i.test(code) || /certificate|self[- ]signed/i.test(rawMsg)) {
+      return `TLS 证书验证失败 (${code || rawMsg.slice(0, 60)})`;
+    }
+    return rawMsg ? rawMsg.slice(0, 100) : '网络连接异常';
+  };
+
+  const fetchWithRetryOnce = async (
+    url: string,
+    init: RequestInit,
+    timeoutMs: number,
+  ): Promise<{ resp: globalThis.Response; latency_ms: number }> => {
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const t0 = performance.now();
+      try {
+        const resp = await fetch(url, {
+          ...init,
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        return { resp, latency_ms: Math.max(1, Math.round(performance.now() - t0)) };
+      } catch (err) {
+        lastErr = err;
+        const isTimeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+        if (isTimeout || attempt === 1) throw err;
+      }
+    }
+    throw lastErr;
+  };
+
+  app.post('/api/llm-templates/discover-models', async (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        format?: string;
+        base_url?: string;
+        api_key?: string;
+        template_id?: string;
+      };
+      const saved = body.template_id ? db.getLLMTemplate(body.template_id) : null;
+      const format = String(body.format || saved?.format || 'openai').trim();
+      const baseUrl = String(body.base_url ?? saved?.base_url ?? '').trim();
+      const apiKey = String(body.api_key || saved?.api_key || '').trim();
+      if (!apiKey) {
+        res.status(400).json({ error: '请输入 API 密钥' });
+        return;
+      }
+      const { v1 } = resolveLlmEndpointHelper(baseUrl, format);
+      const url = `${v1}/models`;
+      const headers: Record<string, string> = { Accept: 'application/json', Connection: 'close' };
+      if (format === 'anthropic') {
+        headers['x-api-key'] = apiKey;
+        headers['anthropic-version'] = '2023-06-01';
+        headers.Authorization = `Bearer ${apiKey}`;
+      } else {
+        headers.Authorization = `Bearer ${apiKey}`;
+      }
+
+      const { resp, latency_ms } = await fetchWithRetryOnce(url, { method: 'GET', headers }, 12_000);
+      const text = await resp.text();
+      if (!resp.ok) {
+        res.status(400).json({
+          error: formatShortUpstreamError(resp.status, text),
+          status_code: resp.status,
+          latency_ms,
+        });
+        return;
+      }
+
+      let raw: unknown;
+      try {
+        raw = JSON.parse(text);
+      } catch {
+        res.status(400).json({ error: '响应格式无效，请核对 API 地址' });
+        return;
+      }
+
+      const rawList = Array.isArray(raw)
+        ? raw
+        : Array.isArray((raw as { data?: unknown[] })?.data)
+          ? (raw as { data: unknown[] }).data
+          : Array.isArray((raw as { models?: unknown[] })?.models)
+            ? (raw as { models: unknown[] }).models
+            : [];
+
+      const seen = new Set<string>();
+      for (const item of rawList) {
+        const id =
+          typeof item === 'string'
+            ? item.trim()
+            : String((item as { id?: string; name?: string })?.id || (item as { name?: string })?.name || '').trim();
+        if (id) seen.add(id);
+      }
+      const models = Array.from(seen).sort((a, b) => a.localeCompare(b));
+      res.json({ models, count: models.length, latency_ms, endpoint: url });
+    } catch (err) {
+      res.status(400).json({ error: formatFetchError(err, '12s') });
+    }
+  });
+
+  app.post('/api/llm-templates/test-latency', async (req, res) => {
+    const tStart = performance.now();
+    try {
+      const body = (req.body || {}) as {
+        format?: string;
+        base_url?: string;
+        api_key?: string;
+        model?: string;
+        template_id?: string;
+      };
+      const saved = body.template_id ? db.getLLMTemplate(body.template_id) : null;
+      const format = String(body.format || saved?.format || 'openai').trim();
+      const baseUrl = String(body.base_url ?? saved?.base_url ?? '').trim();
+      const apiKey = String(body.api_key || saved?.api_key || '').trim();
+      const model = String(body.model || saved?.model || '').trim();
+
+      if (!apiKey) {
+        res.status(400).json({ ok: false, latency_ms: 0, status_code: 400, error: '请输入 API 密钥' });
+        return;
+      }
+      if (!model) {
+        res.status(400).json({ ok: false, latency_ms: 0, status_code: 400, error: '请输入或选择模型名称' });
+        return;
+      }
+
+      const { v1 } = resolveLlmEndpointHelper(baseUrl, format);
+      let url: string;
+      let headers: Record<string, string>;
+      let payload: Record<string, unknown>;
+
+      if (format === 'anthropic') {
+        url = `${v1}/messages`;
+        headers = {
+          'Content-Type': 'application/json',
+          Connection: 'close',
+          'x-api-key': apiKey,
+          'anthropic-version': '2023-06-01',
+        };
+        payload = {
+          model,
+          max_tokens: 16,
+          messages: [{ role: 'user', content: 'hi' }],
+        };
+      } else if (format === 'openai-responses') {
+        url = `${v1}/responses`;
+        headers = {
+          'Content-Type': 'application/json',
+          Connection: 'close',
+          Authorization: `Bearer ${apiKey}`,
+        };
+        payload = {
+          model,
+          input: 'hi',
+          max_output_tokens: 16,
+        };
+      } else {
+        url = `${v1}/chat/completions`;
+        headers = {
+          'Content-Type': 'application/json',
+          Connection: 'close',
+          Authorization: `Bearer ${apiKey}`,
+        };
+        payload = {
+          model,
+          max_tokens: 16,
+          messages: [{ role: 'user', content: 'hi' }],
+        };
+      }
+
+      const { resp, latency_ms } = await fetchWithRetryOnce(
+        url,
+        { method: 'POST', headers, body: JSON.stringify(payload) },
+        15_000,
+      );
+      const text = await resp.text();
+      if (!resp.ok) {
+        res.json({
+          ok: false,
+          latency_ms,
+          status_code: resp.status,
+          error: formatShortUpstreamError(resp.status, text),
+        });
+        return;
+      }
+
+      try {
+        const parsed = JSON.parse(text) as { error?: { message?: string } | string };
+        if (parsed?.error) {
+          res.json({
+            ok: false,
+            latency_ms,
+            status_code: resp.status,
+            error: formatShortUpstreamError(resp.status, text),
+          });
+          return;
+        }
+      } catch {
+        // non-JSON ok response
+      }
+
+      res.json({ ok: true, latency_ms, status_code: resp.status });
+    } catch (err) {
+      const latency_ms = Math.max(1, Math.round(performance.now() - tStart));
+      res.json({ ok: false, latency_ms, status_code: 0, error: formatFetchError(err, '15s') });
+    }
+  });
+
   const pickPreferredModel = (models: Sub2ApiDiscoveredModel[]): Sub2ApiDiscoveredModel | null => {
     if (!models || models.length === 0) return null;
     const chat = models.find((m) => !/embed|whisper|tts|dall-e|moderation|rerank/i.test(m.id));
@@ -1892,7 +2186,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
       level: 'info',
       category: 'system',
       title: '更新系统设置与模块开关',
-      detail: `自动巡检=${settings.auto_sync_enabled ? `${settings.auto_sync_interval_sec}s` : '关闭'} · 自动结单守卫=${guardSummary} · 部署模式=${settings.custom_deploy_mode || 'bundle'} · 授权码=${settings.has_artex_license_code ? '已保存' : '未配置'} · 审批策略=${nextPolicy} · 范围策略=${nextScopePolicy} · 界面模式=${settings.ui_mode === 'pro' ? '专业' : '极简'}`,
+      detail: `自动巡检=${settings.auto_sync_enabled ? `${settings.auto_sync_interval_sec}s` : '关闭'} · 自动结单守卫=${guardSummary} · KB同步=${settings.kb_sync?.mode || 'off'}(${settings.kb_sync?.interval_hours ?? 6}h) · 部署模式=${settings.custom_deploy_mode || 'bundle'} · 授权码=${settings.has_artex_license_code ? '已保存' : '未配置'} · 审批策略=${nextPolicy} · 范围策略=${nextScopePolicy} · 界面模式=${settings.ui_mode === 'pro' ? '专业' : '极简'}`,
     });
     res.json({
       settings,
@@ -2356,10 +2650,10 @@ export function createApiApp(deps: RouterDeps): express.Express {
           dedupTargets ? ` · dedup=开(新:${dedupSummary.new_targets}/跳过:${dedupSummary.skipped_targets})` : ''
         }`,
       });
+
       if (batch.auto_watch) {
         scheduler?.reconfigure();
       }
-
       if (body.dispatch_immediately === false) {
         res.status(201).json({
           batch,
@@ -2433,10 +2727,10 @@ export function createApiApp(deps: RouterDeps): express.Express {
           ? `新目标 ${dedupSummary.new_targets} 条 · 去重跳过 ${dedupSummary.skipped_targets} 条`
           : '',
       });
+
       if (updatedBatch.auto_watch) {
         scheduler?.reconfigure();
       }
-
       if (body.dispatch_immediately === false) {
         res.json({
           batch: updatedBatch,
@@ -4091,6 +4385,13 @@ export function createApiApp(deps: RouterDeps): express.Express {
     }
   });
 
+  app.get('/api/sessions/credentials/probe-settings', (_req, res) => {
+    res.json({
+      ok: true,
+      status: credentialClassifier.getStatus(),
+    });
+  });
+
   app.post('/api/sessions/credentials/ai-classify', async (req, res, next) => {
     try {
       const body = (req.body || {}) as {
@@ -4098,6 +4399,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
         node_id?: string;
         task_id?: string;
         auto_enabled?: boolean;
+        auto_archive_invalid?: boolean;
         auto_probe_timing?: 'after_task_done' | 'realtime';
         zero_cost_only?: boolean;
         distributed_egress?: boolean;
@@ -4148,8 +4450,6 @@ export function createApiApp(deps: RouterDeps): express.Express {
         body.sync === undefined &&
         body.mode === undefined &&
         body.scope === undefined &&
-        !body.node_id &&
-        !body.task_id &&
         !targetedHashSet;
       if (typeof body.zero_cost_only === 'boolean') {
         db.setCredentialProbeZeroCostOnly(body.zero_cost_only);
@@ -4174,10 +4474,14 @@ export function createApiApp(deps: RouterDeps): express.Express {
       if (typeof body.auto_enabled === 'boolean') {
         db.setCredentialAiAutoEnabled(body.auto_enabled);
       }
+      if (typeof body.auto_archive_invalid === 'boolean') {
+        db.setCredentialAutoArchiveInvalid(body.auto_archive_invalid);
+      }
       const hasProbeToggle =
         typeof body.zero_cost_only === 'boolean' ||
         typeof body.distributed_egress === 'boolean' ||
         typeof body.skip_paid_on_bulk === 'boolean' ||
+        typeof body.auto_archive_invalid === 'boolean' ||
         Array.isArray(body.skip_probe_providers) ||
         typeof body.auto_probe_timing === 'string' ||
         body.reset_target_probe_models === true ||
@@ -4188,7 +4492,12 @@ export function createApiApp(deps: RouterDeps): express.Express {
           body.auto_enabled === false)
       ) {
         const credOut = await queryAggregatedCredentials();
-        if (body.auto_probe_timing === 'realtime' && db.getCredentialAiAutoEnabled()) {
+        if (
+          (body.auto_probe_timing === 'realtime' ||
+            body.zero_cost_only === false ||
+            Array.isArray(body.skip_probe_providers)) &&
+          db.getCredentialAiAutoEnabled()
+        ) {
           credentialClassifier.maybeAutoClassify(credOut.items);
         }
         res.json({
@@ -4261,8 +4570,8 @@ export function createApiApp(deps: RouterDeps): express.Express {
         targetItems = deduped;
         pendingCount = targetItems.length;
       } else {
-        // Bulk/auto classification on API credential pool must NEVER trigger external probing on account-pool OAuth items
-        targetItems = targetItems.filter((c) => !isAccountPoolCredential(c));
+        // Bulk/auto classification on API credential pool must NEVER trigger external probing or LLM calls on account-pool OAuth or Slack tokens
+        targetItems = targetItems.filter((c) => !isAccountPoolCredential(c) && !isSlackTokenCredential(c));
       }
 
       const force = body.force !== undefined ? Boolean(body.force) : scope === 'archived' || Boolean(targetedHashSet);
@@ -4280,11 +4589,12 @@ export function createApiApp(deps: RouterDeps): express.Express {
       }
 
       if (!credentialClassifier.canProcess(mode)) {
-        res.status(400).json({ error: '尚未配置管理面板预设 LLM 模型（请先在「模型中心」或「New API」配置可用模型）' });
+        res.status(400).json({ error: '当前仅支持真实 HTTP 探活模式，已停用大模型语义猜测' });
         return;
       }
 
       const deepAudit = Boolean(body.deep_audit);
+      const autoArchiveInvalid = scope !== 'archived' && db.getCredentialAutoArchiveInvalid();
       if (targetedHashSet && targetItems.length <= 50) {
         const targetedRes = await credentialClassifier.classifyTargetedCredentials(targetItems, {
           force,
@@ -4292,6 +4602,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
           mode,
           zeroCostOnly,
           deepAudit,
+          autoArchiveInvalid,
         });
         const refreshedPending =
           scope === 'archived'
@@ -4310,6 +4621,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
           probed: targetedRes.probed,
           classified: targetedRes.classified,
           processed: targetedRes.processed,
+          archived: targetedRes.archived,
           tier_counts: targetedRes.tier_counts,
           results: targetedRes.results,
           ...(revivedPaidCount !== undefined ? { revived_paid_count: revivedPaidCount } : {}),
@@ -4341,6 +4653,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
           deepAudit,
           skipPaid,
           applySkipProviders,
+          autoArchiveInvalid,
         });
         const refreshedPending =
           scope === 'archived'
@@ -4370,6 +4683,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
           deepAudit,
           skipPaid,
           applySkipProviders,
+          autoArchiveInvalid,
         })
         .catch(() => {});
       res.status(202).json({
@@ -4597,6 +4911,14 @@ export function createApiApp(deps: RouterDeps): express.Express {
     ];
     const includePurged = req.body?.include_purged !== false && merged.length === 0 && Boolean(req.body?.include_purged);
     const restored = db.restoreDismissedCredentials(merged.length > 0 ? merged : undefined, { includePurged });
+    if (merged.length > 0) {
+      const restoredHashes = merged
+        .map((m) => (typeof m === 'string' ? computeCredentialTagKey({ secret: m }) : computeCredentialTagKey(m)))
+        .filter(Boolean);
+      credentialClassifier.markCredentialsRestored(restoredHashes);
+    } else if (restored > 0) {
+      credentialClassifier.markAllCredentialsRestored();
+    }
     const stats = db.countArchivedCredentialStats();
     res.json({
       ok: true,
@@ -5618,6 +5940,8 @@ export function createApiApp(deps: RouterDeps): express.Express {
       const tierCounts = { paid: 0, free: 0, invalid: 0, unverified: 0 };
       let probedCount = 0;
       let rotatedCount = 0;
+      let archivedCount = 0;
+      const autoArchiveInvalid = scope === 'active' && db.getCredentialAutoArchiveInvalid();
 
       await runWithConcurrency(targets, 3, async (item) => {
         const curHash = computeCredentialTagKey(item);
@@ -5629,6 +5953,8 @@ export function createApiApp(deps: RouterDeps): express.Express {
         });
 
         let effectiveHash = curHash;
+        let latestSecret = item.secret;
+        let latestUsername = item.username;
         let rotatedThis = Boolean(probeRes.rotated);
         if (probeRes.updated_secret && probeRes.updated_secret.trim() && probeRes.updated_secret.trim() !== item.secret.trim()) {
           const ov = db.upsertAccountSecretOverride(
@@ -5637,6 +5963,8 @@ export function createApiApp(deps: RouterDeps): express.Express {
             probeRes.updated_username || item.username || '',
           );
           effectiveHash = ov.latestHash;
+          latestSecret = probeRes.updated_secret.trim();
+          latestUsername = probeRes.updated_username || item.username || '';
           if (rotatedThis) rotatedCount += 1;
         }
 
@@ -5644,22 +5972,43 @@ export function createApiApp(deps: RouterDeps): express.Express {
         const finalTier = probeRes.probed ? probeRes.tier : prevTag?.tier || 'unverified';
         if (probeRes.probed) {
           probedCount += 1;
-          db.upsertCredentialAiTags([
-            {
-              cred_key_hash: effectiveHash,
-              tier: probeRes.tier,
-              sub_provider: probeRes.sub_provider,
-              base_url: probeRes.base_url,
-              summary: probeRes.summary.slice(0, 72),
-              context_hash: credentialClassifier.computeContextHash({
-                ...item,
-                secret: probeRes.updated_secret || item.secret,
-                username: probeRes.updated_username || item.username,
-              }),
-              model_used: 'probe:account_live',
-              updated_at: new Date().toISOString(),
-            },
-          ]);
+          const updatedAt = new Date().toISOString();
+          const savedTag = {
+            cred_key_hash: effectiveHash,
+            tier: probeRes.tier,
+            sub_provider: probeRes.sub_provider,
+            base_url: probeRes.base_url,
+            summary: probeRes.summary.slice(0, 72),
+            context_hash: credentialClassifier.computeContextHash({
+              ...item,
+              secret: latestSecret,
+              username: latestUsername,
+            }),
+            model_used: 'probe:account_live',
+            updated_at: updatedAt,
+          };
+          db.upsertCredentialAiTags([savedTag]);
+          if (autoArchiveInvalid && probeRes.tier === 'invalid') {
+            const dismissed = db.dismissCredentials(
+              [
+                {
+                  ...item,
+                  secret: latestSecret,
+                  username: latestUsername,
+                  ai_tag: {
+                    tier: savedTag.tier,
+                    sub_provider: savedTag.sub_provider,
+                    base_url: savedTag.base_url,
+                    summary: savedTag.summary,
+                    model_used: savedTag.model_used,
+                    updated_at: savedTag.updated_at,
+                  },
+                },
+              ],
+              { purgeOnly: false },
+            );
+            if (dismissed > 0) archivedCount += 1;
+          }
         }
 
         if (finalTier === 'paid' || finalTier === 'free' || finalTier === 'invalid') {
@@ -5682,6 +6031,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
         total: targets.length,
         probed: probedCount,
         rotated: rotatedCount,
+        archived: archivedCount,
         tier_counts: tierCounts,
         results: outcomes,
       });
@@ -5701,6 +6051,9 @@ export function createApiApp(deps: RouterDeps): express.Express {
     try {
       const credOut = await queryAggregatedCredentials(nodeId, taskId);
       credentials = credOut.items;
+      if (req.query.include_slack !== '1') {
+        credentials = credentials.filter((c) => !isSlackTokenCredential(c));
+      }
       if (req.query.exclude_invalid === '1') {
         credentials = credentials.filter((c) => c.ai_tag?.tier !== 'invalid' && c.ai_tag?.tier !== 'mock');
       }
@@ -7143,7 +7496,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
     }
   });
 
-  // ── Quick Attachment Dispatch & Sequence ─────────────────────────────────
+  // ── Recon Workbook Forge, 10-Slot Stack, Asset Registry & Stack Dispatch ──
   app.get('/api/dispatch/next-seq', (_req, res) => {
     const current = db.getDispatchSeq();
     const next = current + 1;
@@ -7224,6 +7577,385 @@ export function createApiApp(deps: RouterDeps): express.Express {
   app.delete('/api/sessions/status-hooks-logs', (_req, res) => {
     const cleared = db.clearStatusHookLogs();
     res.json({ ok: true, cleared });
+  });
+
+  // ── Master Knowledge Base Center (/api/kb) ───────────────────────────────
+  app.get('/api/kb', (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q : '';
+    const revRaw = typeof req.query.review_status === 'string' ? req.query.review_status.trim().toLowerCase() : '';
+    const review_status: KBReviewStatus | 'all_active' | 'all' | undefined =
+      revRaw === 'pending' ||
+      revRaw === 'approved' ||
+      revRaw === 'rejected' ||
+      revRaw === 'deleted' ||
+      revRaw === 'all_active' ||
+      revRaw === 'all'
+        ? revRaw
+        : undefined;
+    const scopeRaw = typeof req.query.scope_type === 'string' ? req.query.scope_type.trim().toLowerCase() : '';
+    const scope_type: KBScopeType | undefined =
+      scopeRaw === 'generic' || scopeRaw === 'incident' ? scopeRaw : undefined;
+    const polarity = typeof req.query.polarity === 'string' ? req.query.polarity.trim().toLowerCase() : undefined;
+    const component = typeof req.query.component === 'string' ? req.query.component.trim() : undefined;
+    const include_deleted = req.query.include_deleted === '1' || req.query.include_deleted === 'true';
+
+    const items = db.listFleetKBEntries({
+      q,
+      review_status,
+      scope_type,
+      polarity,
+      component,
+      include_deleted,
+    });
+    res.json({
+      items,
+      stats: db.getFleetKBStats(),
+      config: db.getFleetSettings().kb_sync ?? { mode: 'off', interval_hours: 6 },
+      sync_status: scheduler?.getStatus().kb_sync ?? null,
+    });
+  });
+
+  app.post('/api/kb', async (req, res) => {
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const title = String(body.title || '').trim();
+      const component = String(body.component || '').trim();
+      const category = String(body.category || 'methodology').trim().toLowerCase() || 'methodology';
+      const polRaw = String(body.polarity || 'positive').trim().toLowerCase();
+      if (!['positive', 'context', 'negative'].includes(polRaw)) {
+        res.status(400).json({ error: 'polarity 仅支持 positive | context | negative' });
+        return;
+      }
+      const polarity = polRaw as 'positive' | 'context' | 'negative';
+      const kind = String(body.kind || 'playbook').trim().toLowerCase() || 'playbook';
+      const severity = String(body.severity || '').trim().toLowerCase();
+      const cve = String(body.cve || '').trim();
+      const summary = String(body.summary || '').trim() || title;
+      const usage = String(body.usage || '').trim();
+      const content = String(body.content || '').trim();
+      const tags = Array.isArray(body.tags)
+        ? body.tags.map((t) => String(t).trim()).filter(Boolean)
+        : typeof body.tags === 'string'
+          ? body.tags.split(',').map((t) => t.trim()).filter(Boolean)
+          : [];
+      const verified = Boolean(body.verified);
+      if (!title) {
+        res.status(400).json({ error: 'title 必填' });
+        return;
+      }
+      if (!String(body.summary || '').trim() && !usage && !content) {
+        res.status(400).json({ error: 'summary / usage / content 至少填写一项' });
+        return;
+      }
+      const secretErr = checkKBNoSecrets(title, component, cve, summary, usage, content, tags.join(','));
+      if (secretErr) {
+        res.status(400).json({ error: secretErr });
+        return;
+      }
+
+      const code = normalizeKBSlugCode(typeof body.code === 'string' ? body.code : '', component, title);
+      const scopeRaw = String(body.scope_type || '').trim().toLowerCase();
+      const classified = classifyKBScopeType({ title, component, cve, summary, content, tags, verified });
+      const scope_type: KBScopeType =
+        scopeRaw === 'generic' || scopeRaw === 'incident' ? scopeRaw : classified.scope_type;
+      const scope_reason =
+        typeof body.scope_reason === 'string' && body.scope_reason.trim()
+          ? body.scope_reason.trim()
+          : scopeRaw === 'generic' || scopeRaw === 'incident'
+            ? `手工指定为${scopeRaw === 'generic' ? '通用型' : '事件型'}`
+            : classified.scope_reason;
+
+      const pushNow = Boolean(body.push_now);
+      const revRaw = String(body.review_status || '').trim().toLowerCase();
+      const review_status: KBReviewStatus =
+        revRaw === 'pending' || revRaw === 'approved' || revRaw === 'rejected'
+          ? revRaw
+          : pushNow
+            ? 'approved'
+            : 'pending';
+
+      const upsertRes = db.upsertFleetKBEntry({
+        code,
+        title,
+        component,
+        category,
+        polarity,
+        kind,
+        severity,
+        tags,
+        cve,
+        summary,
+        usage,
+        content,
+        verified,
+        scope_type,
+        scope_reason,
+        review_status,
+        origin_node_name: 'Master 手工维护',
+        source: 'manual',
+        allow_resurrect: true,
+      });
+
+      let pushResult: Awaited<ReturnType<FleetKBSyncService['pushEntryToNodes']>> | null = null;
+      if (pushNow && upsertRes.entry.review_status === 'approved') {
+        pushResult = await kbSync.pushEntryToNodes(upsertRes.entry);
+      }
+
+      db.addLog({
+        level: 'info',
+        category: 'kb',
+        title: `手工${upsertRes.created ? '新增' : '更新'} KB 条目：${upsertRes.entry.title}`,
+        detail: `code=${upsertRes.entry.code} · 类型=${scope_type} · 状态=${upsertRes.entry.review_status}${pushResult ? ` · 已推送 ${pushResult.pushed_nodes.length} 台` : ''}`,
+      });
+
+      res.json({
+        ok: true,
+        entry: pushResult ? pushResult.entry : upsertRes.entry,
+        push_result: pushResult,
+        stats: db.getFleetKBStats(),
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/kb/sync', async (req, res) => {
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const actionRaw = String(body.action || 'sync').trim().toLowerCase();
+      const action: 'sync' | 'pull' | 'push' =
+        actionRaw === 'pull' || actionRaw === 'push' ? actionRaw : 'sync';
+      const modeRaw = typeof body.mode_override === 'string' ? body.mode_override.trim().toLowerCase() : '';
+      const modeOverride: KBSyncMode | undefined =
+        modeRaw === 'off' || modeRaw === 'semi_auto' || modeRaw === 'full_auto' ? modeRaw : undefined;
+      const nodeIds = Array.isArray(body.node_ids)
+        ? body.node_ids.map((v) => String(v).trim()).filter(Boolean)
+        : undefined;
+      const includeIncidents = body.include_incidents === true;
+
+      const summary =
+        scheduler && !nodeIds?.length
+          ? await scheduler.triggerKBSyncNow({ action, modeOverride, trigger: 'manual', includeIncidents })
+          : await kbSync.syncCluster({ action, modeOverride, trigger: 'manual', nodeIds, includeIncidents });
+
+      if (!summary) {
+        res.status(409).json({ error: 'KB 同步任务正在执行中，请稍候' });
+        return;
+      }
+      res.json(summary);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/kb/batch', async (req, res) => {
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const action = String(body.action || '').trim().toLowerCase();
+      const codes = Array.from(
+        new Set((Array.isArray(body.codes) ? body.codes : []).map((c) => String(c).trim()).filter(Boolean)),
+      );
+      if (!codes.length) {
+        res.status(400).json({ error: '请至少选择一条 KB 条目' });
+        return;
+      }
+      if (!['approve', 'reject', 'delete', 'set_scope'].includes(action)) {
+        res.status(400).json({ error: '无效的批量操作类型，仅支持 approve | reject | delete | set_scope' });
+        return;
+      }
+      const scopeRaw = String(body.scope_type || '').trim().toLowerCase();
+      const scope_type: KBScopeType | undefined =
+        scopeRaw === 'generic' || scopeRaw === 'incident' ? scopeRaw : undefined;
+      if (action === 'set_scope' && !scope_type) {
+        res.status(400).json({ error: 'set_scope 需传 scope_type=generic|incident' });
+        return;
+      }
+
+      const results: Array<Record<string, unknown>> = [];
+      for (const code of codes) {
+        if (action === 'approve') {
+          const r = await kbSync.approveAndBroadcast(code, scope_type ? { scope_type } : undefined);
+          results.push({ code, ok: true, pushed_nodes: r.pushed_nodes });
+        } else if (action === 'reject') {
+          const entry = db.updateFleetKBEntry(code, { review_status: 'rejected', synced_nodes: [] });
+          results.push({ code, ok: Boolean(entry) });
+        } else if (action === 'delete') {
+          const r = await kbSync.clusterDelete(code);
+          results.push({ code, ok: r.ok, deleted_nodes: r.deleted_nodes });
+        } else if (action === 'set_scope' && scope_type) {
+          const entry = db.updateFleetKBEntry(code, {
+            scope_type,
+            scope_reason: scope_type === 'generic' ? '人工标记为通用型' : '人工标记为事件型',
+          });
+          results.push({ code, ok: Boolean(entry) });
+        }
+      }
+
+      res.json({
+        ok: true,
+        action,
+        count: results.length,
+        results,
+        stats: db.getFleetKBStats(),
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.patch('/api/kb/:code', (req, res) => {
+    try {
+      const code = String(req.params.code || '').trim();
+      const existing = db.getFleetKBEntry(code);
+      if (!existing) {
+        res.status(404).json({ error: '知识库条目不存在' });
+        return;
+      }
+      const body = (req.body || {}) as Record<string, unknown>;
+      const nextTitle = body.title !== undefined ? String(body.title).trim() : existing.title;
+      const nextComponent = body.component !== undefined ? String(body.component).trim() : existing.component;
+      const nextCve = body.cve !== undefined ? String(body.cve).trim() : existing.cve;
+      const nextSummary = body.summary !== undefined ? String(body.summary).trim() : existing.summary;
+      const nextUsage = body.usage !== undefined ? String(body.usage).trim() : existing.usage;
+      const nextContent = body.content !== undefined ? String(body.content).trim() : existing.content;
+      const nextTags = body.tags !== undefined
+        ? (Array.isArray(body.tags)
+            ? body.tags.map((t) => String(t).trim()).filter(Boolean)
+            : String(body.tags).split(',').map((t) => t.trim()).filter(Boolean))
+        : existing.tags;
+
+      const secretErr = checkKBNoSecrets(
+        nextTitle,
+        nextComponent,
+        nextCve,
+        nextSummary,
+        nextUsage,
+        nextContent,
+        nextTags.join(','),
+      );
+      if (secretErr) {
+        res.status(400).json({ error: secretErr });
+        return;
+      }
+
+      let nextPolarity = existing.polarity;
+      if (body.polarity !== undefined) {
+        const p = String(body.polarity).trim().toLowerCase();
+        if (!['positive', 'context', 'negative'].includes(p)) {
+          res.status(400).json({ error: 'polarity 仅支持 positive | context | negative' });
+          return;
+        }
+        nextPolarity = p as 'positive' | 'context' | 'negative';
+      }
+      let nextScope = existing.scope_type;
+      let nextScopeReason = body.scope_reason !== undefined ? String(body.scope_reason) : existing.scope_reason;
+      if (body.scope_type !== undefined) {
+        const sc = String(body.scope_type).trim().toLowerCase();
+        if (sc !== 'generic' && sc !== 'incident') {
+          res.status(400).json({ error: 'scope_type 仅支持 generic | incident' });
+          return;
+        }
+        nextScope = sc;
+        if (body.scope_reason === undefined) {
+          nextScopeReason = sc === 'generic' ? '人工标记为通用型' : '人工标记为事件型';
+        }
+      }
+      let nextRev = existing.review_status;
+      if (body.review_status !== undefined) {
+        const rv = String(body.review_status).trim().toLowerCase();
+        if (!['pending', 'approved', 'rejected', 'deleted'].includes(rv)) {
+          res.status(400).json({ error: 'review_status 无效' });
+          return;
+        }
+        nextRev = rv as KBReviewStatus;
+      }
+
+      const updated = db.updateFleetKBEntry(code, {
+        title: nextTitle,
+        component: nextComponent,
+        category: body.category !== undefined ? String(body.category).trim().toLowerCase() : existing.category,
+        polarity: nextPolarity,
+        kind: body.kind !== undefined ? String(body.kind).trim().toLowerCase() : existing.kind,
+        severity: body.severity !== undefined ? String(body.severity).trim().toLowerCase() : existing.severity,
+        tags: nextTags,
+        cve: nextCve,
+        summary: nextSummary,
+        usage: nextUsage,
+        content: nextContent,
+        verified: body.verified !== undefined ? Boolean(body.verified) : existing.verified,
+        scope_type: nextScope,
+        scope_reason: nextScopeReason,
+        review_status: nextRev,
+      });
+
+      res.json({ ok: true, entry: updated, stats: db.getFleetKBStats() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/kb/:code/approve', async (req, res) => {
+    try {
+      const code = String(req.params.code || '').trim();
+      const body = (req.body || {}) as Record<string, unknown>;
+      const scopeRaw = String(body.scope_type || '').trim().toLowerCase();
+      const scope_type: KBScopeType | undefined =
+        scopeRaw === 'generic' || scopeRaw === 'incident' ? scopeRaw : undefined;
+      const result = await kbSync.approveAndBroadcast(code, scope_type ? { scope_type } : undefined);
+      res.json({ ok: true, ...result, stats: db.getFleetKBStats() });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(msg.includes('不存在') ? 404 : 400).json({ error: msg });
+    }
+  });
+
+  app.post('/api/kb/:code/reject', (req, res) => {
+    const code = String(req.params.code || '').trim();
+    const existing = db.getFleetKBEntry(code);
+    if (!existing) {
+      res.status(404).json({ error: '知识库条目不存在' });
+      return;
+    }
+    const body = (req.body || {}) as Record<string, unknown>;
+    const scopeRaw = String(body.scope_type || '').trim().toLowerCase();
+    const updated = db.updateFleetKBEntry(code, {
+      review_status: 'rejected',
+      ...(scopeRaw === 'generic' || scopeRaw === 'incident' ? { scope_type: scopeRaw } : {}),
+    });
+    db.addLog({
+      level: 'info',
+      category: 'kb',
+      title: `拒绝全集群广播 KB 条目（仅留主控归档）：${existing.title}`,
+      detail: `code=${existing.code}`,
+    });
+    res.json({ ok: true, entry: updated, stats: db.getFleetKBStats() });
+  });
+
+  app.delete('/api/kb/:code', async (req, res) => {
+    try {
+      const code = String(req.params.code || '').trim();
+      const purgeTombstone = req.query.purge_tombstone === '1' || req.query.purge_tombstone === 'true';
+      if (purgeTombstone) {
+        const existing = db.getFleetKBEntry(code);
+        if (!existing) {
+          res.status(404).json({ error: '知识库条目不存在' });
+          return;
+        }
+        if (existing.review_status !== 'deleted') {
+          res.status(400).json({ error: '仅支持清理已全集群删除的墓碑条目' });
+          return;
+        }
+        const purged = db.purgeFleetKBEntry(code);
+        res.json({ ok: purged, purged, code, stats: db.getFleetKBStats() });
+        return;
+      }
+
+      const delRes = await kbSync.clusterDelete(code);
+      res.json({ ...delRes, stats: db.getFleetKBStats() });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(msg.includes('不存在') ? 404 : 400).json({ error: msg });
+    }
   });
 
   // ── Serve Built Frontend SPA ──────────────────────────────────────────────

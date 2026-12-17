@@ -1,5 +1,6 @@
-import { DEFAULT_TASK_AUTO_COMPLETE_GUARD, normalizeTaskLifecycleStatus, type FleetDB } from './db.js';
+import { DEFAULT_KB_SYNC_CONFIG, DEFAULT_TASK_AUTO_COMPLETE_GUARD, normalizeTaskLifecycleStatus, type FleetDB } from './db.js';
 import type { FleetOrchestrator } from './deployer.js';
+import type { FleetKBSyncService } from './kb-sync.js';
 import { hasNewApiAdminCredentials, listNewApiChannels, type NewApiChannelSummary } from './sub2api.js';
 import { taskTiming } from './task-time.js';
 import type {
@@ -7,6 +8,8 @@ import type {
   InterceptAutoPolicy,
   InterceptAutoPolicySummary,
   InterceptGuardNodeSyncResult,
+  KBSyncMode,
+  KBSyncRunSummary,
   PendingScopeAutoPolicySummary,
   Sub2ApiSecrets,
   TaskAutoCompleteGuardConfig,
@@ -55,18 +58,34 @@ export interface AutoSyncStatus {
     last_triggered_at: string;
     last_triggered_task: string;
   };
+  kb_sync?: {
+    mode: KBSyncMode;
+    interval_hours: number;
+    running: boolean;
+    last_run_at: string;
+    last_error: string;
+    last_pulled: number;
+    last_pushed: number;
+  };
 }
 
 export class AutoSyncScheduler {
   private readonly db: FleetDB;
   private readonly orchestrator: FleetOrchestrator;
+  private readonly kbSync?: FleetKBSyncService;
   private timer: NodeJS.Timeout | null = null;
   private fileWatchTimer: NodeJS.Timeout | null = null;
   private interceptTimer: NodeJS.Timeout | null = null;
+  private kbSyncTimer: NodeJS.Timeout | null = null;
   private running = false;
   private fileWatchRunning = false;
   private interceptRunning = false;
   private pendingScopeRunning = false;
+  private kbSyncRunning = false;
+  private lastKbSyncAt = '';
+  private lastKbSyncError = '';
+  private lastKbPulled = 0;
+  private lastKbPushed = 0;
   private lastRunAt = '';
   private lastError = '';
   private lastFileWatchAt = '';
@@ -95,10 +114,14 @@ export class AutoSyncScheduler {
   constructor(
     db: FleetDB,
     orchestrator: FleetOrchestrator,
-    opts?: { listNewApiChannels?: (secrets: Sub2ApiSecrets) => Promise<NewApiChannelSummary[]> },
+    opts?: {
+      listNewApiChannels?: (secrets: Sub2ApiSecrets) => Promise<NewApiChannelSummary[]>;
+      kbSync?: FleetKBSyncService;
+    },
   ) {
     this.db = db;
     this.orchestrator = orchestrator;
+    this.kbSync = opts?.kbSync;
     this.listNewApiChannelsFn = opts?.listNewApiChannels ?? listNewApiChannels;
   }
 
@@ -130,6 +153,10 @@ export class AutoSyncScheduler {
       clearInterval(this.interceptTimer);
       this.interceptTimer = null;
     }
+    if (this.kbSyncTimer) {
+      clearInterval(this.kbSyncTimer);
+      this.kbSyncTimer = null;
+    }
     this.orchestrator.clearPendingScopeNotifyTimers();
   }
 
@@ -156,6 +183,10 @@ export class AutoSyncScheduler {
       clearInterval(this.interceptTimer);
       this.interceptTimer = null;
     }
+    if (this.kbSyncTimer) {
+      clearInterval(this.kbSyncTimer);
+      this.kbSyncTimer = null;
+    }
     const settings = this.db.getFleetSettings();
     const hasEnabledHooks = this.db.listStatusHookRules().some((r) => r.enabled);
     const hasTaskGuard = Boolean(settings.task_auto_complete_guard?.enabled);
@@ -181,6 +212,14 @@ export class AutoSyncScheduler {
         void this.tickPendingScopeAutoPolicy();
       }, INTERCEPT_POLL_INTERVAL_MS);
       this.interceptTimer.unref();
+    }
+    const kbCfg = settings.kb_sync ?? DEFAULT_KB_SYNC_CONFIG;
+    if (this.kbSync && kbCfg.mode !== 'off') {
+      const kbIntervalMs = Math.max(1, Math.min(72, kbCfg.interval_hours || 6)) * 3600 * 1000;
+      this.kbSyncTimer = setInterval(() => {
+        void this.tickKBSync();
+      }, kbIntervalMs);
+      this.kbSyncTimer.unref();
     }
   }
 
@@ -214,7 +253,56 @@ export class AutoSyncScheduler {
         last_triggered_at: this.lastTaskGuardTriggeredAt,
         last_triggered_task: this.lastTaskGuardTriggeredTask,
       },
+      kb_sync: {
+        mode: settings.kb_sync?.mode || 'off',
+        interval_hours: settings.kb_sync?.interval_hours ?? 6,
+        running: this.kbSyncRunning,
+        last_run_at: this.lastKbSyncAt,
+        last_error: this.lastKbSyncError,
+        last_pulled: this.lastKbPulled,
+        last_pushed: this.lastKbPushed,
+      },
     };
+  }
+
+  hasKBSyncTimerActive(): boolean {
+    return this.kbSyncTimer !== null;
+  }
+
+  async tickKBSync(): Promise<KBSyncRunSummary | null> {
+    if (!this.kbSync) return null;
+    const kbCfg = this.db.getFleetSettings().kb_sync ?? DEFAULT_KB_SYNC_CONFIG;
+    if (kbCfg.mode === 'off') return null;
+    return this.triggerKBSyncNow({ action: 'sync', modeOverride: kbCfg.mode, trigger: 'scheduler' });
+  }
+
+  async triggerKBSyncNow(opts: {
+    action?: 'sync' | 'pull' | 'push';
+    modeOverride?: KBSyncMode;
+    trigger: 'scheduler' | 'manual';
+    includeIncidents?: boolean;
+  }): Promise<KBSyncRunSummary | null> {
+    if (!this.kbSync || this.kbSyncRunning) return null;
+    this.kbSyncRunning = true;
+    try {
+      const res = await this.kbSync.syncCluster({
+        action: opts.action || 'sync',
+        modeOverride: opts.modeOverride,
+        trigger: opts.trigger,
+        includeIncidents: opts.includeIncidents,
+      });
+      this.lastKbSyncAt = res.synced_at;
+      this.lastKbPulled = res.pulled_total;
+      this.lastKbPushed = res.pushed_total;
+      const errNode = res.by_node.find((n) => !n.ok && n.error);
+      this.lastKbSyncError = errNode?.error || '';
+      return res;
+    } catch (err) {
+      this.lastKbSyncError = err instanceof Error ? err.message : String(err);
+      throw err;
+    } finally {
+      this.kbSyncRunning = false;
+    }
   }
 
   getInterceptAutoPolicySummary(): InterceptAutoPolicySummary {

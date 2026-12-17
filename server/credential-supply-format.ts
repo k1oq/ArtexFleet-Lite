@@ -199,7 +199,7 @@ function safeOriginFromUrl(rawUrl: string): string {
   }
 }
 
-function safeHostFromUrl(rawUrl: string): string {
+export function safeHostFromUrl(rawUrl: string): string {
   const s = (rawUrl || '').trim();
   if (!s) return '';
   try {
@@ -208,6 +208,10 @@ function safeHostFromUrl(rawUrl: string): string {
     const m = /^https?:\/\/([^/:?#]+)/i.exec(s);
     return m ? m[1].toLowerCase() : '';
   }
+}
+
+export function isNonAiMiscCredential(c: Pick<SupplyCredentialLike, 'kind' | 'source'>): boolean {
+  return c.kind === 'platform_token' || c.kind === 'account' || c.source === 'task_credentials';
 }
 
 export function inferSupplyProviderKey(c: SupplyCredentialLike): SupplyProviderKey {

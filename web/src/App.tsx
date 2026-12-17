@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  BookOpen,
   ChevronDown,
   ChevronRight,
   Cpu,
@@ -28,6 +29,7 @@ import {
   Unplug,
   Wrench,
   X,
+  Zap,
 } from 'lucide-react';
 import { apiFetch, getPanelToken, onUnauthorized, setPanelToken } from './api';
 import { CommandPalette } from './components/CommandPalette';
@@ -44,10 +46,12 @@ import { ConnectArtexPage } from './pages/ConnectArtexPage';
 import { DashboardPage } from './pages/DashboardPage';
 import { DeployPage } from './pages/DeployPage';
 import { DispatchPage } from './pages/DispatchPage';
+import { KnowledgeBasePage } from './pages/KnowledgeBasePage';
 import { LLMHubPage } from './pages/LLMHubPage';
 import { LogsPage } from './pages/LogsPage';
 import { NodesPage } from './pages/NodesPage';
 import { OperationsPage } from './pages/OperationsPage';
+import { ProbeModelsPage } from './pages/ProbeModelsPage';
 import { ReportsPage } from './pages/ReportsPage';
 import { TaskTemplatesPage } from './pages/TaskTemplatesPage';
 import type {
@@ -72,8 +76,10 @@ const VALID_TABS: NavTab[] = [
   'nodes',
   'deploy',
   'llm',
+  'probe',
   'ops',
   'templates',
+  'kb',
   'dispatch',
   'sessions',
   'reports',
@@ -88,7 +94,7 @@ function parseHashTab(): NavTab {
 }
 
 const SIMPLE_CORE_TABS: NavTab[] = ['sessions', 'dispatch', 'reports', 'llm'];
-const SIMPLE_MORE_TABS: NavTab[] = ['dashboard', 'connect', 'templates', 'nodes', 'deploy', 'cluster', 'command', 'ops', 'logs'];
+const SIMPLE_MORE_TABS: NavTab[] = ['dashboard', 'connect', 'templates', 'kb', 'probe', 'nodes', 'deploy', 'cluster', 'command', 'ops', 'logs'];
 
 export const App: React.FC = () => {
   const [tab, setTab] = useState<NavTab>(() => parseHashTab());
@@ -473,8 +479,10 @@ export const App: React.FC = () => {
     nodes: { id: 'nodes', label: '节点', icon: Server },
     deploy: { id: 'deploy', label: '部署', icon: Rocket },
     llm: { id: 'llm', label: '模型', icon: Cpu, badge: templates.length || undefined },
+    probe: { id: 'probe', label: '验活模型', icon: Zap },
     ops: { id: 'ops', label: '运维', icon: Wrench },
     templates: { id: 'templates', label: '模板', icon: FileText, badge: taskTemplates.length || undefined },
+    kb: { id: 'kb', label: '知识库', icon: BookOpen },
     dispatch: { id: 'dispatch', label: '派发', icon: Send },
     sessions: { id: 'sessions', label: '会话', icon: MessageSquare },
     reports: { id: 'reports', label: '报告', icon: FileSpreadsheet },
@@ -486,7 +494,7 @@ export const App: React.FC = () => {
   const proNavGroups: Array<{ section: string; items: NavItemDef[] }> = [
     {
       section: '作战台',
-      items: [navById.dashboard, navById.sessions, navById.dispatch, navById.templates, navById.cluster, navById.reports],
+      items: [navById.dashboard, navById.sessions, navById.dispatch, navById.templates, navById.kb, navById.cluster, navById.reports],
     },
     {
       section: '集群',
@@ -494,7 +502,7 @@ export const App: React.FC = () => {
     },
     {
       section: '模型与审批',
-      items: [navById.llm, navById.command, navById.logs],
+      items: [navById.llm, navById.probe, navById.command, navById.logs],
     },
   ];
 
@@ -922,6 +930,21 @@ export const App: React.FC = () => {
               onJobStarted={(jobId) => {
                 setActiveJobId(jobId);
                 navigateTab('deploy');
+              }}
+              notify={notify}
+            />
+          )}
+
+          {tab === 'probe' && <ProbeModelsPage notify={notify} />}
+
+          {tab === 'kb' && (
+            <KnowledgeBasePage
+              nodes={nodes}
+              settings={fleetSettings}
+              autoSync={cluster?.auto_sync ?? null}
+              onSettingsUpdated={(next) => {
+                setFleetSettings(next);
+                void refreshAll();
               }}
               notify={notify}
             />

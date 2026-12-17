@@ -1,23 +1,23 @@
 import React, { useMemo, useState } from 'react';
 import {
   Archive,
-  CheckCircle2,
+  Check,
+  ChevronDown,
   Copy,
   Download,
-  Eye,
-  EyeOff,
   FileDown,
   Loader2,
+  MoreHorizontal,
   RotateCcw,
   Search,
-  ShieldCheck,
   Sparkles,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import { apiFetch } from '../api';
 import { AccountReportImportModal } from './AccountReportImportModal';
-import { BTN_ACCENT, BTN_SECONDARY, INPUT_CLS } from './ui';
+import { BTN_ACCENT, BTN_SECONDARY, INPUT_CLS, SELECT_CLS } from './ui';
 import {
   ACCOUNT_PROVIDER_META,
   ACCOUNT_PROVIDER_ORDER,
@@ -51,46 +51,37 @@ interface AccountPoolPanelProps {
   notify: (type: 'success' | 'error', msg: string) => void;
 }
 
-const TIER_META: Record<string, { label: string; cls: string }> = {
+const TIER_META: Record<
+  'paid' | 'free' | 'invalid' | 'unverified',
+  { label: string; dot: string; cls: string }
+> = {
   paid: {
-    label: '有效/付费',
-    cls: 'bg-emerald-500/15 border-emerald-500/35 text-emerald-700 dark:text-emerald-300',
+    label: '有效',
+    dot: 'bg-emerald-500',
+    cls: 'bg-emerald-500/12 border-emerald-500/30 text-emerald-700 dark:text-emerald-300',
   },
   free: {
-    label: '免费/普通',
-    cls: 'bg-sky-500/15 border-sky-500/35 text-sky-700 dark:text-sky-300',
+    label: '免费',
+    dot: 'bg-sky-500',
+    cls: 'bg-sky-500/12 border-sky-500/30 text-sky-700 dark:text-sky-300',
   },
   invalid: {
-    label: '已失效',
-    cls: 'bg-rose-500/15 border-rose-500/35 text-rose-600 dark:text-rose-300',
+    label: '失效',
+    dot: 'bg-rose-500',
+    cls: 'bg-rose-500/12 border-rose-500/30 text-rose-600 dark:text-rose-300',
   },
   unverified: {
-    label: '待人工测活',
-    cls: 'bg-amber-500/10 border-amber-500/30 text-amber-700 dark:text-amber-300',
+    label: '待测',
+    dot: 'bg-amber-500',
+    cls: 'bg-amber-500/10 border-amber-500/25 text-amber-700 dark:text-amber-300',
   },
 };
 
-const FORMAT_META: Record<AccountFormatSource, { label: string; cls: string }> = {
-  json: {
-    label: '完整 JSON',
-    cls: 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300',
-  },
-  refresh_token: {
-    label: 'Refresh Token',
-    cls: 'bg-sky-500/10 border-sky-500/30 text-sky-700 dark:text-sky-300',
-  },
-  access_only: {
-    label: '仅 Access',
-    cls: 'bg-amber-500/10 border-amber-500/30 text-amber-700 dark:text-amber-300',
-  },
+const FORMAT_META: Record<AccountFormatSource, { label: string }> = {
+  json: { label: 'JSON' },
+  refresh_token: { label: 'Refresh Token' },
+  access_only: { label: 'Access' },
 };
-
-function maskTok(tok: string): string {
-  const s = (tok || '').trim();
-  if (!s) return '-';
-  if (s.length <= 16) return `${s.slice(0, 5)}••••••`;
-  return `${s.slice(0, 10)}••••••${s.slice(-6)}`;
-}
 
 function downloadBlobFile(filename: string, content: string) {
   const blob = new Blob([content], { type: 'application/json;charset=utf-8' });
@@ -109,8 +100,6 @@ export const AccountPoolPanel: React.FC<AccountPoolPanelProps> = ({
   archivedAccounts,
   loadingArchived,
   nodes,
-  revealSecrets,
-  onToggleRevealSecrets,
   highlightedCredId,
   onReloadAll,
   dismissing = false,
@@ -272,7 +261,7 @@ export const AccountPoolPanel: React.FC<AccountPoolPanelProps> = ({
   ) => {
     const cleanTargets = targetItems.filter((it) => inferAccountProviderKey(it) !== 'other_oauth');
     if (cleanTargets.length === 0) {
-      notify('error', '当前所选账号属于暂不支持自动测活的渠道');
+      notify('error', '所选渠道暂不支持自动测活');
       return;
     }
     if (opts?.confirmMsg && !window.confirm(opts.confirmMsg)) {
@@ -285,6 +274,7 @@ export const AccountPoolPanel: React.FC<AccountPoolPanelProps> = ({
     try {
       let totalProbed = 0;
       let totalRotated = 0;
+      let totalArchived = 0;
       const counts = { paid: 0, free: 0, invalid: 0, unverified: 0 };
       const chunkSize = 50;
       for (let i = 0; i < cleanTargets.length; i += chunkSize) {
@@ -293,6 +283,7 @@ export const AccountPoolPanel: React.FC<AccountPoolPanelProps> = ({
           ok: boolean;
           probed: number;
           rotated: number;
+          archived?: number;
           tier_counts: { paid: number; free: number; invalid: number; unverified: number };
         }>('/api/sessions/accounts/probe', {
           method: 'POST',
@@ -303,16 +294,18 @@ export const AccountPoolPanel: React.FC<AccountPoolPanelProps> = ({
         });
         totalProbed += res.probed || 0;
         totalRotated += res.rotated || 0;
+        totalArchived += res.archived || 0;
         counts.paid += res.tier_counts?.paid || 0;
         counts.free += res.tier_counts?.free || 0;
         counts.invalid += res.tier_counts?.invalid || 0;
         counts.unverified += res.tier_counts?.unverified || 0;
       }
 
-      const rtMsg = totalRotated > 0 ? `（已自动回写 ${totalRotated} 个新 Refresh Token）` : '';
+      const rtMsg = totalRotated > 0 ? `，已自动保存 ${totalRotated} 个新 Refresh Token` : '';
+      const archMsg = totalArchived > 0 ? `，已自动归档 ${totalArchived} 个失效账号` : '';
       notify(
         totalProbed > 0 ? 'success' : 'error',
-        `测活完成（实测 ${totalProbed}/${cleanTargets.length}）：有效/付费 ${counts.paid} · 降级免费 ${counts.free} · 已失效 ${counts.invalid} · 未核验 ${counts.unverified}${rtMsg}`,
+        `测活完成（${totalProbed}/${cleanTargets.length}）：有效 ${counts.paid} · 免费 ${counts.free} · 失效 ${counts.invalid} · 未核验 ${counts.unverified}${rtMsg}${archMsg}`,
       );
       await onReloadAll();
     } catch (err) {
@@ -346,219 +339,273 @@ export const AccountPoolPanel: React.FC<AccountPoolPanelProps> = ({
     }
   };
 
+  const visiblePlatformKeys = useMemo(
+    () => ACCOUNT_PROVIDER_ORDER.filter((k) => (categoryCounts[k] || 0) > 0 || categoryFilter === k),
+    [categoryCounts, categoryFilter],
+  );
+
   return (
     <div className="space-y-3 text-xs">
-      {/* Top Banner + Import + Vault Toggle */}
+      {/* Compact 2-Row Apple-Style Toolbar */}
       <div className="bg-surface border border-line rounded-xl p-3 space-y-2.5">
+        {/* Row 1: Vault & Status Switchers | Core Actions */}
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="inline-flex items-center rounded-lg bg-subtle border border-line p-0.5">
-            <button
-              type="button"
-              onClick={() => setVaultMode('active')}
-              className={`px-3 py-1 rounded-md font-semibold transition-colors tabular-nums ${
-                vaultMode === 'active'
-                  ? 'bg-surface text-ink shadow-sm border border-line/80'
-                  : 'text-ink-secondary hover:text-ink'
-              }`}
-            >
-              ⚡ 活跃账号 ({activeAccounts.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setVaultMode('archived')}
-              className={`px-3 py-1 rounded-md font-semibold transition-colors inline-flex items-center gap-1.5 tabular-nums ${
-                vaultMode === 'archived'
-                  ? 'bg-surface text-brand-fg shadow-sm border border-brand/40'
-                  : 'text-ink-secondary hover:text-ink'
-              }`}
-            >
-              <Archive className="w-3.5 h-3.5" />
-              <span>已归档 ({archivedAccounts.length})</span>
-            </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex items-center rounded-lg bg-subtle border border-line p-0.5">
+              <button
+                type="button"
+                onClick={() => setVaultMode('active')}
+                className={`px-3 py-1 rounded-md font-medium transition-colors tabular-nums ${
+                  vaultMode === 'active'
+                    ? 'bg-surface text-ink shadow-2xs'
+                    : 'text-ink-muted hover:text-ink'
+                }`}
+              >
+                当前 ({activeAccounts.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setVaultMode('archived')}
+                className={`px-3 py-1 rounded-md font-medium transition-colors tabular-nums ${
+                  vaultMode === 'archived'
+                    ? 'bg-surface text-ink shadow-2xs'
+                    : 'text-ink-muted hover:text-ink'
+                }`}
+              >
+                已归档 ({archivedAccounts.length})
+              </button>
+            </div>
+
+            <div className="inline-flex items-center rounded-lg bg-subtle border border-line p-0.5 text-[11px]">
+              {(
+                [
+                  ['all', '全部'],
+                  ['paid', '有效'],
+                  ['free', '免费'],
+                  ['unverified', '待测'],
+                  ['invalid', '失效'],
+                ] as const
+              )
+                .filter(([val]) => val === 'all' || tierFilter === val || (tierCounts[val] || 0) > 0)
+                .map(([val, lbl]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    onClick={() => setTierFilter(val)}
+                    className={`px-2.5 py-1 rounded-md font-medium transition-colors tabular-nums ${
+                      tierFilter === val
+                        ? 'bg-surface text-ink shadow-2xs'
+                        : 'text-ink-muted hover:text-ink'
+                    }`}
+                  >
+                    {lbl} ({tierCounts[val] || 0})
+                  </button>
+                ))}
+            </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 text-[11px] font-medium inline-flex items-center gap-1.5">
-              <ShieldCheck className="w-3.5 h-3.5" />
-              仅手动测活 · 自动回写新 Token
-            </span>
+          <div className="flex items-center gap-1.5">
             <button
               type="button"
               disabled={probingBatch || unverifiedFilteredRows.length === 0}
               onClick={() => void handleProbeAccounts(unverifiedFilteredRows.map((r) => r.item))}
-              className={`px-2.5 py-1.5 ${BTN_SECONDARY} inline-flex items-center gap-1 disabled:opacity-40`}
-              title="测活当前未核验账号"
+              className={`px-3 py-1.5 inline-flex items-center gap-1.5 disabled:opacity-40 ${BTN_ACCENT}`}
+              title="测活当前未核验账号，失效账号自动归档，有效账号自动保存轮换后的新 Refresh Token"
             >
-              {probingBatch ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5 text-amber-500" />}
+              {probingBatch ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
               <span>测活未验 ({unverifiedFilteredRows.length})</span>
             </button>
-            <button
-              type="button"
-              disabled={probingBatch || probeableFilteredRows.length === 0}
-              onClick={() =>
-                void handleProbeAccounts(
-                  probeableFilteredRows.map((r) => r.item),
-                  {
-                    confirmMsg: `确认测活当前全部 ${probeableFilteredRows.length} 个账号？轮换产生的新 Refresh Token 将自动保存。`,
-                  },
-                )
-              }
-              className={`px-2.5 py-1.5 ${BTN_SECONDARY} inline-flex items-center gap-1 disabled:opacity-40`}
-              title="重测当前全部可测活账号"
-            >
-              {probingBatch ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5 text-brand-fg" />}
-              <span>测活全部 ({probeableFilteredRows.length})</span>
-            </button>
-            <button
-              type="button"
-              disabled={cleaningInvalid || dismissing || probingBatch || allInvalidAccounts.length === 0}
-              onClick={() => void handlePurgeInvalidAccounts(allInvalidAccounts)}
-              title="永久清理已失效账号并防重复入池"
-              className="px-2.5 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 text-rose-700 dark:text-rose-300 font-medium inline-flex items-center gap-1 transition-colors disabled:opacity-40"
-            >
-              {cleaningInvalid ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
-              <span>{vaultMode === 'archived' ? '抹除失效' : '清理失效'} ({allInvalidAccounts.length})</span>
-            </button>
-            <button
-              type="button"
-              onClick={onToggleRevealSecrets}
-              className={`px-2.5 py-1.5 ${BTN_SECONDARY} inline-flex items-center gap-1`}
-            >
-              {revealSecrets ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-              <span>{revealSecrets ? '隐藏' : '明文'}</span>
-            </button>
+
             <button
               type="button"
               onClick={() => setImportOpen(true)}
-              className={`px-3 py-1.5 ${BTN_ACCENT} inline-flex items-center gap-1.5`}
+              className={`px-3 py-1.5 inline-flex items-center gap-1.5 ${BTN_SECONDARY}`}
             >
               <Upload className="w-3.5 h-3.5" />
               <span>导入账号</span>
             </button>
+
+            <details
+              className="relative"
+              onBlur={(e) => {
+                if (!e.currentTarget.contains(e.relatedTarget as Node | null)) e.currentTarget.open = false;
+              }}
+            >
+              <summary
+                aria-label="更多账号操作"
+                className={`cursor-pointer list-none h-8 w-8 inline-flex items-center justify-center rounded-lg relative ${BTN_SECONDARY}`}
+                title="更多操作与形态筛选"
+              >
+                <MoreHorizontal className="w-4 h-4" />
+                {formatFilter !== 'all' && (
+                  <span className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-brand" />
+                )}
+              </summary>
+              <div
+                className="absolute z-30 right-0 mt-1.5 w-52 rounded-xl border border-line bg-surface shadow-xl p-1 text-xs text-ink"
+                onClick={(e) => e.currentTarget.closest('details')?.removeAttribute('open')}
+              >
+                <button
+                  type="button"
+                  disabled={probingBatch || probeableFilteredRows.length === 0}
+                  onClick={() =>
+                    void handleProbeAccounts(
+                      probeableFilteredRows.map((r) => r.item),
+                      {
+                        confirmMsg: `确认测活当前全部 ${probeableFilteredRows.length} 个账号？轮换产生的新 Refresh Token 将自动保存。`,
+                      },
+                    )
+                  }
+                  className="flex items-center justify-between w-full px-3 py-2 rounded-lg hover:bg-subtle text-left disabled:opacity-40"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Sparkles className="w-3.5 h-3.5 text-brand-fg" /> 测活全部
+                  </span>
+                  <span className="font-mono text-[11px] text-ink-muted tabular-nums">
+                    {probeableFilteredRows.length}
+                  </span>
+                </button>
+
+                {vaultMode === 'archived' && archivedAccounts.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => void onRestoreAccounts(archivedAccounts, `归档账号 (${archivedAccounts.length} 条)`)}
+                    className="flex items-center justify-between w-full px-3 py-2 rounded-lg hover:bg-subtle text-left"
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <RotateCcw className="w-3.5 h-3.5 text-ink-muted" /> 全部移回活跃
+                    </span>
+                    <span className="font-mono text-[11px] text-ink-muted tabular-nums">
+                      {archivedAccounts.length}
+                    </span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  disabled={cleaningInvalid || dismissing || probingBatch || allInvalidAccounts.length === 0}
+                  onClick={() => void handlePurgeInvalidAccounts(allInvalidAccounts)}
+                  className="flex items-center justify-between w-full px-3 py-2 rounded-lg hover:bg-rose-500/10 text-rose-600 dark:text-rose-400 text-left disabled:opacity-40"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Trash2 className="w-3.5 h-3.5" /> {vaultMode === 'archived' ? '抹除已失效' : '清理已失效'}
+                  </span>
+                  <span className="font-mono text-[11px] tabular-nums">{allInvalidAccounts.length}</span>
+                </button>
+
+                <div className="my-1 border-t border-line" />
+                <div className="px-3 py-1 text-[10px] font-medium text-ink-muted">凭证形态</div>
+                {(
+                  [
+                    ['all', '全部形态'],
+                    ['json', '完整 JSON'],
+                    ['refresh_token', '含 Refresh Token'],
+                    ['access_only', '仅 Access'],
+                  ] as const
+                ).map(([val, lbl]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    onClick={() => setFormatFilter(val)}
+                    className="flex items-center justify-between w-full px-3 py-1.5 rounded-lg hover:bg-subtle text-left"
+                  >
+                    <span>{lbl}</span>
+                    {formatFilter === val && <Check className="w-3.5 h-3.5 text-brand-fg" />}
+                  </button>
+                ))}
+              </div>
+            </details>
           </div>
         </div>
 
-        {/* Category Pills */}
-        <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-line/70">
-          <button
-            type="button"
-            onClick={() => setCategoryFilter('all')}
-            className={`px-2.5 py-1 rounded-md border font-medium transition-colors tabular-nums ${
-              categoryFilter === 'all'
-                ? 'bg-primary text-primary-ink border-primary'
-                : 'bg-subtle border-line text-ink-secondary hover:text-ink'
-            }`}
-          >
-            全部 ({categoryCounts.all || 0})
-          </button>
-          {ACCOUNT_PROVIDER_ORDER.map((k) => (
+        {/* Row 2: Non-zero Platform Pills | Compact Node Select + Search */}
+        <div className="pt-2 border-t border-line/70 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5 flex-1 min-w-0">
             <button
-              key={k}
               type="button"
-              onClick={() => setCategoryFilter(k)}
-              className={`px-2.5 py-1 rounded-md border font-medium transition-colors tabular-nums ${
-                categoryFilter === k
+              onClick={() => setCategoryFilter('all')}
+              className={`px-2.5 py-1 rounded-lg border font-medium transition-colors tabular-nums ${
+                categoryFilter === 'all'
                   ? 'bg-primary text-primary-ink border-primary'
                   : 'bg-subtle border-line text-ink-secondary hover:text-ink'
               }`}
             >
-              {ACCOUNT_PROVIDER_META[k].shortLabel} ({categoryCounts[k] || 0})
+              全部 ({categoryCounts.all || 0})
             </button>
-          ))}
-        </div>
-
-        {/* Secondary Filter Bar: Format + Manual Tier + Machine + Search */}
-        <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-line/70">
-          <div className="inline-flex items-center rounded-lg border border-line bg-subtle p-0.5 text-[11px]">
-            {(
-              [
-                ['all', '全部形态'],
-                ['json', '完整 JSON'],
-                ['refresh_token', '含 Refresh Token'],
-                ['access_only', '仅 Access'],
-              ] as const
-            ).map(([val, lbl]) => (
+            {visiblePlatformKeys.map((k) => (
               <button
-                key={val}
+                key={k}
                 type="button"
-                onClick={() => setFormatFilter(val)}
-                className={`px-2 py-0.5 rounded font-medium ${
-                  formatFilter === val ? 'bg-surface text-ink shadow-xs' : 'text-ink-muted hover:text-ink'
+                onClick={() => setCategoryFilter(categoryFilter === k ? 'all' : k)}
+                className={`px-2.5 py-1 rounded-lg border font-medium transition-colors tabular-nums ${
+                  categoryFilter === k
+                    ? 'bg-primary text-primary-ink border-primary'
+                    : 'bg-subtle border-line text-ink-secondary hover:text-ink'
                 }`}
               >
-                {lbl}
+                {ACCOUNT_PROVIDER_META[k].shortLabel} ({categoryCounts[k] || 0})
               </button>
             ))}
-          </div>
-
-          <div className="inline-flex items-center rounded-lg border border-line bg-subtle p-0.5 text-[11px]">
-            {(
-              [
-                ['all', '全部状态'],
-                ['unverified', '待人工测活'],
-                ['paid', '有效/付费'],
-                ['free', '免费/普通'],
-                ['invalid', '已失效'],
-              ] as const
-            ).map(([val, lbl]) => (
+            {formatFilter !== 'all' && (
               <button
-                key={val}
                 type="button"
-                onClick={() => setTierFilter(val)}
-                className={`px-2 py-0.5 rounded font-medium ${
-                  tierFilter === val ? 'bg-surface text-ink shadow-xs' : 'text-ink-muted hover:text-ink'
-                }`}
+                onClick={() => setFormatFilter('all')}
+                className="px-2 py-0.5 rounded-full bg-brand-soft border border-brand/30 text-[11px] text-brand-fg inline-flex items-center gap-1"
               >
-                {lbl} ({tierCounts[val] || 0})
+                <span>{FORMAT_META[formatFilter].label}</span>
+                <X className="w-3 h-3" />
               </button>
-            ))}
+            )}
           </div>
 
-          <select
-            value={nodeFilter}
-            onChange={(e) => setNodeFilter(e.target.value)}
-            className="px-2 py-1 rounded-lg border border-line bg-subtle text-[11px] text-ink"
-          >
-            <option value="">全部节点</option>
-            {nodes.map((n) => (
-              <option key={n.id} value={n.id}>
-                {n.name}
-              </option>
-            ))}
-          </select>
-
-          <div className="relative flex-1 min-w-[200px]">
-            <Search className="w-3.5 h-3.5 text-ink-muted absolute left-2.5 top-1/2 -translate-y-1/2" />
-            <input
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="搜索邮箱、套餐或来源任务..."
-              className={`${INPUT_CLS} pl-8 py-1 text-[11px]`}
-            />
+          <div className="flex items-center gap-1.5 shrink-0 w-full sm:w-auto">
+            {nodes.length > 0 && (
+              <select
+                aria-label="按节点筛选"
+                value={nodeFilter}
+                onChange={(e) => setNodeFilter(e.target.value)}
+                className={`${SELECT_CLS} h-8 text-xs max-w-[140px]`}
+              >
+                <option value="">全部节点</option>
+                {nodes.map((n) => (
+                  <option key={n.id} value={n.id}>
+                    {n.name}
+                  </option>
+                ))}
+              </select>
+            )}
+            <div className="relative flex-1 sm:w-52">
+              <Search className="w-3.5 h-3.5 text-ink-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="搜索邮箱、套餐或来源..."
+                className={`${INPUT_CLS} pl-8 pr-7 h-8 text-xs`}
+              />
+              {search && (
+                <button
+                  type="button"
+                  onClick={() => setSearch('')}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-ink-muted hover:text-ink"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
           </div>
-
-          {vaultMode === 'archived' && archivedAccounts.length > 0 && (
-            <button
-              type="button"
-              onClick={() => void onRestoreAccounts(archivedAccounts, `归档账号 (${archivedAccounts.length} 条)`)}
-              className={`px-2.5 py-1 ${BTN_SECONDARY} inline-flex items-center gap-1`}
-            >
-              <RotateCcw className="w-3 h-3" /> 移回活跃池 ({archivedAccounts.length})
-            </button>
-          )}
         </div>
       </div>
 
       {/* Grouped Account Cards */}
       {loadingArchived && vaultMode === 'archived' && archivedAccounts.length === 0 ? (
-        <div className="bg-surface border border-line rounded-xl p-10 text-center text-ink-muted">
-          正在加载历史归档账号...
+        <div className="bg-surface border border-line rounded-xl py-12 text-center text-ink-muted">
+          正在加载已归档账号…
         </div>
       ) : grouped.length === 0 ? (
-        <div className="bg-surface border border-line rounded-xl p-10 text-center space-y-2">
-          <div className="text-ink-secondary font-medium">暂无账号记录</div>
-          <div className="text-[11px] text-ink-muted">
-            可点击右上角「导入账号」从报告提取并入池。
+        <div className="bg-surface border border-dashed border-line rounded-xl py-14 text-center space-y-2">
+          <div className="text-sm font-medium text-ink">暂无账号记录</div>
+          <div className="text-xs text-ink-muted">
+            同步集群会话后自动提取，或点击右上角「导入账号」手动添加。
           </div>
         </div>
       ) : (
@@ -567,294 +614,375 @@ export const AccountPoolPanel: React.FC<AccountPoolPanelProps> = ({
           const batchJsons = rows.map((r) => r.parsed.compactJson).filter(Boolean);
           const groupInvalidItems = rows.filter(({ item }) => item.ai_tag?.tier === 'invalid').map((r) => r.item);
           return (
-            <div key={key} id={`cred-group-${key}`} className="bg-surface border border-line rounded-xl overflow-hidden">
-              <div className="px-3.5 py-2.5 bg-subtle border-b border-line flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-2">
+            <div key={key} id={`cred-group-${key}`} className="bg-surface border border-line rounded-xl">
+              <div className="px-4 py-2.5 bg-subtle/50 border-b border-line rounded-t-xl flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
                   <span className="font-semibold text-ink">{meta.label}</span>
-                  <span className="px-1.5 py-0.5 rounded bg-surface border border-line text-[10px] font-mono tabular-nums">
-                    {rows.length} 条
+                  <span className="px-1.5 py-0.5 rounded bg-surface border border-line text-[11px] font-mono text-ink-muted tabular-nums">
+                    {rows.length}
                   </span>
-                  <span className="text-[11px] text-ink-muted">{meta.hint}</span>
                 </div>
-                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                  <button
-                    type="button"
-                    disabled={key === 'other_oauth' || probingBatch || probingGroupKey === key}
-                    onClick={() =>
-                      void handleProbeAccounts(
-                        rows.map((r) => r.item),
-                        {
-                          groupKey: key,
-                          confirmMsg: `确认测活「${meta.label}」共 ${rows.length} 个账号？新 Refresh Token 将自动保存。`,
-                        },
-                      )
-                    }
-                    title={key === 'other_oauth' ? '该渠道暂不支持测活' : `测活本组 (${rows.length})`}
-                    className="px-2 py-0.5 rounded border border-brand/40 bg-brand-soft/40 hover:bg-brand-soft/70 text-brand-fg font-medium inline-flex items-center gap-1 disabled:opacity-40"
-                  >
-                    {probingGroupKey === key ? <Loader2 className="w-2.5 h-2.5 animate-spin" /> : <Sparkles className="w-2.5 h-2.5" />}
-                    <span>验活本组 ({rows.length})</span>
-                  </button>
-                  {batchRts.length > 0 && (
+
+                <div className="flex items-center gap-1.5 text-[11px]">
+                  {key !== 'other_oauth' && (
                     <button
                       type="button"
-                      onClick={() => void onCopyText(batchRts.join('\n'), `${meta.shortLabel} Refresh Token (${batchRts.length} 条)`)}
-                      className="px-2 py-0.5 rounded border border-line bg-surface hover:bg-muted-bg text-ink-secondary hover:text-ink inline-flex items-center gap-1"
+                      disabled={probingBatch || probingGroupKey === key}
+                      onClick={() =>
+                        void handleProbeAccounts(
+                          rows.map((r) => r.item),
+                          {
+                            groupKey: key,
+                            confirmMsg: `确认测活「${meta.label}」共 ${rows.length} 个账号？新 Refresh Token 将自动保存。`,
+                          },
+                        )
+                      }
+                      className={`px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 ${BTN_SECONDARY}`}
                     >
-                      <Copy className="w-2.5 h-2.5" /> 批量复制 Refresh Token ({batchRts.length})
+                      {probingGroupKey === key ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <Sparkles className="w-3 h-3 text-brand-fg" />
+                      )}
+                      <span>测活本组</span>
                     </button>
                   )}
+
                   <button
                     type="button"
                     onClick={() => void onCopyText(batchJsons.join('\n'), `${meta.shortLabel} JSON (${batchJsons.length} 条)`)}
-                    className="px-2 py-0.5 rounded border border-emerald-500/40 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-700 dark:text-emerald-300 font-medium inline-flex items-center gap-1"
+                    className={`px-2.5 py-1 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
                   >
-                    <Copy className="w-2.5 h-2.5" /> 批量复制 JSON ({batchJsons.length})
+                    <Copy className="w-3 h-3" />
+                    <span>复制 JSON ({batchJsons.length})</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      downloadBlobFile(
-                        `${key}-accounts-${new Date().toISOString().slice(0, 10)}.json`,
-                        JSON.stringify(
-                          rows.map((r) => {
-                            try {
-                              return JSON.parse(r.parsed.compactJson);
-                            } catch {
-                              return r.parsed.compactJson;
-                            }
-                          }),
-                          null,
-                          2,
-                        ),
-                      )
-                    }
-                    className="px-2 py-0.5 rounded border border-line bg-surface hover:bg-muted-bg text-ink-secondary hover:text-ink inline-flex items-center gap-1"
+
+                  <details
+                    className="relative"
+                    onBlur={(e) => {
+                      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) e.currentTarget.open = false;
+                    }}
                   >
-                    <Download className="w-2.5 h-2.5" /> 批量下载 JSON
-                  </button>
-                  {groupInvalidItems.length > 0 && (
-                    <button
-                      type="button"
-                      disabled={cleaningInvalid || dismissing || probingBatch}
-                      onClick={() =>
-                        void handlePurgeInvalidAccounts(groupInvalidItems, `${meta.shortLabel} 本组已失效账号`)
-                      }
-                      title="永久清理本组失效账号"
-                      className="px-2 py-0.5 rounded border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 text-rose-700 dark:text-rose-300 font-medium inline-flex items-center gap-1 disabled:opacity-40"
+                    <summary
+                      aria-label="本组更多操作"
+                      className={`cursor-pointer list-none h-7 w-7 inline-flex items-center justify-center rounded-lg ${BTN_SECONDARY}`}
                     >
-                      <Trash2 className="w-2.5 h-2.5" /> {vaultMode === 'archived' ? '抹除失效' : '清理失效'} ({groupInvalidItems.length})
-                    </button>
-                  )}
-                  {vaultMode === 'active' ? (
-                    <button
-                      type="button"
-                      disabled={cleaningInvalid || dismissing}
-                      onClick={() =>
-                        void onDismissAccounts(
-                          rows.map((r) => r.item),
-                          `${meta.shortLabel} 本组账号`,
-                          { fromArchived: false },
-                        )
-                      }
-                      className="px-2 py-0.5 rounded border border-line bg-surface hover:bg-muted-bg text-ink-muted hover:text-ink inline-flex items-center gap-1 disabled:opacity-40"
+                      <MoreHorizontal className="w-3.5 h-3.5" />
+                    </summary>
+                    <div
+                      className="absolute z-30 right-0 mt-1 w-48 rounded-xl border border-line bg-surface shadow-xl p-1 text-xs text-ink"
+                      onClick={(e) => e.currentTarget.closest('details')?.removeAttribute('open')}
                     >
-                      <Archive className="w-2.5 h-2.5" /> 归档本组
-                    </button>
-                  ) : null}
+                      {batchRts.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void onCopyText(batchRts.join('\n'), `${meta.shortLabel} Refresh Token (${batchRts.length} 条)`)
+                          }
+                          className="flex items-center gap-2 w-full px-3 py-2 rounded-lg hover:bg-subtle text-left"
+                        >
+                          <Copy className="w-3.5 h-3.5 text-ink-muted" /> 复制 Refresh Token ({batchRts.length})
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          downloadBlobFile(
+                            `${key}-accounts-${new Date().toISOString().slice(0, 10)}.json`,
+                            JSON.stringify(
+                              rows.map((r) => {
+                                try {
+                                  return JSON.parse(r.parsed.compactJson);
+                                } catch {
+                                  return r.parsed.compactJson;
+                                }
+                              }),
+                              null,
+                              2,
+                            ),
+                          )
+                        }
+                        className="flex items-center gap-2 w-full px-3 py-2 rounded-lg hover:bg-subtle text-left"
+                      >
+                        <Download className="w-3.5 h-3.5 text-ink-muted" /> 下载本组 JSON
+                      </button>
+                      {groupInvalidItems.length > 0 && (
+                        <button
+                          type="button"
+                          disabled={cleaningInvalid || dismissing || probingBatch}
+                          onClick={() =>
+                            void handlePurgeInvalidAccounts(groupInvalidItems, `${meta.shortLabel} 本组已失效账号`)
+                          }
+                          className="flex items-center gap-2 w-full px-3 py-2 rounded-lg hover:bg-rose-500/10 text-rose-600 dark:text-rose-400 text-left disabled:opacity-40"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" /> {vaultMode === 'archived' ? '抹除本组失效' : '清理本组失效'} ({groupInvalidItems.length})
+                        </button>
+                      )}
+                      {vaultMode === 'active' && (
+                        <button
+                          type="button"
+                          disabled={cleaningInvalid || dismissing}
+                          onClick={() =>
+                            void onDismissAccounts(
+                              rows.map((r) => r.item),
+                              `${meta.shortLabel} 本组账号`,
+                              { fromArchived: false },
+                            )
+                          }
+                          className="flex items-center gap-2 w-full px-3 py-2 rounded-lg hover:bg-subtle text-left disabled:opacity-40"
+                        >
+                          <Archive className="w-3.5 h-3.5 text-ink-muted" /> 归档本组
+                        </button>
+                      )}
+                    </div>
+                  </details>
                 </div>
               </div>
 
               <div className="divide-y divide-line/60">
                 {rows.map(({ item, parsed }) => {
-                  const tierKey =
+                  const tierKey: 'paid' | 'free' | 'invalid' | 'unverified' =
                     item.ai_tag?.tier === 'paid' || item.ai_tag?.tier === 'free' || item.ai_tag?.tier === 'invalid'
                       ? item.ai_tag.tier
                       : 'unverified';
                   const tierMeta = TIER_META[tierKey];
                   const fmtMeta = FORMAT_META[parsed.formatSource];
                   const isHighlighted = highlightedCredId === item.id;
-                  const tokenPreview = revealSecrets
-                    ? parsed.refreshToken || parsed.accessToken || parsed.compactJson
-                    : maskTok(parsed.refreshToken || parsed.accessToken);
+                  const tokenPlain = parsed.refreshToken || parsed.accessToken || parsed.compactJson;
+
                   return (
                     <div
                       key={item.id}
                       data-cred-id={item.id}
-                      className={`px-3.5 py-2.5 flex flex-col gap-1.5 transition-colors ${
-                        isHighlighted ? 'bg-brand-soft/30' : 'hover:bg-subtle/40'
+                      className={`px-4 py-3 flex flex-col sm:flex-row sm:items-start justify-between gap-3 transition-colors ${
+                        isHighlighted ? 'bg-brand-soft/30' : 'hover:bg-subtle/35'
                       }`}
                     >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                          <span className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${tierMeta.cls}`}>
-                            {tierMeta.label}
+                      {/* Left: Interactive Status Pill + Identity + Plaintext Token + Source */}
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          {/* Status Badge doubles as direct status-marking menu */}
+                          <details
+                            className="relative"
+                            onBlur={(e) => {
+                              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) e.currentTarget.open = false;
+                            }}
+                          >
+                            <summary
+                              className={`cursor-pointer list-none px-2 py-0.5 rounded-md border text-[11px] font-medium inline-flex items-center gap-1.5 select-none ${tierMeta.cls}`}
+                              title="点击切换状态标注"
+                            >
+                              <span className={`w-1.5 h-1.5 rounded-full ${tierMeta.dot}`} />
+                              <span>{markingId === item.id ? '保存中…' : tierMeta.label}</span>
+                              <ChevronDown className="w-3 h-3 opacity-70" />
+                            </summary>
+                            <div
+                              className="absolute z-30 left-0 mt-1 w-28 rounded-xl border border-line bg-surface shadow-xl p-1 text-xs text-ink"
+                              onClick={(e) => e.currentTarget.closest('details')?.removeAttribute('open')}
+                            >
+                              {(['paid', 'free', 'unverified', 'invalid'] as const).map((tVal) => (
+                                <button
+                                  key={tVal}
+                                  type="button"
+                                  disabled={markingId === item.id}
+                                  onClick={() => void handleMarkStatus(item, tVal)}
+                                  className="flex items-center justify-between w-full px-2.5 py-1.5 rounded-lg hover:bg-subtle text-left"
+                                >
+                                  <span className="inline-flex items-center gap-1.5">
+                                    <span className={`w-1.5 h-1.5 rounded-full ${TIER_META[tVal].dot}`} />
+                                    {TIER_META[tVal].label}
+                                  </span>
+                                  {tierKey === tVal && <Check className="w-3 h-3 text-brand-fg" />}
+                                </button>
+                              ))}
+                            </div>
+                          </details>
+
+                          <span className="font-mono text-[12.5px] font-semibold text-ink break-all">
+                            {parsed.email || (parsed.accountId ? `account:${parsed.accountId.slice(0, 18)}` : parsed.subLabel)}
                           </span>
+
                           {parsed.planType && (
-                            <span className="px-1.5 py-0.5 rounded bg-violet-500/15 border border-violet-500/30 text-[10px] font-semibold text-violet-700 dark:text-violet-300">
+                            <span className="px-1.5 py-0.5 rounded bg-violet-500/12 border border-violet-500/25 text-[10px] font-medium text-violet-700 dark:text-violet-300">
                               {parsed.planType}
                             </span>
                           )}
-                          <span className={`px-1.5 py-0.5 rounded border text-[10px] font-medium ${fmtMeta.cls}`}>
+
+                          <span className="px-1.5 py-0.5 rounded bg-subtle border border-line text-[10px] text-ink-muted">
                             {fmtMeta.label}
                           </span>
-                          <span className="font-mono font-semibold text-ink">
-                            {parsed.email || (parsed.accountId ? `account:${parsed.accountId.slice(0, 18)}` : parsed.subLabel)}
-                          </span>
-                          {parsed.email && parsed.accountId && (
-                            <span className="font-mono text-[10px] text-ink-muted">
-                              ({parsed.accountId.slice(0, 14)})
+                        </div>
+
+                        {/* Plaintext Token (Always unmasked) */}
+                        <div className="font-mono text-[11.5px] text-ink-secondary break-all select-text leading-relaxed">
+                          {tokenPlain}
+                        </div>
+
+                        {/* Subtle Metadata Footer */}
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-ink-muted">
+                          {item.sources?.length > 0 && (
+                            <span className="truncate max-w-[380px]">
+                              {(item.sources || []).map((s) => `${s.node_name} #${s.task_id}`).join(' · ')}
                             </span>
                           )}
-                          <span className="font-mono text-[11px] text-ink-secondary break-all">
-                            {tokenPreview}
-                          </span>
                           {parsed.expiry && (
-                            <span className="text-[10px] text-ink-muted">到期/刷新：{parsed.expiry.slice(0, 19).replace('T', ' ')}</span>
+                            <span className="font-mono text-[10.5px]">
+                              刷新 {parsed.expiry.slice(0, 19).replace('T', ' ')}
+                            </span>
                           )}
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-1 text-[10px]">
-                          <button
-                            type="button"
-                            disabled={key === 'other_oauth' || probingBatch || probingGroupKey === key || probingItemId === item.id}
-                            onClick={() => void handleProbeAccounts([item], { singleId: item.id })}
-                            title={key === 'other_oauth' ? '暂不支持测活' : '刷新测活并回写新 Token'}
-                            className="px-1.5 py-0.5 rounded border border-brand/40 bg-brand-soft/40 hover:bg-brand-soft/70 text-brand-fg font-medium inline-flex items-center gap-0.5 disabled:opacity-40"
-                          >
-                            {probingItemId === item.id ? <Loader2 className="w-2.5 h-2.5 animate-spin" /> : <Sparkles className="w-2.5 h-2.5" />}
-                            <span>测活</span>
-                          </button>
-                          {parsed.email && (
-                            <button
-                              type="button"
-                              onClick={() => void onCopyText(parsed.email, '账号邮箱')}
-                              className="px-1.5 py-0.5 rounded border border-line bg-subtle hover:bg-muted-bg text-ink-secondary hover:text-ink"
-                            >
-                              复制邮箱
-                            </button>
-                          )}
-                          {parsed.refreshToken && (
-                            <button
-                              type="button"
-                              onClick={() => void onCopyText(parsed.refreshToken, 'Refresh Token')}
-                              className="px-1.5 py-0.5 rounded border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 text-sky-700 dark:text-sky-300 font-medium"
-                            >
-                              复制 Refresh Token
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => void onCopyText(parsed.compactJson, `${parsed.subLabel} JSON`)}
-                            className="px-1.5 py-0.5 rounded border border-emerald-500/40 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-700 dark:text-emerald-300 font-medium"
-                          >
-                            复制 JSON
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => downloadBlobFile(parsed.fileName, parsed.prettyJson)}
-                            title={`下载 ${parsed.fileName}`}
-                            className="px-1.5 py-0.5 rounded border border-line bg-subtle hover:bg-muted-bg text-ink-secondary hover:text-ink inline-flex items-center gap-0.5"
-                          >
-                            <FileDown className="w-2.5 h-2.5" /> .json
-                          </button>
-                        </div>
-                      </div>
-
-                      {/* Manual status marking + sources */}
-                      <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-ink-muted">
-                        <div className="flex flex-wrap items-center gap-1">
-                          <span>人工标注：</span>
-                          {(
-                            [
-                              ['paid', '有效', 'text-emerald-700 dark:text-emerald-300 border-emerald-500/35 bg-emerald-500/10'],
-                              ['free', '免费', 'text-sky-700 dark:text-sky-300 border-sky-500/35 bg-sky-500/10'],
-                              ['invalid', '失效', 'text-rose-600 dark:text-rose-300 border-rose-500/35 bg-rose-500/10'],
-                              ['unverified', '待测', 'text-ink-secondary border-line bg-subtle'],
-                            ] as const
-                          ).map(([tVal, tLbl, activeCls]) => (
-                            <button
-                              key={tVal}
-                              type="button"
-                              disabled={markingId === item.id}
-                              onClick={() => void handleMarkStatus(item, tVal)}
-                              className={`px-1.5 py-0.2 rounded border transition-colors ${
-                                tierKey === tVal
-                                  ? `${activeCls} font-semibold`
-                                  : 'border-line/70 bg-surface text-ink-muted hover:text-ink'
-                              }`}
-                            >
-                              {tierKey === tVal && <CheckCircle2 className="w-2.5 h-2.5 inline mr-0.5" />}
-                              {tLbl}
-                            </button>
-                          ))}
-                          <span className="ml-2 truncate max-w-[360px]">
-                            来源：{(item.sources || []).map((s) => `${s.node_name} #${s.task_id}`).join(', ')}
-                          </span>
                           {item.ai_tag?.summary && (
-                            <span
-                              className="ml-1 px-1.5 py-0.2 rounded bg-subtle border border-line/70 text-[10px] text-ink-secondary max-w-[260px] truncate"
-                              title={item.ai_tag.summary}
-                            >
+                            <span className="text-ink-secondary truncate max-w-[320px]" title={item.ai_tag.summary}>
                               {item.ai_tag.summary}
                             </span>
                           )}
                         </div>
+                      </div>
 
-                        <div className="flex items-center gap-1">
-                          {vaultMode === 'active' ? (
-                            <>
+                      {/* Right: 3 Focused Controls (测活 / 复制 ▾ / ⋯) */}
+                      <div className="flex items-center gap-1.5 shrink-0 text-[11px]">
+                        {key !== 'other_oauth' && (
+                          <button
+                            type="button"
+                            disabled={probingBatch || probingGroupKey === key || probingItemId === item.id}
+                            onClick={() => void handleProbeAccounts([item], { singleId: item.id })}
+                            title="刷新测活并自动保存新 Token"
+                            className={`px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 ${BTN_SECONDARY}`}
+                          >
+                            {probingItemId === item.id ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <Sparkles className="w-3 h-3 text-brand-fg" />
+                            )}
+                            <span>测活</span>
+                          </button>
+                        )}
+
+                        {/* Split Copy JSON + Dropdown */}
+                        <div className="inline-flex items-center rounded-lg border border-line bg-surface">
+                          <button
+                            type="button"
+                            onClick={() => void onCopyText(parsed.compactJson, `${parsed.subLabel} JSON`)}
+                            className="px-2.5 py-1 hover:bg-subtle text-ink font-medium inline-flex items-center gap-1 rounded-l-lg transition-colors"
+                          >
+                            <Copy className="w-3 h-3 text-ink-muted" />
+                            <span>复制 JSON</span>
+                          </button>
+                          <details
+                            className="relative border-l border-line"
+                            onBlur={(e) => {
+                              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) e.currentTarget.open = false;
+                            }}
+                          >
+                            <summary
+                              aria-label="更多复制选项"
+                              className="cursor-pointer list-none px-1.5 py-1 hover:bg-subtle text-ink-muted hover:text-ink rounded-r-lg inline-flex items-center"
+                            >
+                              <ChevronDown className="w-3 h-3" />
+                            </summary>
+                            <div
+                              className="absolute z-30 right-0 mt-1 w-40 rounded-xl border border-line bg-surface shadow-xl p-1 text-xs text-ink"
+                              onClick={(e) => e.currentTarget.closest('details')?.removeAttribute('open')}
+                            >
+                              {parsed.refreshToken && (
+                                <button
+                                  type="button"
+                                  onClick={() => void onCopyText(parsed.refreshToken, 'Refresh Token')}
+                                  className="flex items-center gap-2 w-full px-2.5 py-1.5 rounded-lg hover:bg-subtle text-left"
+                                >
+                                  <Copy className="w-3 h-3 text-ink-muted" /> 复制 Refresh Token
+                                </button>
+                              )}
+                              {parsed.email && (
+                                <button
+                                  type="button"
+                                  onClick={() => void onCopyText(parsed.email, '账号邮箱')}
+                                  className="flex items-center gap-2 w-full px-2.5 py-1.5 rounded-lg hover:bg-subtle text-left"
+                                >
+                                  <Copy className="w-3 h-3 text-ink-muted" /> 复制邮箱
+                                </button>
+                              )}
                               <button
                                 type="button"
-                                disabled={cleaningInvalid || dismissing}
-                                onClick={() =>
-                                  void onDismissAccounts([item], parsed.displayTitle, {
-                                    skipConfirm: true,
-                                    fromArchived: false,
-                                  })
-                                }
-                                className="px-1.5 py-0.5 rounded border border-line bg-subtle hover:bg-muted-bg text-ink-muted hover:text-ink inline-flex items-center gap-0.5 disabled:opacity-40"
+                                onClick={() => downloadBlobFile(parsed.fileName, parsed.prettyJson)}
+                                className="flex items-center gap-2 w-full px-2.5 py-1.5 rounded-lg hover:bg-subtle text-left"
                               >
-                                <Archive className="w-2.5 h-2.5" /> 归档
+                                <FileDown className="w-3 h-3 text-ink-muted" /> 下载 .json
                               </button>
-                              <button
-                                type="button"
-                                disabled={cleaningInvalid || dismissing}
-                                onClick={() =>
-                                  void onDismissAccounts([item], parsed.displayTitle, {
-                                    purgeOnly: true,
-                                    fromArchived: false,
-                                  })
-                                }
-                                className="px-1.5 py-0.5 rounded border border-line bg-subtle hover:bg-rose-500/10 text-ink-muted hover:text-rose-600 inline-flex items-center gap-0.5 disabled:opacity-40"
-                              >
-                                <Trash2 className="w-2.5 h-2.5" /> 清理
-                              </button>
-                            </>
-                          ) : (
-                            <>
-                              <button
-                                type="button"
-                                onClick={() => void onRestoreAccounts([item], parsed.displayTitle)}
-                                className="px-1.5 py-0.5 rounded border border-line bg-subtle hover:bg-muted-bg text-ink-secondary inline-flex items-center gap-0.5"
-                              >
-                                <RotateCcw className="w-2.5 h-2.5" /> 移回活跃
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  void onDismissAccounts([item], parsed.displayTitle, {
-                                    purgeOnly: true,
-                                    fromArchived: true,
-                                  })
-                                }
-                                className="px-1.5 py-0.5 rounded border border-line bg-subtle hover:bg-rose-500/10 text-ink-muted hover:text-rose-600 inline-flex items-center gap-0.5"
-                              >
-                                <Trash2 className="w-2.5 h-2.5" /> 抹除
-                              </button>
-                            </>
-                          )}
+                            </div>
+                          </details>
                         </div>
+
+                        {/* Overflow: Archive / Clean / Restore */}
+                        <details
+                          className="relative"
+                          onBlur={(e) => {
+                            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) e.currentTarget.open = false;
+                          }}
+                        >
+                          <summary
+                            aria-label="更多账号操作"
+                            className={`cursor-pointer list-none h-7 w-7 inline-flex items-center justify-center rounded-lg ${BTN_SECONDARY}`}
+                          >
+                            <MoreHorizontal className="w-3.5 h-3.5" />
+                          </summary>
+                          <div
+                            className="absolute z-30 right-0 mt-1 w-32 rounded-xl border border-line bg-surface shadow-xl p-1 text-xs text-ink"
+                            onClick={(e) => e.currentTarget.closest('details')?.removeAttribute('open')}
+                          >
+                            {vaultMode === 'active' ? (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={cleaningInvalid || dismissing}
+                                  onClick={() =>
+                                    void onDismissAccounts([item], parsed.displayTitle, {
+                                      skipConfirm: true,
+                                      fromArchived: false,
+                                    })
+                                  }
+                                  className="flex items-center gap-2 w-full px-2.5 py-1.5 rounded-lg hover:bg-subtle text-left disabled:opacity-40"
+                                >
+                                  <Archive className="w-3.5 h-3.5 text-ink-muted" /> 归档
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={cleaningInvalid || dismissing}
+                                  onClick={() =>
+                                    void onDismissAccounts([item], parsed.displayTitle, {
+                                      purgeOnly: true,
+                                      fromArchived: false,
+                                    })
+                                  }
+                                  className="flex items-center gap-2 w-full px-2.5 py-1.5 rounded-lg hover:bg-rose-500/10 text-rose-600 dark:text-rose-400 text-left disabled:opacity-40"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" /> 清理防重
+                                </button>
+                              </>
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => void onRestoreAccounts([item], parsed.displayTitle)}
+                                  className="flex items-center gap-2 w-full px-2.5 py-1.5 rounded-lg hover:bg-subtle text-left"
+                                >
+                                  <RotateCcw className="w-3.5 h-3.5 text-ink-muted" /> 移回活跃
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void onDismissAccounts([item], parsed.displayTitle, {
+                                      purgeOnly: true,
+                                      fromArchived: true,
+                                    })
+                                  }
+                                  className="flex items-center gap-2 w-full px-2.5 py-1.5 rounded-lg hover:bg-rose-500/10 text-rose-600 dark:text-rose-400 text-left"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" /> 抹除
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </details>
                       </div>
                     </div>
                   );

@@ -36,6 +36,8 @@ export interface VertexProjectProbeMemo {
 export interface ProbeBatchContext {
   /** Lowercase hostnames confirmed ENOTFOUND during this batch; subsequent same-batch probes short-circuit with 0 HTTP calls */
   deadDnsHosts: Set<string>;
+  /** Lowercase host:port confirmed ECONNREFUSED on public third-party endpoints during this batch */
+  refusedHosts?: Set<string>;
   /** Per-project Vertex AI SA probe verdict cache for same-batch Probe-1-Infer-N reuse */
   vertexProjectMemos: Map<string, VertexProjectProbeMemo>;
 }
@@ -43,6 +45,7 @@ export interface ProbeBatchContext {
 export function createProbeBatchContext(): ProbeBatchContext {
   return {
     deadDnsHosts: new Set<string>(),
+    refusedHosts: new Set<string>(),
     vertexProjectMemos: new Map<string, VertexProjectProbeMemo>(),
   };
 }
@@ -92,11 +95,20 @@ function isDnsNotFoundError(err: unknown): boolean {
   return /\bENOTFOUND\b/i.test(String(rec.message || ''));
 }
 
+function isConnRefusedError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') {
+    return /\bECONNREFUSED\b/i.test(String(err || ''));
+  }
+  const rec = err as { code?: unknown; cause?: { code?: unknown }; message?: unknown };
+  if (rec.code === 'ECONNREFUSED' || rec.cause?.code === 'ECONNREFUSED') return true;
+  return /\bECONNREFUSED\b/i.test(String(rec.message || ''));
+}
+
 function isModelScopeError(status: number, errTxt: string): boolean {
   if (status === 404) return true;
   if (
     status === 400 &&
-    /model_not_found|does not exist|not a chat model|not supported|deprecated|no longer available|not_found_error/i.test(
+    /model_not_found|invalid model name|does not exist|not a chat model|not supported|deprecated|no longer available|not_found_error/i.test(
       errTxt,
     )
   ) {
@@ -104,10 +116,13 @@ function isModelScopeError(status: number, errTxt: string): boolean {
   }
   if (
     status === 403 &&
-    /(?:(?:do(?:es)?\s+not|don'?t|doesn'?t)\s+have\s+access\s+to|not\s+authorized\s+(?:to\s+use|for)|no\s+access\s+to|permission\s+denied\s+(?:for|on))\s+(?:the\s+|this\s+)?model\b|model[_ ]not[_ ]allowed|\bmodel\b.*(?:not permitted|access denied|not allowed|restricted to tier)/i.test(
+    /(?:(?:do(?:es)?\s+not|don'?t|doesn'?t)\s+have\s+access\s+to|not\s+authorized\s+(?:to\s+use|for)|no\s+access\s+to|permission\s+denied\s+(?:for|on))\s+(?:the\s+|this\s+)?model\b|model[_ ]not[_ ]allowed|\bmodel\b.*(?:not permitted|access denied|not allowed|restricted to tier)|无权使用(?:该)?模型|当前分组无权|令牌无权使用|不支持该模型|模型未开放|未授权.*模型|group.*not allowed.*model/i.test(
       errTxt,
     )
   ) {
+    return true;
+  }
+  if (status === 503 && /model_not_found|no available channel|无可用渠道|没有可用渠道/i.test(errTxt)) {
     return true;
   }
   return false;
@@ -116,7 +131,8 @@ function isModelScopeError(status: number, errTxt: string): boolean {
 function isAccountDisabled403(status: number, errTxt: string): boolean {
   return (
     status === 403 &&
-    /(?:account|organization|org|user|key).*(?:disabled|suspended|deactivated|banned|terminated|revoked)|permission_error.*disabled/i.test(
+    !/unsupported_country|region|territory/i.test(errTxt) &&
+    /(?:account|organization|org|user|key).*(?:disabled|suspended|deactivated|banned|terminated|revoked)|permission_error.*disabled|账号已禁用|用户已被禁用|账户已停用|令牌已禁用|令牌已过期|已被封禁/i.test(
       errTxt,
     )
   );
@@ -141,6 +157,18 @@ function extractSafeLowerHost(rawUrl: string): string | null {
   try {
     const host = new URL((rawUrl || '').trim()).hostname.trim().toLowerCase();
     return host || null;
+  } catch {
+    return null;
+  }
+}
+
+function extractSafeLowerHostPort(rawUrl: string): string | null {
+  try {
+    const u = new URL((rawUrl || '').trim());
+    const host = u.hostname.trim().toLowerCase();
+    if (!host) return null;
+    const port = u.port || (u.protocol === 'https:' ? '443' : '80');
+    return `${host}:${port}`;
   } catch {
     return null;
   }
@@ -528,6 +556,19 @@ function pickTopOpenAiModel(models: string[]): string {
 
 function pickTopDownOpenAiProbeModels(models: string[]): string[] {
   const rank = (name: string): number => {
+    // Dynamic future-version parsing: automatically prioritize newly released gpt-7+, o5+, claude-6+ models
+    const futureGpt = /^gpt-(\d+)(?:\.(\d+))?(?:-(?:astra|sol|luna|terra|pro|chat|turbo))?(?:$|-)/i.exec(name);
+    if (futureGpt && !/(?:mini|nano|audio|realtime|search|image|transcribe|tts|embed)/i.test(name)) {
+      const maj = Number(futureGpt[1]);
+      const min = Number(futureGpt[2] || 0);
+      if (maj >= 7 || (maj === 6 && min >= 4)) {
+        return -1000 - maj * 100 - min * 10;
+      }
+    }
+    const futureO = /^o(\d+)(?:$|-)/i.exec(name);
+    if (futureO && !/(?:mini|nano)/i.test(name) && Number(futureO[1]) >= 5) {
+      return -500 - Number(futureO[1]) * 10;
+    }
     if (/^gpt-6\.3-astra(?:$|-)/i.test(name)) return 0;
     if (/^gpt-6\.2-astra(?:$|-)/i.test(name)) return 1;
     if (/^gpt-6-astra(?:$|-)/i.test(name)) return 2;
@@ -618,10 +659,10 @@ function extractErrorText(body: string): string {
 }
 
 const AUTH_REJECT_TEXT_RE =
-  /invalid_api_key|incorrect api key|account_deactivated|invalid[_\s-]*token|token expired|expired or incorrect|authentication_error|invalid x-api-key|unauthorized|api_key_invalid|api key not valid|认证失败|令牌无效|密钥无效/i;
+  /invalid_api_key|incorrect api key|account_deactivated|invalid[_\s-]*token|token expired|expired or incorrect|authentication_error|invalid x-api-key|unauthorized|api_key_invalid|api key not valid|认证失败|令牌无效|密钥无效|令牌已过期|令牌已禁用|令牌不存在|无效的令牌|无效令牌|密钥已禁用|token[_\s-]*is[_\s-]*(?:disabled|expired)|token[_\s-]*not[_\s-]*found/i;
 
 const QUOTA_EXHAUSTED_TEXT_RE =
-  /insufficient_quota|exceeded your current quota|billing|quota|balance|credit|arrears|overdue|package.?expired|resource.?package|余额不足|已欠费|欠费|请充值|无可用资源包|资源包不足|套餐已到期|套餐过期|额度已用完|额度不足|配额不足|配额已用完|没有可用额度|\b1113\b|\b1309\b/i;
+  /insufficient_quota|insufficient_user_quota|exceeded your current quota|billing|quota|balance|credit|arrears|overdue|package.?expired|resource.?package|余额不足|已欠费|欠费|请充值|无可用资源包|资源包不足|套餐已到期|套餐过期|额度已用完|额度不足|额度耗尽|可用额度不足|余额为0|配额不足|配额已用完|没有可用额度|\b1113\b|\b1309\b/i;
 
 function inspectEmbeddedHttp200Error(body: string): { isError: boolean; code?: number; message: string } {
   const trimmed = (body || '').trim();
@@ -1112,6 +1153,9 @@ async function probeOpenAiCompatible(
   const headers = { Authorization: `Bearer ${secret}` };
   const apiHost = extractSafeLowerHost(apiBase);
   const cacheDns = Boolean(apiHost && !OFFICIAL_MULTI_TENANT_HOSTS.has(apiHost));
+  const isThirdPartyRelay = cacheDns;
+  const apiHostPort = extractSafeLowerHostPort(apiBase);
+  const isPublicThirdParty = Boolean(cacheDns && apiHost && !isPrivateOrLoopbackHost(apiHost));
   if (cacheDns && apiHost && opts.batchContext?.deadDnsHosts.has(apiHost)) {
     return {
       probed: true,
@@ -1119,6 +1163,16 @@ async function probeOpenAiCompatible(
       sub_provider: subProvider,
       base_url: outBaseUrl,
       summary: '实测域名不存在(DNS无效)',
+      probe_mode: mode,
+    };
+  }
+  if (isPublicThirdParty && apiHostPort && opts.batchContext?.refusedHosts?.has(apiHostPort)) {
+    return {
+      probed: true,
+      tier: 'invalid',
+      sub_provider: subProvider,
+      base_url: outBaseUrl,
+      summary: '实测端口拒绝连接(已下线)',
       probe_mode: mode,
     };
   }
@@ -1140,6 +1194,17 @@ async function probeOpenAiCompatible(
         sub_provider: subProvider,
         base_url: outBaseUrl,
         summary: '实测域名不存在(DNS无效)',
+        probe_mode: mode,
+      };
+    }
+    if (isPublicThirdParty && isConnRefusedError(err)) {
+      if (apiHostPort) opts.batchContext?.refusedHosts?.add(apiHostPort);
+      return {
+        probed: true,
+        tier: 'invalid',
+        sub_provider: subProvider,
+        base_url: outBaseUrl,
+        summary: '实测端口拒绝连接(已下线)',
         probe_mode: mode,
       };
     }
@@ -1307,7 +1372,7 @@ async function probeOpenAiCompatible(
   for (let idx = 0; idx < probeCandidates.length; idx++) {
     const probeModel = probeCandidates[idx];
     lastProbeModel = probeModel;
-    const useMaxCompletionTokens = /^(?:o[134]|gpt-[56])/i.test(probeModel);
+    const useMaxCompletionTokens = /^(?:o[1-9]|gpt-(?:[5-9]|[1-9]\d))/i.test(probeModel);
     const payload = buildChatPayload(probeModel, useMaxCompletionTokens);
 
     let chatRes: ProbeHttpResponse;
@@ -1370,11 +1435,11 @@ async function probeOpenAiCompatible(
       const summaryText = isTargetHit
         ? `实测付费可用·顶级${shortenModelName(usedModel)}${countSuffix}`
         : isSteppedDownFromTarget
-          ? `实测常规付费·${shortenModelName(usedModel)}(无${shortenModelName(configuredTargets[0])})`
+          ? `仅低阶可用·${shortenModelName(usedModel)}(无${shortenModelName(configuredTargets[0])})`
           : `实测付费可用·${topModel || shortenModelName(usedModel)}${countSuffix}`;
       return {
         probed: true,
-        tier: 'paid',
+        tier: isSteppedDownFromTarget ? 'free' : 'paid',
         sub_provider: subProvider,
         base_url: outBaseUrl,
         summary: summaryText.slice(0, 44),
@@ -1448,7 +1513,8 @@ async function probeOpenAiCompatible(
     if (
       chatRes.status === 402 ||
       (chatRes.status === 429 && isQuotaOrBalanceExhausted) ||
-      (chatRes.status === 400 && isQuotaOrBalanceExhausted)
+      (chatRes.status === 400 && isQuotaOrBalanceExhausted) ||
+      (chatRes.status === 403 && isQuotaOrBalanceExhausted)
     ) {
       const isExpiredPkg = /套餐已到期|套餐过期|package.?expired|\b1309\b/i.test(chatErr);
       return {
@@ -1506,6 +1572,73 @@ async function probeOpenAiCompatible(
     }
     if (isModelScopeError(chatRes.status, chatErr) && idx + 1 < probeCandidates.length) {
       continue;
+    }
+
+    if (isThirdPartyRelay) {
+      if (chatRes.status === 405) {
+        return {
+          probed: true,
+          tier: 'invalid',
+          sub_provider: subProvider,
+          base_url: outBaseUrl,
+          summary: '实测405非标准对话接口',
+          probe_mode: 'deep',
+          http_status: 405,
+        };
+      }
+      if (chatRes.status === 503 && /model_not_found|no available channel|无可用渠道|没有可用渠道/i.test(chatErr)) {
+        return {
+          probed: true,
+          tier: 'invalid',
+          sub_provider: subProvider,
+          base_url: outBaseUrl,
+          summary: '实测503无可用渠道',
+          probe_mode: 'deep',
+          http_status: 503,
+        };
+      }
+      if (chatRes.status === 404 && modelsRes.status === 200 && /\bnot found\b/i.test(chatErr) && !/model/i.test(chatErr)) {
+        return {
+          probed: true,
+          tier: 'invalid',
+          sub_provider: subProvider,
+          base_url: outBaseUrl,
+          summary: '实测404无对话接口',
+          probe_mode: 'deep',
+          http_status: 404,
+        };
+      }
+      if (chatRes.status === 403) {
+        const isGeoOrWaf =
+          /unsupported_country|region|territory/i.test(chatErr) ||
+          /<!doctype\s+html|<html\b|just a moment|attention required|cloudflare|cf-ray/i.test(chatRes.body);
+        if (!isGeoOrWaf) {
+          if (isModelScopeError(403, chatErr)) {
+            return {
+              probed: true,
+              tier: 'free',
+              sub_provider: subProvider,
+              base_url: outBaseUrl,
+              summary: '实测403无可用模型权限',
+              probe_mode: 'deep',
+              http_status: 403,
+              ...(sampleModels.length > 0 ? { models_sample: sampleModels } : {}),
+              ...effectiveLimits,
+            };
+          }
+          return {
+            probed: true,
+            tier: 'free',
+            sub_provider: subProvider,
+            base_url: outBaseUrl,
+            summary: `实测403对话受限(${topModel || shortenModelName(lastProbeModel) || 'ok'})`.slice(0, 36),
+            probe_mode: 'deep',
+            http_status: 403,
+            ...(sampleModels.length > 0 ? { models_sample: sampleModels } : {}),
+            ...effectiveLimits,
+          };
+        }
+      }
     }
 
     if (modelsRes.status === 200) {
@@ -1581,6 +1714,8 @@ async function probeAnthropic(
       };
   const apiHost = extractSafeLowerHost(apiBase);
   const cacheDns = Boolean(apiHost && !OFFICIAL_MULTI_TENANT_HOSTS.has(apiHost));
+  const apiHostPort = extractSafeLowerHostPort(apiBase);
+  const isPublicThirdParty = Boolean(!isOfficial && cacheDns && apiHost && !isPrivateOrLoopbackHost(apiHost));
   if (cacheDns && apiHost && opts.batchContext?.deadDnsHosts.has(apiHost)) {
     return {
       probed: true,
@@ -1588,6 +1723,16 @@ async function probeAnthropic(
       sub_provider: subProvider,
       base_url: outBaseUrl,
       summary: '实测域名不存在(DNS无效)',
+      probe_mode: mode,
+    };
+  }
+  if (isPublicThirdParty && apiHostPort && opts.batchContext?.refusedHosts?.has(apiHostPort)) {
+    return {
+      probed: true,
+      tier: 'invalid',
+      sub_provider: subProvider,
+      base_url: outBaseUrl,
+      summary: '实测端口拒绝连接(已下线)',
       probe_mode: mode,
     };
   }
@@ -1648,11 +1793,24 @@ async function probeAnthropic(
         probe_mode: mode,
       };
     }
+    if (isPublicThirdParty && isConnRefusedError(err)) {
+      if (apiHostPort) opts.batchContext?.refusedHosts?.add(apiHostPort);
+      return {
+        probed: true,
+        tier: 'invalid',
+        sub_provider: subProvider,
+        base_url: outBaseUrl,
+        summary: '实测端口拒绝连接(已下线)',
+        probe_mode: mode,
+      };
+    }
     return { probed: false, tier: 'unverified', sub_provider: subProvider, base_url: outBaseUrl, summary: '', probe_mode: mode };
   }
 
   const mErr = extractErrorText(modelsRes.body).toLowerCase();
   const mEmb = modelsRes.status === 200 ? inspectEmbeddedHttp200Error(modelsRes.body) : { isError: false, message: '' };
+  const antOrgDisabledRe =
+    /organization has been disabled|organization_on_hold|account has been disabled|account.*suspended|api key.*disabled|banned/i;
   if (
     modelsRes.status === 401 ||
     (mEmb.isError && (mEmb.code === 401 || AUTH_REJECT_TEXT_RE.test(mEmb.message))) ||
@@ -1672,15 +1830,22 @@ async function probeAnthropic(
     modelsRes.status === 403 &&
     /missing|scope|models:read/i.test(mErr) &&
     !/disabled|suspended|oauth_not_allowed/i.test(mErr);
-  if (modelsRes.status === 403 && !isAntMissingScope && /permission_error|disabled|suspended|oauth_not_allowed/i.test(mErr)) {
+  if (
+    (modelsRes.status === 400 || modelsRes.status === 403) &&
+    !isAntMissingScope &&
+    (antOrgDisabledRe.test(mErr) ||
+      (modelsRes.status === 403 && /permission_error|disabled|suspended|oauth_not_allowed/i.test(mErr)))
+  ) {
     return {
       probed: true,
       tier: 'invalid',
       sub_provider: subProvider,
       base_url: outBaseUrl,
-      summary: /oauth_not_allowed/i.test(mErr) ? '实测403 OAuth组织禁用' : '实测403组织/Key已禁用',
+      summary: /oauth_not_allowed/i.test(mErr)
+        ? `实测${modelsRes.status} OAuth组织禁用`
+        : `实测${modelsRes.status} 组织/Key已停用`,
       probe_mode: mode,
-      http_status: 403,
+      http_status: modelsRes.status,
     };
   }
 
@@ -1721,6 +1886,17 @@ async function probeAnthropic(
   }
 
   const antRank = (name: string): number => {
+    // Dynamic future-version parsing: automatically prioritize newly released claude-*-6+ generations
+    const futureAnt = /^claude-(fable|opus|sonnet|haiku)-(\d+)(?:[.-](\d+))?/i.exec(name);
+    if (futureAnt) {
+      const fam = futureAnt[1].toLowerCase();
+      const maj = Number(futureAnt[2]);
+      const min = Number(futureAnt[3] || 0);
+      if (maj >= 6) {
+        const famOffset = fam === 'fable' ? 0 : fam === 'opus' ? 1 : fam === 'sonnet' ? 2 : 5;
+        return -1000 - maj * 100 - min * 10 + famOffset;
+      }
+    }
     if (/^claude-fable-5-2/i.test(name)) return 0;
     if (/^claude-opus-5-5/i.test(name)) return 1;
     if (/^claude-fable-5-1/i.test(name)) return 2;
@@ -1813,11 +1989,11 @@ async function probeAnthropic(
         const summaryText = isTargetHit
           ? `实测付费可用·顶级${shortenModelName(probeModel)}`
           : isSteppedDown
-            ? `实测常规付费·${shortenModelName(probeModel)}(无${shortenModelName(configuredTargets[0])})`
+            ? `仅低阶可用·${shortenModelName(probeModel)}(无${shortenModelName(configuredTargets[0])})`
             : `实测付费可用·${topModel || shortenModelName(probeModel)}`;
         return {
           probed: true,
-          tier: 'paid',
+          tier: isSteppedDown ? 'free' : 'paid',
           sub_provider: subProvider,
           base_url: outBaseUrl,
           summary: summaryText.slice(0, 44),
@@ -1874,6 +2050,22 @@ async function probeAnthropic(
       };
     }
     if (
+      (msgRes.status === 400 || msgRes.status === 403) &&
+      (antOrgDisabledRe.test(errTxt) || /oauth_not_allowed/i.test(errTxt))
+    ) {
+      return {
+        probed: true,
+        tier: 'invalid',
+        sub_provider: subProvider,
+        base_url: outBaseUrl,
+        summary: /oauth_not_allowed/i.test(errTxt)
+          ? `实测${msgRes.status} OAuth组织禁用`
+          : `实测${msgRes.status} 组织/Key已停用`,
+        probe_mode: 'deep',
+        http_status: msgRes.status,
+      };
+    }
+    if (
       /credit balance is too low|insufficient|billing|upgrade|purchase credits/i.test(errTxt) ||
       QUOTA_EXHAUSTED_TEXT_RE.test(errTxt) ||
       msgRes.status === 402
@@ -1913,9 +2105,9 @@ async function probeAnthropic(
         tier: 'invalid',
         sub_provider: subProvider,
         base_url: outBaseUrl,
-        summary: /oauth_not_allowed/i.test(errTxt) ? '实测403 OAuth组织禁用' : '实测403权限受限/禁用',
+        summary: '实测403权限受限/禁用',
         probe_mode: 'deep',
-        http_status: 403,
+        http_status: msgRes.status,
       };
     }
     break;
@@ -1937,7 +2129,7 @@ async function probeAnthropic(
 
 async function probeOpenRouter(
   secret: string,
-  opts: { zeroCostOnly: boolean; timeoutMs: number; httpRequest: ProbeHttpRequestFn },
+  opts: { zeroCostOnly: boolean; timeoutMs: number; httpRequest: ProbeHttpRequestFn; targetModels?: string[] },
 ): Promise<CredentialProbeResult> {
   const mode: 'deep' | 'zero_cost' = opts.zeroCostOnly ? 'zero_cost' : 'deep';
   let res: ProbeHttpResponse;
@@ -2087,6 +2279,79 @@ async function probeOpenRouter(
       ? `实测付费可用(余$${acctRem.toFixed(2)}${pace ? `·${pace}` : ''})`
       : `实测付费·无上限(${pace || `累$${usage.toFixed(2)}`})`;
 
+  const configuredOrTargets = Array.from(
+    new Set((opts.targetModels || []).map((m) => String(m || '').trim()).filter(Boolean)),
+  ).slice(0, 6);
+  if (!opts.zeroCostOnly && configuredOrTargets.length > 0) {
+    let sawHttpError = false;
+    let lastErrStatus = 0;
+    let saw401 = false;
+    for (const targetModel of configuredOrTargets) {
+      try {
+        const chatRes = await opts.httpRequest({
+          url: 'https://openrouter.ai/api/v1/chat/completions',
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${secret}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            model: targetModel,
+            messages: [{ role: 'user', content: pickMinimalProbePrompt() }],
+            max_tokens: 4,
+          }),
+          timeoutMs: Math.min(opts.timeoutMs, 10_000),
+        });
+        if (chatRes.status === 200) {
+          const emb = inspectEmbeddedHttp200Error(chatRes.body);
+          if (!emb.isError && isValidOpenAiChatBody(chatRes.body)) {
+            return {
+              probed: true,
+              tier: 'paid',
+              sub_provider: 'OpenRouter',
+              base_url: '',
+              summary: `${paidSummary}·${shortenModelName(targetModel)}`.slice(0, 56),
+              probe_mode: mode,
+              http_status: 200,
+              models_sample: [targetModel],
+            };
+          }
+          sawHttpError = true;
+          lastErrStatus = emb.code || 400;
+          continue;
+        }
+        if (chatRes.status === 401) {
+          saw401 = true;
+          return {
+            probed: true,
+            tier: 'invalid',
+            sub_provider: 'OpenRouter',
+            base_url: '',
+            summary: `实测401 Key不可调用`,
+            probe_mode: mode,
+            http_status: 401,
+          };
+        }
+        // 402/403/404/400/429 on one flagship target: keep trying other configured flagship targets
+        sawHttpError = true;
+        lastErrStatus = chatRes.status;
+      } catch {
+        // Non-fatal network error: continue trying other configured targets
+      }
+    }
+    if (sawHttpError && !saw401) {
+      return {
+        probed: true,
+        tier: 'free',
+        sub_provider: 'OpenRouter',
+        base_url: '',
+        summary: `仅低阶/受限(${lastErrStatus}·无目标顶级模型)`.slice(0, 52),
+        probe_mode: mode,
+        http_status: lastErrStatus || 402,
+      };
+    }
+  }
+
   return {
     probed: true,
     tier: 'paid',
@@ -2155,18 +2420,39 @@ async function probeGemini(
 
   const models = extractModelsList(modelsRes.body);
   const modelsLimits = extractRateLimitsFromHeaders(modelsRes.headers);
-  const primaryTarget = (opts.targetModels?.[0] || '').trim() || 'gemini-4-neon';
+  const isGeminiFreeTier4h = (name: string): boolean =>
+    /^gemini-4(?:\.\d+)?-(?:hydrogen|h)(?:$|[-.])/i.test(name.trim());
+  const isGeminiPaidSeries4Plus = (name: string): boolean => {
+    const clean = name.trim();
+    if (!/^gemini-(?:[4-9]|\d{2,})(?:[-.]|$)/i.test(clean)) return false;
+    if (isGeminiFreeTier4h(clean)) return false;
+    if (/embedding|imagen|veo|aqa|tts|audio|image|transcribe|computer-use/i.test(clean)) return false;
+    return true;
+  };
+  const configuredGemTargets = (opts.targetModels || [])
+    .map((m) => String(m || '').trim())
+    .filter((m) => Boolean(m) && !isGeminiFreeTier4h(m));
+  const primaryTarget = configuredGemTargets[0] || 'gemini-4-neon';
   const primaryLower = primaryTarget.toLowerCase();
   const isDefaultNeon = primaryLower === 'gemini-4-neon';
   const primaryShort = isDefaultNeon ? '4-neon' : shortenModelName(primaryTarget);
+  const listedPaidSeries4 = models.filter((m) => isGeminiPaidSeries4Plus(m));
+  const stage1Targets = Array.from(
+    new Set([
+      ...(configuredGemTargets.length > 0 ? configuredGemTargets : ['gemini-4-neon']),
+      ...listedPaidSeries4,
+    ]),
+  ).slice(0, 3);
   const hasNeonListed = models.some(
-    (m) => m.toLowerCase() === primaryLower || m.toLowerCase().includes(primaryLower),
+    (m) =>
+      stage1Targets.some((t) => m.toLowerCase() === t.toLowerCase() || m.toLowerCase().includes(t.toLowerCase())) ||
+      isGeminiPaidSeries4Plus(m),
   );
   const sampleModels = rankModelsForSample(models, 16);
   const topModel = shortenModelName(
     models.find((m) => m.toLowerCase().includes(primaryLower)) ||
       models.find((m) => /gemini-4-neon/i.test(m)) ||
-      models.find((m) => /gemini-4-/i.test(m)) ||
+      listedPaidSeries4[0] ||
       models.find((m) => /gemini-3/i.test(m)) ||
       models.find((m) => /gemini-2\.5-pro/i.test(m)) ||
       models.find((m) => /gemini-2\.5-flash/i.test(m)) ||
@@ -2194,55 +2480,68 @@ async function probeGemini(
     };
   }
 
-  // Stage 1 (Top-Down Early-Exit): probe flagship target (default gemini-4-neon) first when listed, empty list, or custom target.
-  const shouldProbePrimary = hasNeonListed || models.length === 0 || (!isDefaultNeon && Boolean(opts.targetModels?.length));
+  // Stage 1 (Top-Down Early-Exit): probe flagship Gemini 4+ paid models (excluding free-tier 4h/hydrogen).
+  const shouldProbePrimary =
+    hasNeonListed || models.length === 0 || (!isDefaultNeon && configuredGemTargets.length > 0);
   let neonState: 'big' | 'small' | 'rate_limited' | 'unknown' = shouldProbePrimary ? 'unknown' : 'small';
   let neonLimits: { rate_limit_tpm?: number; rate_limit_rpm?: number } = {};
   if (shouldProbePrimary) {
-    try {
-      const neonRes = await opts.httpRequest({
-        url: `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(primaryTarget)}:generateContent?key=${encodeURIComponent(secret)}`,
-        method: 'POST',
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: pickMinimalProbePrompt() }] }],
-          generationConfig: { maxOutputTokens: 8 },
-        }),
-        timeoutMs: opts.timeoutMs,
-      });
-      neonLimits = extractRateLimitsFromHeaders(neonRes.headers);
-      const nErr = extractErrorText(neonRes.body).toLowerCase();
-      if (neonRes.status === 200 && isValidGeminiGenerateBody(neonRes.body)) {
-        const finalSamples = rankModelsForSample([primaryTarget, ...models], 16);
-        return {
-          probed: true,
-          tier: 'paid',
-          sub_provider: 'Gemini',
-          base_url: '',
-          summary: `实测Gemini大额可用·支持${primaryShort}`.slice(0, 44),
-          probe_mode: 'deep',
-          http_status: 200,
-          ...(finalSamples.length > 0 ? { models_sample: finalSamples } : {}),
-          ...mergeRateLimits(neonLimits, modelsLimits),
-        };
+    for (const candidateModel of stage1Targets) {
+      if (
+        models.length > 0 &&
+        candidateModel.toLowerCase() !== primaryLower &&
+        !models.some((m) => m.toLowerCase() === candidateModel.toLowerCase()) &&
+        !configuredGemTargets.some((t) => t.toLowerCase() === candidateModel.toLowerCase())
+      ) {
+        continue;
       }
-      if (neonRes.status === 401 || ((neonRes.status === 400 || neonRes.status === 403) && /api_key_invalid|expired/i.test(nErr))) {
-        return {
-          probed: true,
-          tier: 'invalid',
-          sub_provider: 'Gemini',
-          base_url: '',
-          summary: '实测Key无效/已失效',
-          probe_mode: 'deep',
-          http_status: neonRes.status,
-        };
+      try {
+        const neonRes = await opts.httpRequest({
+          url: `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(candidateModel)}:generateContent?key=${encodeURIComponent(secret)}`,
+          method: 'POST',
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: pickMinimalProbePrompt() }] }],
+            generationConfig: { maxOutputTokens: 8 },
+          }),
+          timeoutMs: opts.timeoutMs,
+        });
+        neonLimits = mergeRateLimits(extractRateLimitsFromHeaders(neonRes.headers), neonLimits);
+        const nErr = extractErrorText(neonRes.body).toLowerCase();
+        if (neonRes.status === 200 && isValidGeminiGenerateBody(neonRes.body)) {
+          const hitShort =
+            candidateModel.toLowerCase() === 'gemini-4-neon' ? '4-neon' : shortenModelName(candidateModel);
+          const finalSamples = rankModelsForSample([candidateModel, ...models], 16);
+          return {
+            probed: true,
+            tier: 'paid',
+            sub_provider: 'Gemini',
+            base_url: '',
+            summary: `实测Gemini大额可用·支持${hitShort}`.slice(0, 44),
+            probe_mode: 'deep',
+            http_status: 200,
+            ...(finalSamples.length > 0 ? { models_sample: finalSamples } : {}),
+            ...mergeRateLimits(neonLimits, modelsLimits),
+          };
+        }
+        if (neonRes.status === 401 || ((neonRes.status === 400 || neonRes.status === 403) && /api_key_invalid|expired/i.test(nErr))) {
+          return {
+            probed: true,
+            tier: 'invalid',
+            sub_provider: 'Gemini',
+            base_url: '',
+            summary: '实测Key无效/已失效',
+            probe_mode: 'deep',
+            http_status: neonRes.status,
+          };
+        }
+        if (neonRes.status === 429) {
+          neonState = /limit:\s*0|quota|free|exceeded|resource_exhausted/i.test(nErr) ? 'small' : 'rate_limited';
+        } else if (neonRes.status === 404 || neonRes.status === 403 || neonRes.status === 400) {
+          neonState = 'small';
+        }
+      } catch {
+        if (neonState === 'unknown') neonState = 'unknown';
       }
-      if (neonRes.status === 429) {
-        neonState = /limit:\s*0|quota|free|exceeded|resource_exhausted/i.test(nErr) ? 'small' : 'rate_limited';
-      } else if (neonRes.status === 404 || neonRes.status === 403 || neonRes.status === 400) {
-        neonState = 'small';
-      }
-    } catch {
-      neonState = 'unknown';
     }
   }
 
@@ -2325,13 +2624,13 @@ async function probeGemini(
         neonState === 'small' ? models.filter((m) => m.toLowerCase() !== primaryLower) : models;
       const finalSamples = rankModelsForSample(cleanedModels, 16);
       const shortUsed = shortenModelName(probeModel);
-      const summaryText =
-        neonState === 'rate_limited'
-          ? `实测Gemini可用(${primaryShort}限流)·${shortUsed}`
-          : `实测Gemini小额可用(无${primaryShort})·${shortUsed}`;
+      const isPaidRateLimited = neonState === 'rate_limited';
+      const summaryText = isPaidRateLimited
+        ? `实测Gemini可用(${primaryShort}限流)·${shortUsed}`
+        : `仅免费/低阶可用(无${primaryShort})·${shortUsed}`;
       return {
         probed: true,
-        tier: 'paid',
+        tier: isPaidRateLimited ? 'paid' : 'free',
         sub_provider: 'Gemini',
         base_url: '',
         summary: summaryText.slice(0, 44),
@@ -2357,12 +2656,16 @@ async function probeGemini(
     if (genRes.status === 429 || /resource_exhausted|quota/i.test(gErr)) {
       const isQuotaDepleted = /resource_exhausted|quota|limit:\s*0|free_tier|billing|insufficient/i.test(gErr);
       if (genRes.status === 429 && !isQuotaDepleted) {
+        const isPaidRateLimited = neonState === 'rate_limited';
         return {
           probed: true,
-          tier: 'paid',
+          tier: isPaidRateLimited ? 'paid' : 'free',
           sub_provider: 'Gemini',
           base_url: '',
-          summary: `实测Gemini可用(限流429·${shortenModelName(probeModel)})`.slice(0, 36),
+          summary: (isPaidRateLimited
+            ? `实测Gemini可用(限流429·${shortenModelName(probeModel)})`
+            : `仅低阶限流429(无${primaryShort}·${shortenModelName(probeModel)})`
+          ).slice(0, 44),
           probe_mode: 'deep',
           http_status: 429,
           ...(sampleModels.length > 0 ? { models_sample: sampleModels } : {}),
@@ -2627,6 +2930,28 @@ async function probeAzureOpenAi(
     return null;
   };
 
+  const configuredAzOai = (opts.targetModelsOpenAi || []).map((m) => m.trim()).filter(Boolean);
+  const configuredAzClaude = (opts.targetModelsClaude || []).map((m) => m.trim()).filter(Boolean);
+  const matchesTargetModelList = (
+    targets: string[],
+    ...candidates: Array<string | undefined>
+  ): boolean => {
+    if (targets.length === 0) return true;
+    const loweredTargets = targets.map((t) => t.toLowerCase());
+    for (const raw of candidates) {
+      const c = String(raw || '').trim().toLowerCase();
+      if (!c) continue;
+      const pieces = c.includes('→') ? c.split('→').map((p) => p.trim()) : [c];
+      for (const p of pieces) {
+        if (!p) continue;
+        if (loweredTargets.some((t) => p === t || p.startsWith(`${t}-`) || p.startsWith(`${t}:`))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
   const evaluateChatResponse = (
     res: ProbeHttpResponse,
     authLabel: string,
@@ -2643,6 +2968,7 @@ async function probeAzureOpenAi(
     let shortM = shortenModelName(modelName);
     const errTxt = extractErrorText(res.body).toLowerCase();
     const subProv = extra?.subProvider || 'Azure OpenAI';
+    const activeTargets = subProv === 'Azure Claude' ? configuredAzClaude : configuredAzOai;
     const outUrl = extra?.outBaseUrl || cleanRes;
     const limits = mergeRateLimits(extractRateLimitsFromHeaders(res.headers), extra?.fallbackLimits);
     let sample = extra?.modelsSample && extra.modelsSample.length > 0 ? extra.modelsSample : undefined;
@@ -2661,12 +2987,17 @@ async function probeAzureOpenAi(
         }
         shortM = mappedLabel;
       }
+      const targetHit = matchesTargetModelList(activeTargets, modelName, returnedModel, shortM, extra?.depId);
+      const isSteppedDown = activeTargets.length > 0 && !targetHit;
       return {
         probed: true,
-        tier: 'paid',
+        tier: isSteppedDown ? 'free' : 'paid',
         sub_provider: subProv,
         base_url: outUrl,
-        summary: `实测${subProv === 'Azure Claude' ? 'Azure Claude' : 'Azure'}付费可用·${shortM}(${authLabel})`.slice(0, 36),
+        summary: (isSteppedDown
+          ? `仅低阶可用·${shortM}(无${shortenModelName(activeTargets[0])})`
+          : `实测${subProv === 'Azure Claude' ? 'Azure Claude' : 'Azure'}付费可用·${shortM}(${authLabel})`
+        ).slice(0, 44),
         probe_mode: mode,
         http_status: 200,
         ...(sample ? { models_sample: sample } : {}),
@@ -2698,12 +3029,17 @@ async function probeAzureOpenAi(
       };
     }
     if (res.status === 429) {
+      const targetHit = matchesTargetModelList(activeTargets, modelName, shortM, extra?.depId);
+      const isSteppedDown = activeTargets.length > 0 && !targetHit;
       return {
         probed: true,
-        tier: 'paid',
+        tier: isSteppedDown ? 'free' : 'paid',
         sub_provider: subProv,
         base_url: outUrl,
-        summary: `实测Azure可用(限流429·${shortM})`.slice(0, 36),
+        summary: (isSteppedDown
+          ? `仅低阶可用(限流429·${shortM}·无目标模型)`
+          : `实测Azure可用(限流429·${shortM})`
+        ).slice(0, 44),
         probe_mode: mode,
         http_status: 429,
         ...(sample ? { models_sample: sample } : {}),
@@ -2711,12 +3047,17 @@ async function probeAzureOpenAi(
       };
     }
     if (res.status === 400 && /max_tokens or model output limit was reached/i.test(errTxt)) {
+      const targetHit = matchesTargetModelList(activeTargets, modelName, shortM, extra?.depId);
+      const isSteppedDown = activeTargets.length > 0 && !targetHit;
       return {
         probed: true,
-        tier: 'paid',
+        tier: isSteppedDown ? 'free' : 'paid',
         sub_provider: subProv,
         base_url: outUrl,
-        summary: `实测${subProv === 'Azure Claude' ? 'Azure Claude' : 'Azure'}付费可用·${shortM}(${authLabel})`.slice(0, 36),
+        summary: (isSteppedDown
+          ? `仅低阶可用·${shortM}(无${shortenModelName(activeTargets[0])})`
+          : `实测${subProv === 'Azure Claude' ? 'Azure Claude' : 'Azure'}付费可用·${shortM}(${authLabel})`
+        ).slice(0, 44),
         probe_mode: mode,
         http_status: 200,
         ...(sample ? { models_sample: sample } : {}),
@@ -2786,17 +3127,16 @@ async function probeAzureOpenAi(
   const probeAzureClaudeAtOrigin = async (targetOrigin: string): Promise<CredentialProbeResult | null> => {
     const claudeUrl = `${targetOrigin}/anthropic/v1/messages`;
     const claudeModels = contextModels.filter((m) => /claude/i.test(m));
-    const configuredAzClaude = (opts.targetModelsClaude || []).map((m) => m.trim()).filter(Boolean);
     const claudeProbeModels = Array.from(
       new Set([
-        ...claudeModels,
         ...configuredAzClaude,
+        ...claudeModels,
         'claude-sonnet-4-6',
         'claude-sonnet-4-5',
         'claude-opus-4-6',
         'claude-opus-4-5',
       ]),
-    ).slice(0, 4);
+    ).slice(0, Math.max(4, configuredAzClaude.length + 2));
     if (opts.zeroCostOnly) {
       return {
         probed: false,
@@ -2910,7 +3250,6 @@ async function probeAzureOpenAi(
         },
       };
     }
-    const configuredAzOai = (opts.targetModelsOpenAi || []).map((m) => m.trim()).filter(Boolean);
     const configuredAzOaiLower = configuredAzOai.map((m) => m.toLowerCase());
     const discoveredModels = (modelsTry?.res.status === 200 ? extractModelsList(modelsTry.res.body) : [])
       .filter((m) => !/embed|ada-002|whisper|dall-e|image|sora|tts|audio|moderation|rerank|realtime/i.test(m))
@@ -2951,9 +3290,12 @@ async function probeAzureOpenAi(
         },
       };
     }
+    const prioritizedV1Models = Array.from(
+      new Set([...configuredAzOai, ...mergedModels]),
+    );
     const chatCandidates =
-      mergedModels.length > 0
-        ? mergedModels.slice(0, 4)
+      prioritizedV1Models.length > 0
+        ? prioritizedV1Models.slice(0, Math.max(4, configuredAzOai.length + 2))
         : pickTopDownOpenAiProbeModels(discoveredModels);
     if (!opts.zeroCostOnly) {
       for (const probeModel of chatCandidates) {
@@ -2983,15 +3325,21 @@ async function probeAzureOpenAi(
           if (respTry.res.status === 200) {
             const rj = tryParseJson(respTry.res.body);
             if (rj && (rj.output !== undefined || rj.output_text !== undefined || typeof rj.id === 'string')) {
+              const respReturnedModel = typeof rj.model === 'string' ? rj.model.trim() : '';
+              const respTargetHit = matchesTargetModelList(configuredAzOai, respModel, respReturnedModel);
+              const respSteppedDown = configuredAzOai.length > 0 && !respTargetHit;
               return {
                 both401: false,
                 discoveredModels,
                 verdict: {
                   probed: true,
-                  tier: 'paid',
+                  tier: respSteppedDown ? 'free' : 'paid',
                   sub_provider: 'Azure OpenAI',
                   base_url: reportedBaseUrl,
-                  summary: `实测Azure付费可用·${shortenModelName(respModel)}(${respTry.authLabel})`.slice(0, 36),
+                  summary: (respSteppedDown
+                    ? `仅低阶可用·${shortenModelName(respModel)}(无${shortenModelName(configuredAzOai[0])})`
+                    : `实测Azure付费可用·${shortenModelName(respModel)}(${respTry.authLabel})`
+                  ).slice(0, 44),
                   probe_mode: mode,
                   http_status: 200,
                   models_sample: sampleModels.length > 0 ? sampleModels : [respModel],
@@ -3123,8 +3471,21 @@ async function probeAzureOpenAi(
       const depLabels = sortedDeps.map((d) => d.label).slice(0, 16);
       enriched = { ...enriched, models_sample: depLabels };
       const matchedProbed = sortedDeps.find((d) => d.id.toLowerCase() === probedDep.toLowerCase());
-      if (enriched.tier === 'paid' && !opts.zeroCostOnly) {
-        const topChatDep = sortedDeps.find((d) => !isNonChatAzureModel(d.model) && !isNonChatAzureModel(d.id));
+      if ((enriched.tier === 'paid' || enriched.tier === 'free') && !opts.zeroCostOnly) {
+        const targetChatDep =
+          configuredAzOai.length > 0
+            ? sortedDeps.find(
+                (d) =>
+                  !isNonChatAzureModel(d.model) &&
+                  !isNonChatAzureModel(d.id) &&
+                  matchesTargetModelList(configuredAzOai, d.id, d.model, d.label),
+              )
+            : undefined;
+        const topChatDep =
+          targetChatDep ||
+          (enriched.tier === 'paid'
+            ? sortedDeps.find((d) => !isNonChatAzureModel(d.model) && !isNonChatAzureModel(d.id))
+            : undefined);
         if (topChatDep && topChatDep.id.toLowerCase() !== probedDep.toLowerCase()) {
           try {
             const topUrl = `${origin}/openai/deployments/${encodeURIComponent(topChatDep.id)}/chat/completions?api-version=${encodeURIComponent(candidateVersions[0] || '2024-12-01-preview')}`;
@@ -3157,8 +3518,11 @@ async function probeAzureOpenAi(
     return await maybeResolveCognitiveAlias(enriched);
   };
 
-  if (!opts.zeroCostOnly && (contextModels.length > 0 || v1DiscoveredModels.length > 0)) {
-    const preCandidates = Array.from(new Set([...contextModels, ...v1DiscoveredModels])).slice(0, 3);
+  if (!opts.zeroCostOnly && (configuredAzOai.length > 0 || contextModels.length > 0 || v1DiscoveredModels.length > 0)) {
+    const preCandidates = Array.from(new Set([...configuredAzOai, ...contextModels, ...v1DiscoveredModels])).slice(
+      0,
+      Math.max(3, configuredAzOai.length + 2),
+    );
     for (const dep of preCandidates) {
       for (const ver of candidateVersions.slice(0, 3)) {
         const chatUrl = `${origin}/openai/deployments/${encodeURIComponent(dep)}/chat/completions?api-version=${encodeURIComponent(ver)}`;
@@ -3233,13 +3597,27 @@ async function probeAzureOpenAi(
       discoveredChatIds.length > 0 ? discoveredChatIds : discoveredDeps.map((d) => d.id);
 
     if (!opts.zeroCostOnly) {
-      const triedCtx = new Set([...contextModels, ...v1DiscoveredModels].slice(0, 3).map((d) => d.toLowerCase()));
-      const azTargets = (opts.targetModelsOpenAi || []).map((m) => m.trim()).filter(Boolean);
+      const triedCtx = new Set(
+        [...configuredAzOai, ...contextModels, ...v1DiscoveredModels]
+          .slice(0, Math.max(3, configuredAzOai.length + 2))
+          .map((d) => d.toLowerCase()),
+      );
+      const targetMatchedDiscoveredIds =
+        configuredAzOai.length > 0
+          ? discoveredDeps
+              .filter(
+                (d) =>
+                  !isNonChatAzureModel(d.model) &&
+                  !isNonChatAzureModel(d.id) &&
+                  matchesTargetModelList(configuredAzOai, d.id, d.model, d.label),
+              )
+              .map((d) => d.id)
+          : [];
       const fallbackPool =
         discoveredIds.length > 0
-          ? Array.from(new Set([...discoveredIds, ...azTargets.slice(0, 2), 'gpt-4o', 'gpt-4.1', 'gpt-5']))
-          : Array.from(new Set([...azTargets.slice(0, 2), 'gpt-4o', 'gpt-4.1', 'gpt-5']));
-      const fallbackLimit = discoveredIds.length > 0 || azTargets.length > 0 ? 5 : 3;
+          ? Array.from(new Set([...targetMatchedDiscoveredIds, ...configuredAzOai, ...discoveredIds, 'gpt-4o', 'gpt-4.1', 'gpt-5']))
+          : Array.from(new Set([...configuredAzOai, 'gpt-4o', 'gpt-4.1', 'gpt-5']));
+      const fallbackLimit = Math.max(5, configuredAzOai.length + 2);
       const fallbackDeps = fallbackPool.filter((d) => d && !triedCtx.has(d.toLowerCase())).slice(0, fallbackLimit);
       for (const dep of fallbackDeps) {
         const chatUrl = `${origin}/openai/deployments/${encodeURIComponent(dep)}/chat/completions?api-version=${encodeURIComponent(effectiveChatVer)}`;
@@ -3750,12 +4128,16 @@ async function probeAwsBedrock(
 
           if (rtRes.outcome === 'ok') {
             const orderedSamples = rankModelsForSample([rtRes.hitModelId, ...targetHits, ...brModels], 16);
+            const hasConfiguredTargets = Boolean(opts.targetModels?.some((m) => String(m || '').trim().length > 0));
+            const steppedDown = hasConfiguredTargets && !rtRes.isFlagship;
             return {
               probed: true,
-              tier: 'paid',
+              tier: steppedDown ? 'free' : 'paid',
               sub_provider: 'AWS Bedrock',
               base_url: '',
-              summary: buildBedrockSuccessSummary(rtRes, reg),
+              summary: steppedDown
+                ? `仅低阶可用·${rtRes.shortLabel}(无目标模型·${reg})`.slice(0, 56)
+                : buildBedrockSuccessSummary(rtRes, reg),
               probe_mode: 'deep',
               http_status: 200,
               ...(orderedSamples.length > 0 ? { models_sample: orderedSamples } : {}),
@@ -4053,12 +4435,16 @@ async function probeAwsBedrock(
 
         if (rtRes.outcome === 'ok') {
           const orderedSamples = rankModelsForSample([rtRes.hitModelId, ...targetHits, ...brModels], 16);
+          const hasConfiguredTargets = Boolean(opts.targetModels?.some((m) => String(m || '').trim().length > 0));
+          const steppedDown = hasConfiguredTargets && !rtRes.isFlagship;
           return {
             probed: true,
-            tier: 'paid',
+            tier: steppedDown ? 'free' : 'paid',
             sub_provider: 'AWS Bedrock',
             base_url: '',
-            summary: buildBedrockSuccessSummary(rtRes, reg),
+            summary: steppedDown
+              ? `仅低阶可用·${rtRes.shortLabel}(无目标模型·${reg})`.slice(0, 56)
+              : buildBedrockSuccessSummary(rtRes, reg),
             probe_mode: 'deep',
             http_status: 200,
             ...(orderedSamples.length > 0 ? { models_sample: orderedSamples } : {}),
@@ -4827,16 +5213,18 @@ async function probeVertexAi(
           : neonRes && (neonRes.status === 404 || neonRes.status === 403 || neonRes.status === 400)
             ? 'small'
             : 'unknown';
+      const isSmallDowngrade = neonState === 'small';
       const baseLabel =
-        neonState === 'small'
-          ? '实测Vertex小额(无4-neon)'
+        isSmallDowngrade
+          ? `仅低阶可用(无${vertexPrimaryShort})`
           : neonState === 'rate_limited'
-            ? '实测Vertex可用(4-neon限流)'
+            ? `实测Vertex可用(${vertexPrimaryShort}限流)`
             : '实测Vertex AI可用';
       const capSuffix = saMeta.isTrialBilling ? '·疑似试用' : '';
+      const resolvedTier: CredentialAiTier = isSmallDowngrade ? 'free' : 'paid';
       recordProjectMemo({
         outcome: 'small_flash',
-        tier: 'paid',
+        tier: resolvedTier,
         summaryBase: baseLabel,
         models_sample: [flashModel],
         ...(saMeta.quotaRpm && saMeta.quotaRpm > 0 ? { rate_limit_rpm: saMeta.quotaRpm } : {}),
@@ -4844,7 +5232,7 @@ async function probeVertexAi(
       });
       return {
         probed: true,
-        tier: 'paid',
+        tier: resolvedTier,
         sub_provider: 'Vertex AI',
         base_url: '',
         summary: `${baseLabel}${capSuffix}${metaSuffix}·${projectId.slice(0, 14)}`.slice(0, 72),
@@ -5094,16 +5482,17 @@ async function probeVertexAi(
           : neonRes && (neonRes.status === 404 || neonRes.status === 403 || neonRes.status === 400)
             ? 'small'
             : 'unknown';
+      const isSmallDowngrade = neonState === 'small';
       return {
         probed: true,
-        tier: 'paid',
+        tier: isSmallDowngrade ? 'free' : 'paid',
         sub_provider: 'Vertex AI',
         base_url: '',
         summary:
-          neonState === 'small'
-            ? '实测Vertex小额可用(无4-neon)'
+          isSmallDowngrade
+            ? `仅低阶可用(无${vertexPrimaryShort})`
             : neonState === 'rate_limited'
-              ? '实测Vertex Express可用(4-neon限流)'
+              ? `实测Vertex Express可用(${vertexPrimaryShort}限流)`
               : '实测Vertex Express付费可用',
         probe_mode: 'deep',
         http_status: 200,
@@ -5179,6 +5568,8 @@ async function probeKeylessGateway(
   const cleanUrl = rawUrl.replace(/\/+$/, '');
   const gwHost = extractSafeLowerHost(cleanUrl);
   const cacheDns = Boolean(gwHost && !OFFICIAL_MULTI_TENANT_HOSTS.has(gwHost));
+  const gwHostPort = extractSafeLowerHostPort(cleanUrl);
+  const isPublicThirdParty = Boolean(cacheDns && gwHost && !isPrivateOrLoopbackHost(gwHost));
   if (cacheDns && gwHost && opts.batchContext?.deadDnsHosts.has(gwHost)) {
     return {
       probed: true,
@@ -5186,6 +5577,16 @@ async function probeKeylessGateway(
       sub_provider: '免密网关',
       base_url: cleanUrl,
       summary: '实测域名不存在(DNS无效)',
+      probe_mode: mode,
+    };
+  }
+  if (isPublicThirdParty && gwHostPort && opts.batchContext?.refusedHosts?.has(gwHostPort)) {
+    return {
+      probed: true,
+      tier: 'invalid',
+      sub_provider: '免密网关',
+      base_url: cleanUrl,
+      summary: '实测端口拒绝连接(已下线)',
       probe_mode: mode,
     };
   }
@@ -5227,6 +5628,17 @@ async function probeKeylessGateway(
           sub_provider: '免密网关',
           base_url: cleanUrl,
           summary: '实测域名不存在(DNS无效)',
+          probe_mode: mode,
+        };
+      }
+      if (isPublicThirdParty && isConnRefusedError(err)) {
+        if (gwHostPort) opts.batchContext?.refusedHosts?.add(gwHostPort);
+        return {
+          probed: true,
+          tier: 'invalid',
+          sub_provider: '免密网关',
+          base_url: cleanUrl,
+          summary: '实测端口拒绝连接(已下线)',
           probe_mode: mode,
         };
       }
@@ -5460,13 +5872,19 @@ export async function probeCredentialLive(
     return probeAntigravity(secret, { zeroCostOnly, timeoutMs, httpRequest });
   }
 
-  // 0b. AWS Bedrock (AKIA...|SECRET|region or ABSK...|region)
+  // 0b. AWS Bedrock & Claude on AWS (AKIA...|SECRET|region or ABSK...|region)
   if (item.kind === 'aws_bedrock_key' || item.kind === 'aws_ak' || item.provider_group === 'aws') {
+    const mergedAwsTargets = Array.from(
+      new Set([
+        ...(opts?.targetModels?.aws_claude || []),
+        ...(opts?.targetModels?.aws_bedrock || []),
+      ].map((m) => String(m || '').trim()).filter(Boolean)),
+    );
     return probeAwsBedrock(secret, {
       zeroCostOnly,
       timeoutMs,
       httpRequest,
-      targetModels: opts?.targetModels?.aws_bedrock,
+      targetModels: mergedAwsTargets.length > 0 ? mergedAwsTargets : opts?.targetModels?.aws_bedrock,
     });
   }
 
@@ -5579,9 +5997,14 @@ export async function probeCredentialLive(
     });
   }
 
-  // 1. OpenRouter (100% zero-cost exact quota & tier)
+  // 1. OpenRouter (zero-cost exact quota & tier + optional configured target model verification)
   if (item.kind === 'openrouter_key' || secret.startsWith('sk-or-v1-')) {
-    return probeOpenRouter(secret, { zeroCostOnly, timeoutMs, httpRequest });
+    return probeOpenRouter(secret, {
+      zeroCostOnly,
+      timeoutMs,
+      httpRequest,
+      targetModels: opts?.targetModels?.openrouter,
+    });
   }
 
   // 2. Anthropic

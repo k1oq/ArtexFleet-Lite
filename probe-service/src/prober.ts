@@ -35,6 +35,8 @@ export interface VertexProjectProbeMemo {
 export interface ProbeBatchContext {
   /** Lowercase hostnames confirmed ENOTFOUND during this batch; subsequent same-batch probes short-circuit with 0 HTTP calls */
   deadDnsHosts: Set<string>;
+  /** Lowercase host:port confirmed ECONNREFUSED on public third-party endpoints during this batch */
+  refusedHosts?: Set<string>;
   /** Per-project Vertex AI SA probe verdict cache for same-batch Probe-1-Infer-N reuse */
   vertexProjectMemos: Map<string, VertexProjectProbeMemo>;
 }
@@ -42,6 +44,7 @@ export interface ProbeBatchContext {
 export function createProbeBatchContext(): ProbeBatchContext {
   return {
     deadDnsHosts: new Set<string>(),
+    refusedHosts: new Set<string>(),
     vertexProjectMemos: new Map<string, VertexProjectProbeMemo>(),
   };
 }
@@ -88,11 +91,20 @@ function isDnsNotFoundError(err: unknown): boolean {
   return /\bENOTFOUND\b/i.test(String(rec.message || ''));
 }
 
+function isConnRefusedError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') {
+    return /\bECONNREFUSED\b/i.test(String(err || ''));
+  }
+  const rec = err as { code?: unknown; cause?: { code?: unknown }; message?: unknown };
+  if (rec.code === 'ECONNREFUSED' || rec.cause?.code === 'ECONNREFUSED') return true;
+  return /\bECONNREFUSED\b/i.test(String(rec.message || ''));
+}
+
 function isModelScopeError(status: number, errTxt: string): boolean {
   if (status === 404) return true;
   if (
     status === 400 &&
-    /model_not_found|does not exist|not a chat model|not supported|deprecated|no longer available|not_found_error/i.test(
+    /model_not_found|invalid model name|does not exist|not a chat model|not supported|deprecated|no longer available|not_found_error/i.test(
       errTxt,
     )
   ) {
@@ -100,10 +112,13 @@ function isModelScopeError(status: number, errTxt: string): boolean {
   }
   if (
     status === 403 &&
-    /(?:(?:do(?:es)?\s+not|don'?t|doesn'?t)\s+have\s+access\s+to|not\s+authorized\s+(?:to\s+use|for)|no\s+access\s+to|permission\s+denied\s+(?:for|on))\s+(?:the\s+|this\s+)?model\b|model[_ ]not[_ ]allowed|\bmodel\b.*(?:not permitted|access denied|not allowed|restricted to tier)/i.test(
+    /(?:(?:do(?:es)?\s+not|don'?t|doesn'?t)\s+have\s+access\s+to|not\s+authorized\s+(?:to\s+use|for)|no\s+access\s+to|permission\s+denied\s+(?:for|on))\s+(?:the\s+|this\s+)?model\b|model[_ ]not[_ ]allowed|\bmodel\b.*(?:not permitted|access denied|not allowed|restricted to tier)|无权使用(?:该)?模型|当前分组无权|令牌无权使用|不支持该模型|模型未开放|未授权.*模型|group.*not allowed.*model/i.test(
       errTxt,
     )
   ) {
+    return true;
+  }
+  if (status === 503 && /model_not_found|no available channel|无可用渠道|没有可用渠道/i.test(errTxt)) {
     return true;
   }
   return false;
@@ -112,7 +127,8 @@ function isModelScopeError(status: number, errTxt: string): boolean {
 function isAccountDisabled403(status: number, errTxt: string): boolean {
   return (
     status === 403 &&
-    /(?:account|organization|org|user|key).*(?:disabled|suspended|deactivated|banned|terminated|revoked)|permission_error.*disabled/i.test(
+    !/unsupported_country|region|territory/i.test(errTxt) &&
+    /(?:account|organization|org|user|key).*(?:disabled|suspended|deactivated|banned|terminated|revoked)|permission_error.*disabled|账号已禁用|用户已被禁用|账户已停用|令牌已禁用|令牌已过期|已被封禁/i.test(
       errTxt,
     )
   );
@@ -137,6 +153,18 @@ function extractSafeLowerHost(rawUrl: string): string | null {
   try {
     const host = new URL((rawUrl || '').trim()).hostname.trim().toLowerCase();
     return host || null;
+  } catch {
+    return null;
+  }
+}
+
+function extractSafeLowerHostPort(rawUrl: string): string | null {
+  try {
+    const u = new URL((rawUrl || '').trim());
+    const host = u.hostname.trim().toLowerCase();
+    if (!host) return null;
+    const port = u.port || (u.protocol === 'https:' ? '443' : '80');
+    return `${host}:${port}`;
   } catch {
     return null;
   }
@@ -614,10 +642,10 @@ function extractErrorText(body: string): string {
 }
 
 const AUTH_REJECT_TEXT_RE =
-  /invalid_api_key|incorrect api key|account_deactivated|invalid[_\s-]*token|token expired|expired or incorrect|authentication_error|invalid x-api-key|unauthorized|api_key_invalid|api key not valid|认证失败|令牌无效|密钥无效/i;
+  /invalid_api_key|incorrect api key|account_deactivated|invalid[_\s-]*token|token expired|expired or incorrect|authentication_error|invalid x-api-key|unauthorized|api_key_invalid|api key not valid|认证失败|令牌无效|密钥无效|令牌已过期|令牌已禁用|令牌不存在|无效的令牌|无效令牌|密钥已禁用|token[_\s-]*is[_\s-]*(?:disabled|expired)|token[_\s-]*not[_\s-]*found/i;
 
 const QUOTA_EXHAUSTED_TEXT_RE =
-  /insufficient_quota|exceeded your current quota|billing|quota|balance|credit|arrears|overdue|package.?expired|resource.?package|余额不足|已欠费|欠费|请充值|无可用资源包|资源包不足|套餐已到期|套餐过期|额度已用完|额度不足|配额不足|配额已用完|没有可用额度|\b1113\b|\b1309\b/i;
+  /insufficient_quota|insufficient_user_quota|exceeded your current quota|billing|quota|balance|credit|arrears|overdue|package.?expired|resource.?package|余额不足|已欠费|欠费|请充值|无可用资源包|资源包不足|套餐已到期|套餐过期|额度已用完|额度不足|额度耗尽|可用额度不足|余额为0|配额不足|配额已用完|没有可用额度|\b1113\b|\b1309\b/i;
 
 function inspectEmbeddedHttp200Error(body: string): { isError: boolean; code?: number; message: string } {
   const trimmed = (body || '').trim();
@@ -1106,6 +1134,9 @@ async function probeOpenAiCompatible(
   const headers = { Authorization: `Bearer ${secret}` };
   const apiHost = extractSafeLowerHost(apiBase);
   const cacheDns = Boolean(apiHost && !OFFICIAL_MULTI_TENANT_HOSTS.has(apiHost));
+  const isThirdPartyRelay = cacheDns;
+  const apiHostPort = extractSafeLowerHostPort(apiBase);
+  const isPublicThirdParty = Boolean(cacheDns && apiHost && !isPrivateOrLoopbackHost(apiHost));
   if (cacheDns && apiHost && opts.batchContext?.deadDnsHosts.has(apiHost)) {
     return {
       probed: true,
@@ -1113,6 +1144,16 @@ async function probeOpenAiCompatible(
       sub_provider: subProvider,
       base_url: outBaseUrl,
       summary: '实测域名不存在(DNS无效)',
+      probe_mode: mode,
+    };
+  }
+  if (isPublicThirdParty && apiHostPort && opts.batchContext?.refusedHosts?.has(apiHostPort)) {
+    return {
+      probed: true,
+      tier: 'invalid',
+      sub_provider: subProvider,
+      base_url: outBaseUrl,
+      summary: '实测端口拒绝连接(已下线)',
       probe_mode: mode,
     };
   }
@@ -1134,6 +1175,17 @@ async function probeOpenAiCompatible(
         sub_provider: subProvider,
         base_url: outBaseUrl,
         summary: '实测域名不存在(DNS无效)',
+        probe_mode: mode,
+      };
+    }
+    if (isPublicThirdParty && isConnRefusedError(err)) {
+      if (apiHostPort) opts.batchContext?.refusedHosts?.add(apiHostPort);
+      return {
+        probed: true,
+        tier: 'invalid',
+        sub_provider: subProvider,
+        base_url: outBaseUrl,
+        summary: '实测端口拒绝连接(已下线)',
         probe_mode: mode,
       };
     }
@@ -1442,7 +1494,8 @@ async function probeOpenAiCompatible(
     if (
       chatRes.status === 402 ||
       (chatRes.status === 429 && isQuotaOrBalanceExhausted) ||
-      (chatRes.status === 400 && isQuotaOrBalanceExhausted)
+      (chatRes.status === 400 && isQuotaOrBalanceExhausted) ||
+      (chatRes.status === 403 && isQuotaOrBalanceExhausted)
     ) {
       const isExpiredPkg = /套餐已到期|套餐过期|package.?expired|\b1309\b/i.test(chatErr);
       return {
@@ -1500,6 +1553,73 @@ async function probeOpenAiCompatible(
     }
     if (isModelScopeError(chatRes.status, chatErr) && idx + 1 < probeCandidates.length) {
       continue;
+    }
+
+    if (isThirdPartyRelay) {
+      if (chatRes.status === 405) {
+        return {
+          probed: true,
+          tier: 'invalid',
+          sub_provider: subProvider,
+          base_url: outBaseUrl,
+          summary: '实测405非标准对话接口',
+          probe_mode: 'deep',
+          http_status: 405,
+        };
+      }
+      if (chatRes.status === 503 && /model_not_found|no available channel|无可用渠道|没有可用渠道/i.test(chatErr)) {
+        return {
+          probed: true,
+          tier: 'invalid',
+          sub_provider: subProvider,
+          base_url: outBaseUrl,
+          summary: '实测503无可用渠道',
+          probe_mode: 'deep',
+          http_status: 503,
+        };
+      }
+      if (chatRes.status === 404 && modelsRes.status === 200 && /\bnot found\b/i.test(chatErr) && !/model/i.test(chatErr)) {
+        return {
+          probed: true,
+          tier: 'invalid',
+          sub_provider: subProvider,
+          base_url: outBaseUrl,
+          summary: '实测404无对话接口',
+          probe_mode: 'deep',
+          http_status: 404,
+        };
+      }
+      if (chatRes.status === 403) {
+        const isGeoOrWaf =
+          /unsupported_country|region|territory/i.test(chatErr) ||
+          /<!doctype\s+html|<html\b|just a moment|attention required|cloudflare|cf-ray/i.test(chatRes.body);
+        if (!isGeoOrWaf) {
+          if (isModelScopeError(403, chatErr)) {
+            return {
+              probed: true,
+              tier: 'free',
+              sub_provider: subProvider,
+              base_url: outBaseUrl,
+              summary: '实测403无可用模型权限',
+              probe_mode: 'deep',
+              http_status: 403,
+              ...(sampleModels.length > 0 ? { models_sample: sampleModels } : {}),
+              ...effectiveLimits,
+            };
+          }
+          return {
+            probed: true,
+            tier: 'free',
+            sub_provider: subProvider,
+            base_url: outBaseUrl,
+            summary: `实测403对话受限(${topModel || shortenModelName(lastProbeModel) || 'ok'})`.slice(0, 36),
+            probe_mode: 'deep',
+            http_status: 403,
+            ...(sampleModels.length > 0 ? { models_sample: sampleModels } : {}),
+            ...effectiveLimits,
+          };
+        }
+      }
     }
 
     if (modelsRes.status === 200) {
@@ -1575,6 +1695,8 @@ async function probeAnthropic(
       };
   const apiHost = extractSafeLowerHost(apiBase);
   const cacheDns = Boolean(apiHost && !OFFICIAL_MULTI_TENANT_HOSTS.has(apiHost));
+  const apiHostPort = extractSafeLowerHostPort(apiBase);
+  const isPublicThirdParty = Boolean(!isOfficial && cacheDns && apiHost && !isPrivateOrLoopbackHost(apiHost));
   if (cacheDns && apiHost && opts.batchContext?.deadDnsHosts.has(apiHost)) {
     return {
       probed: true,
@@ -1582,6 +1704,16 @@ async function probeAnthropic(
       sub_provider: subProvider,
       base_url: outBaseUrl,
       summary: '实测域名不存在(DNS无效)',
+      probe_mode: mode,
+    };
+  }
+  if (isPublicThirdParty && apiHostPort && opts.batchContext?.refusedHosts?.has(apiHostPort)) {
+    return {
+      probed: true,
+      tier: 'invalid',
+      sub_provider: subProvider,
+      base_url: outBaseUrl,
+      summary: '实测端口拒绝连接(已下线)',
       probe_mode: mode,
     };
   }
@@ -1642,11 +1774,24 @@ async function probeAnthropic(
         probe_mode: mode,
       };
     }
+    if (isPublicThirdParty && isConnRefusedError(err)) {
+      if (apiHostPort) opts.batchContext?.refusedHosts?.add(apiHostPort);
+      return {
+        probed: true,
+        tier: 'invalid',
+        sub_provider: subProvider,
+        base_url: outBaseUrl,
+        summary: '实测端口拒绝连接(已下线)',
+        probe_mode: mode,
+      };
+    }
     return { probed: false, tier: 'unverified', sub_provider: subProvider, base_url: outBaseUrl, summary: '', probe_mode: mode };
   }
 
   const mErr = extractErrorText(modelsRes.body).toLowerCase();
   const mEmb = modelsRes.status === 200 ? inspectEmbeddedHttp200Error(modelsRes.body) : { isError: false, message: '' };
+  const antOrgDisabledRe =
+    /organization has been disabled|organization_on_hold|account has been disabled|account.*suspended|api key.*disabled|banned/i;
   if (
     modelsRes.status === 401 ||
     (mEmb.isError && (mEmb.code === 401 || AUTH_REJECT_TEXT_RE.test(mEmb.message))) ||
@@ -1666,15 +1811,22 @@ async function probeAnthropic(
     modelsRes.status === 403 &&
     /missing|scope|models:read/i.test(mErr) &&
     !/disabled|suspended|oauth_not_allowed/i.test(mErr);
-  if (modelsRes.status === 403 && !isAntMissingScope && /permission_error|disabled|suspended|oauth_not_allowed/i.test(mErr)) {
+  if (
+    (modelsRes.status === 400 || modelsRes.status === 403) &&
+    !isAntMissingScope &&
+    (antOrgDisabledRe.test(mErr) ||
+      (modelsRes.status === 403 && /permission_error|disabled|suspended|oauth_not_allowed/i.test(mErr)))
+  ) {
     return {
       probed: true,
       tier: 'invalid',
       sub_provider: subProvider,
       base_url: outBaseUrl,
-      summary: /oauth_not_allowed/i.test(mErr) ? '实测403 OAuth组织禁用' : '实测403组织/Key已禁用',
+      summary: /oauth_not_allowed/i.test(mErr)
+        ? `实测${modelsRes.status} OAuth组织禁用`
+        : `实测${modelsRes.status} 组织/Key已停用`,
       probe_mode: mode,
-      http_status: 403,
+      http_status: modelsRes.status,
     };
   }
 
@@ -1868,6 +2020,22 @@ async function probeAnthropic(
       };
     }
     if (
+      (msgRes.status === 400 || msgRes.status === 403) &&
+      (antOrgDisabledRe.test(errTxt) || /oauth_not_allowed/i.test(errTxt))
+    ) {
+      return {
+        probed: true,
+        tier: 'invalid',
+        sub_provider: subProvider,
+        base_url: outBaseUrl,
+        summary: /oauth_not_allowed/i.test(errTxt)
+          ? `实测${msgRes.status} OAuth组织禁用`
+          : `实测${msgRes.status} 组织/Key已停用`,
+        probe_mode: 'deep',
+        http_status: msgRes.status,
+      };
+    }
+    if (
       /credit balance is too low|insufficient|billing|upgrade|purchase credits/i.test(errTxt) ||
       QUOTA_EXHAUSTED_TEXT_RE.test(errTxt) ||
       msgRes.status === 402
@@ -1907,7 +2075,7 @@ async function probeAnthropic(
         tier: 'invalid',
         sub_provider: subProvider,
         base_url: outBaseUrl,
-        summary: /oauth_not_allowed/i.test(errTxt) ? '实测403 OAuth组织禁用' : '实测403权限受限/禁用',
+        summary: '实测403权限受限/禁用',
         probe_mode: 'deep',
         http_status: 403,
       };
@@ -5173,6 +5341,8 @@ async function probeKeylessGateway(
   const cleanUrl = rawUrl.replace(/\/+$/, '');
   const gwHost = extractSafeLowerHost(cleanUrl);
   const cacheDns = Boolean(gwHost && !OFFICIAL_MULTI_TENANT_HOSTS.has(gwHost));
+  const gwHostPort = extractSafeLowerHostPort(cleanUrl);
+  const isPublicThirdParty = Boolean(cacheDns && gwHost && !isPrivateOrLoopbackHost(gwHost));
   if (cacheDns && gwHost && opts.batchContext?.deadDnsHosts.has(gwHost)) {
     return {
       probed: true,
@@ -5180,6 +5350,16 @@ async function probeKeylessGateway(
       sub_provider: '免密网关',
       base_url: cleanUrl,
       summary: '实测域名不存在(DNS无效)',
+      probe_mode: mode,
+    };
+  }
+  if (isPublicThirdParty && gwHostPort && opts.batchContext?.refusedHosts?.has(gwHostPort)) {
+    return {
+      probed: true,
+      tier: 'invalid',
+      sub_provider: '免密网关',
+      base_url: cleanUrl,
+      summary: '实测端口拒绝连接(已下线)',
       probe_mode: mode,
     };
   }
@@ -5221,6 +5401,17 @@ async function probeKeylessGateway(
           sub_provider: '免密网关',
           base_url: cleanUrl,
           summary: '实测域名不存在(DNS无效)',
+          probe_mode: mode,
+        };
+      }
+      if (isPublicThirdParty && isConnRefusedError(err)) {
+        if (gwHostPort) opts.batchContext?.refusedHosts?.add(gwHostPort);
+        return {
+          probed: true,
+          tier: 'invalid',
+          sub_provider: '免密网关',
+          base_url: cleanUrl,
+          summary: '实测端口拒绝连接(已下线)',
           probe_mode: mode,
         };
       }

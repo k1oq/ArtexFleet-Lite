@@ -3,7 +3,7 @@ import { Bell, Clock, Database, Layers, RefreshCw, Sliders, Sparkles, Webhook } 
 import { apiFetch } from '../api';
 import { Modal } from './Modal';
 import { BTN_PRIMARY, BTN_SECONDARY, INPUT_CLS } from './ui';
-import type { AutoSyncStatus, FleetEnabledModules, FleetSettings, FleetUiMode, NodePublic } from '../types';
+import type { AutoSyncStatus, FleetEnabledModules, FleetSettings, FleetUiMode, KBSyncMode, NodePublic } from '../types';
 
 export const DEFAULT_ENABLED_MODULES: FleetEnabledModules = {
   command: true,
@@ -68,6 +68,8 @@ export const FleetSettingsModal: React.FC<FleetSettingsModalProps> = ({
   const [guardZeroYieldHours, setGuardZeroYieldHours] = useState(
     settings.task_auto_complete_guard?.zero_yield_hours ?? 0,
   );
+  const [kbSyncMode, setKbSyncMode] = useState<KBSyncMode>(settings.kb_sync?.mode || 'off');
+  const [kbSyncHours, setKbSyncHours] = useState<number>(settings.kb_sync?.interval_hours ?? 6);
   const [saving, setSaving] = useState(false);
   const [indexStats, setIndexStats] = useState<{
     total_archived: number;
@@ -108,6 +110,8 @@ export const FleetSettingsModal: React.FC<FleetSettingsModalProps> = ({
     setGuardMinRunHours(settings.task_auto_complete_guard?.stall_min_runtime_hours ?? 2);
     setGuardSkipChatMin(settings.task_auto_complete_guard?.skip_active_chat_minutes ?? 15);
     setGuardZeroYieldHours(settings.task_auto_complete_guard?.zero_yield_hours ?? 0);
+    setKbSyncMode(settings.kb_sync?.mode || 'off');
+    setKbSyncHours(settings.kb_sync?.interval_hours ?? 6);
     setConfirmRebuild(false);
     void apiFetch<{
       ok: boolean;
@@ -194,6 +198,10 @@ export const FleetSettingsModal: React.FC<FleetSettingsModalProps> = ({
             stall_min_runtime_hours: Math.max(0, Math.min(24, Number(guardMinRunHours) || 0)),
             skip_active_chat_minutes: Math.max(0, Math.min(120, Math.round(Number(guardSkipChatMin) || 0))),
             zero_yield_hours: Math.max(0, Math.min(24, Number(guardZeroYieldHours) || 0)),
+          },
+          kb_sync: {
+            mode: kbSyncMode,
+            interval_hours: Math.max(1, Math.min(72, Math.round(Number(kbSyncHours) || 6))),
           },
           enabled_modules: modules,
         }),
@@ -561,6 +569,60 @@ export const FleetSettingsModal: React.FC<FleetSettingsModalProps> = ({
             <p className="text-[11px] text-ink-muted leading-snug">
               超时、无产出或运行满 {guardMinRunHours}h 后无活动时自动结单；人工对话期间顺延。
             </p>
+          </div>
+        </div>
+
+        {/* KB Central Sync Valve */}
+        <div className="space-y-2.5 border-t border-line pt-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-semibold text-sm text-ink flex items-center gap-1.5">
+              <Layers className="w-4 h-4 text-brand-fg" />
+              实战知识库（KB）同步阀门
+            </span>
+            {autoSync?.kb_sync && (
+              <span className="text-[11px] font-mono text-ink-muted">
+                当前 {autoSync.kb_sync.mode} / {autoSync.kb_sync.interval_hours}h
+                {autoSync.kb_sync.last_run_at
+                  ? ` · 上次 ${new Date(autoSync.kb_sync.last_run_at).toLocaleString()}`
+                  : ''}
+              </span>
+            )}
+          </div>
+          <div className="rounded-lg border border-line bg-subtle/40 p-3 space-y-2.5">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              {(
+                [
+                  ['off', '关闭（默认）', '仅保留在各子机，可去「知识库」手动拉取通用型'],
+                  ['semi_auto', '半自动（策略 A）', '仅上传通用型，verified 正向自动广播，事件型留本地'],
+                  ['full_auto', '全自动同步', '仅上传通用型并自动广播，事件型直接留本地'],
+                ] as const
+              ).map(([m, title, desc]) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => setKbSyncMode(m)}
+                  className={`text-left rounded-lg border p-2 transition-colors ${
+                    kbSyncMode === m
+                      ? 'bg-brand-soft/60 border-brand text-ink'
+                      : 'bg-surface border-line text-ink-secondary hover:text-ink'
+                  }`}
+                >
+                  <div className="text-xs font-semibold">{title}</div>
+                  <div className="text-[11px] text-ink-muted mt-0.5 leading-snug">{desc}</div>
+                </button>
+              ))}
+            </div>
+            <div className="flex items-center gap-3">
+              <label className="text-ink-secondary font-medium">定时同步周期（小时，1–72）</label>
+              <input
+                type="number"
+                min={1}
+                max={72}
+                value={kbSyncHours}
+                onChange={(e) => setKbSyncHours(Number(e.target.value) || 6)}
+                className="w-24 h-8 px-2.5 bg-canvas border border-line rounded-lg text-ink text-xs"
+              />
+            </div>
           </div>
         </div>
 

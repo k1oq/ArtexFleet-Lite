@@ -25,6 +25,44 @@ export interface GuardAutoAllowStatus {
   remaining_seconds: number;
 }
 
+export interface RemoteKBEntry {
+  id: number;
+  code: string;
+  title: string;
+  component: string;
+  category: string;
+  polarity: 'positive' | 'context' | 'negative';
+  kind: string;
+  severity: string;
+  tags: string[];
+  cve: string;
+  summary: string;
+  usage: string;
+  content: string;
+  verified: boolean;
+  hit_count: number;
+  source: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface SaveRemoteKBEntryPayload {
+  code?: string;
+  title: string;
+  component?: string;
+  category?: string;
+  polarity?: 'positive' | 'context' | 'negative';
+  kind?: string;
+  severity?: string;
+  tags?: string[];
+  cve?: string;
+  summary?: string;
+  usage?: string;
+  content?: string;
+  verified?: boolean;
+  source?: string;
+}
+
 export interface ArtexLicenseStatus {
   supported: boolean;
   active: boolean;
@@ -1711,5 +1749,132 @@ export class ArtexClient {
       token_usage: usageRes.status === 'fulfilled' ? usageRes.value : {},
       llm_pool: poolRes.status === 'fulfilled' ? poolRes.value : {},
     };
+  }
+
+  async listKBEntries(node: NodePublic): Promise<{ supported: boolean; items: RemoteKBEntry[] }> {
+    const token = await this.ensureJWT(node);
+    const byCode = new Map<string, RemoteKBEntry>();
+    const fetchBucket = async (qs: string): Promise<{ supported: boolean; items: RemoteKBEntry[] }> => {
+      const { status, data } = await this.request<{ items?: RemoteKBEntry[]; error?: string }>(
+        node,
+        'GET',
+        `/api/kb?${qs}`,
+        { token, timeoutMs: 20_000 },
+      );
+      if (status === 404 || status === 405 || status === 501) {
+        return { supported: false, items: [] };
+      }
+      if (status !== 200) {
+        throw new Error(`GET /api/kb?${qs} 失败 (${status}): ${data?.error || ''}`);
+      }
+      const items = Array.isArray(data?.items) ? data.items : [];
+      for (const it of items) {
+        const k = String(it?.code || '').trim().toLowerCase();
+        if (k && !byCode.has(k)) byCode.set(k, it);
+      }
+      return { supported: true, items };
+    };
+
+    const first = await fetchBucket('limit=500');
+    if (!first.supported) {
+      return { supported: false, items: [] };
+    }
+    if (first.items.length >= 50) {
+      for (const pol of ['positive', 'context', 'negative'] as const) {
+        const polRes = await fetchBucket(`limit=50&polarity=${pol}`);
+        if (polRes.items.length >= 50) {
+          await Promise.all([
+            fetchBucket(`limit=50&polarity=${pol}&verified=true`),
+            fetchBucket(`limit=50&polarity=${pol}&verified=false`),
+          ]);
+        }
+      }
+    }
+    return { supported: true, items: Array.from(byCode.values()) };
+  }
+
+  async getKBEntry(
+    node: NodePublic,
+    code: string,
+  ): Promise<{ supported: boolean; entry: RemoteKBEntry | null }> {
+    const token = await this.ensureJWT(node);
+    const { status, data } = await this.request<RemoteKBEntry & { error?: string; raw?: string }>(
+      node,
+      'GET',
+      `/api/kb/${encodeURIComponent(code)}`,
+      { token, timeoutMs: 15_000 },
+    );
+    if (status === 405 || status === 501) {
+      return { supported: false, entry: null };
+    }
+    if (status === 404) {
+      const errText = String(data?.error || data?.raw || '');
+      if (errText.includes('知识库条目不存在')) {
+        return { supported: true, entry: null };
+      }
+      return { supported: false, entry: null };
+    }
+    if (status !== 200) {
+      throw new Error(`GET /api/kb/${code} 失败 (${status}): ${data?.error || ''}`);
+    }
+    return { supported: true, entry: data };
+  }
+
+  async saveKBEntry(
+    node: NodePublic,
+    payload: SaveRemoteKBEntryPayload,
+  ): Promise<{ supported: boolean; entry?: RemoteKBEntry }> {
+    const token = await this.ensureJWT(node);
+    const { status, data } = await this.request<RemoteKBEntry & { error?: string }>(
+      node,
+      'POST',
+      '/api/kb',
+      { token, body: payload, timeoutMs: 15_000 },
+    );
+    if (status === 404 || status === 405 || status === 501) {
+      return { supported: false };
+    }
+    if (status !== 200 && status !== 201) {
+      throw new Error(`POST /api/kb 失败 (${status}): ${data?.error || ''}`);
+    }
+    return { supported: true, entry: data };
+  }
+
+  async deleteKBEntryById(
+    node: NodePublic,
+    id: number,
+  ): Promise<{ supported: boolean; deleted: boolean }> {
+    const token = await this.ensureJWT(node);
+    const { status, data } = await this.request<{ ok?: boolean; error?: string }>(
+      node,
+      'DELETE',
+      `/api/kb/${id}`,
+      { token, timeoutMs: 15_000 },
+    );
+    if (status === 405 || status === 501) {
+      return { supported: false, deleted: false };
+    }
+    if (status === 404) {
+      return { supported: true, deleted: false };
+    }
+    if (status !== 200) {
+      throw new Error(`DELETE /api/kb/${id} 失败 (${status}): ${data?.error || ''}`);
+    }
+    return { supported: true, deleted: true };
+  }
+
+  async deleteKBEntryByCode(
+    node: NodePublic,
+    code: string,
+  ): Promise<{ supported: boolean; existed: boolean; deleted: boolean }> {
+    const found = await this.getKBEntry(node, code);
+    if (!found.supported) {
+      return { supported: false, existed: false, deleted: false };
+    }
+    if (!found.entry || !found.entry.id) {
+      return { supported: true, existed: false, deleted: false };
+    }
+    const delRes = await this.deleteKBEntryById(node, found.entry.id);
+    return { supported: delRes.supported, existed: true, deleted: delRes.deleted };
   }
 }

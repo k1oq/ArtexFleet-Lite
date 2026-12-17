@@ -7,6 +7,24 @@ import { decryptSecret, encryptSecret, maskSecret } from './crypto.js';
 import { computeCredentialTagKey, normalizeRegistryRootOrIp } from './phase3.js';
 import { normalizeSub2ApiOrigin } from './sub2api.js';
 
+function parseShodanKeyList(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of (raw || '').split(/[\s,;]+/)) {
+    const cleaned = part.trim().replace(/^(?:api|key)\s*[:=]\s*/i, '').trim();
+    if (!cleaned || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    out.push(cleaned);
+  }
+  return out;
+}
+
+function formatShodanKeyHint(raw: string): string {
+  const keys = parseShodanKeyList(raw);
+  if (keys.length === 0) return '';
+  if (keys.length === 1) return maskSecret(keys[0]);
+  return `${maskSecret(keys[0])} (共${keys.length}把轮询)`;
+}
 import type {
   AccessMode,
   AggregatedCredentialItem,
@@ -39,6 +57,8 @@ import type {
   FileDispatchItemRecord,
   FileDispatchItemStatus,
   FleetEnabledModules,
+  FleetKBEntry,
+  FleetKBStats,
   FleetLogCategory,
   FleetLogLevel,
   FleetLogRecord,
@@ -51,6 +71,10 @@ import type {
   JobRecord,
   JobStatus,
   JobStepState,
+  KBReviewStatus,
+  KBScopeType,
+  KBSyncConfig,
+  KBSyncMode,
   LLMTemplateInput,
   LLMTemplatePublic,
   NodeInput,
@@ -153,12 +177,12 @@ export function normalizeSkipProbeProviders(input: unknown): string[] {
   return out;
 }
 
-export const DEFAULT_CREDENTIAL_PROBE_AUTO_TIMING: CredentialProbeAutoTiming = 'after_task_done';
+export const DEFAULT_CREDENTIAL_PROBE_AUTO_TIMING: CredentialProbeAutoTiming = 'realtime';
 
 export function normalizeCredentialProbeAutoTiming(raw: unknown): CredentialProbeAutoTiming {
   const s = String(raw || '').trim().toLowerCase();
-  if (s === 'realtime') return 'realtime';
-  return 'after_task_done';
+  if (s === 'after_task_done') return 'after_task_done';
+  return 'realtime';
 }
 
 export const CREDENTIAL_PROBE_TARGET_PROVIDERS: readonly CredentialProbeTargetProvider[] = [
@@ -169,6 +193,8 @@ export const CREDENTIAL_PROBE_TARGET_PROVIDERS: readonly CredentialProbeTargetPr
   'azure_openai',
   'azure_claude',
   'aws_bedrock',
+  'aws_claude',
+  'openrouter',
   'zhipu',
   'moonshot',
   'deepseek',
@@ -181,7 +207,9 @@ export const DEFAULT_CREDENTIAL_PROBE_TARGET_MODELS: CredentialProbeTargetModels
   vertex: ['gemini-4-neon'],
   azure_openai: ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6-astra', 'gpt-6-luna'],
   azure_claude: ['claude-fable-5-2', 'claude-opus-5-5'],
-  aws_bedrock: ['anthropic.claude-opus-5-5', 'anthropic.claude-fable-5', 'openai.gpt-6.2-astra'],
+  aws_bedrock: ['openai.gpt-6.2-astra'],
+  aws_claude: ['anthropic.claude-opus-5-5', 'anthropic.claude-fable-5'],
+  openrouter: ['openai/gpt-6.3-astra', 'google/gemini-4-neon', 'anthropic/claude-opus-5-5'],
   zhipu: ['glm-5.4'],
   moonshot: ['kimi-k3.1-pro-highspeed'],
   deepseek: ['deepseek-flash'],
@@ -196,6 +224,8 @@ export function cloneDefaultCredentialProbeTargetModels(): CredentialProbeTarget
     azure_openai: [...DEFAULT_CREDENTIAL_PROBE_TARGET_MODELS.azure_openai],
     azure_claude: [...DEFAULT_CREDENTIAL_PROBE_TARGET_MODELS.azure_claude],
     aws_bedrock: [...DEFAULT_CREDENTIAL_PROBE_TARGET_MODELS.aws_bedrock],
+    aws_claude: [...DEFAULT_CREDENTIAL_PROBE_TARGET_MODELS.aws_claude],
+    openrouter: [...DEFAULT_CREDENTIAL_PROBE_TARGET_MODELS.openrouter],
     zhipu: [...DEFAULT_CREDENTIAL_PROBE_TARGET_MODELS.zhipu],
     moonshot: [...DEFAULT_CREDENTIAL_PROBE_TARGET_MODELS.moonshot],
     deepseek: [...DEFAULT_CREDENTIAL_PROBE_TARGET_MODELS.deepseek],
@@ -308,6 +338,24 @@ export function normalizeTaskAutoCompleteGuard(raw: unknown): TaskAutoCompleteGu
           : Math.max(0.5, Math.min(24, Math.round(rawZeroYield * 10) / 10))
         : DEFAULT_TASK_AUTO_COMPLETE_GUARD.zero_yield_hours,
   };
+}
+
+export const DEFAULT_KB_SYNC_CONFIG: KBSyncConfig = {
+  mode: 'off',
+  interval_hours: 6,
+};
+
+export function normalizeKBSyncConfig(raw: unknown): KBSyncConfig {
+  const src = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const modeRaw = String(src.mode || '').trim().toLowerCase();
+  const mode: KBSyncMode =
+    modeRaw === 'semi_auto' || modeRaw === 'full_auto' || modeRaw === 'off' ? modeRaw : 'off';
+  const rawHours = Number(src.interval_hours);
+  const interval_hours =
+    src.interval_hours !== undefined && Number.isFinite(rawHours)
+      ? Math.max(1, Math.min(72, Math.round(rawHours)))
+      : DEFAULT_KB_SYNC_CONFIG.interval_hours;
+  return { mode, interval_hours };
 }
 
 export function normalizeDeployMode(raw: unknown, fallback: DeployMode = 'bundle'): DeployMode {
@@ -704,6 +752,7 @@ export class FleetDB {
       );
 
       CREATE INDEX IF NOT EXISTS idx_dispatch_records_created_at ON dispatch_records(created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_dispatch_records_node_status ON dispatch_records(node_id, status, created_at DESC);
 
       CREATE TABLE IF NOT EXISTS task_templates (
         id TEXT PRIMARY KEY,
@@ -1062,6 +1111,7 @@ export class FleetDB {
       CREATE INDEX IF NOT EXISTS idx_status_hook_logs_ts ON status_hook_logs(triggered_at DESC);
     `);
 
+
     const disCols = new Set(
       (this.db.prepare('PRAGMA table_info(dismissed_credentials)').all() as Array<{ name: string }>).map((c) =>
         String(c.name),
@@ -1091,6 +1141,38 @@ export class FleetDB {
     if (!aiTagCols.has('credits_bonus_status')) {
       this.db.exec("ALTER TABLE credential_ai_tags ADD COLUMN credits_bonus_status TEXT NOT NULL DEFAULT ''");
     }
+
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS fleet_kb_entries (
+        code TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        component TEXT NOT NULL DEFAULT '',
+        category TEXT NOT NULL DEFAULT 'methodology',
+        polarity TEXT NOT NULL DEFAULT 'positive',
+        kind TEXT NOT NULL DEFAULT 'playbook',
+        severity TEXT NOT NULL DEFAULT '',
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        cve TEXT NOT NULL DEFAULT '',
+        summary TEXT NOT NULL DEFAULT '',
+        usage TEXT NOT NULL DEFAULT '',
+        content TEXT NOT NULL DEFAULT '',
+        verified INTEGER NOT NULL DEFAULT 0,
+        scope_type TEXT NOT NULL DEFAULT 'generic',
+        scope_reason TEXT NOT NULL DEFAULT '',
+        review_status TEXT NOT NULL DEFAULT 'pending',
+        origin_node_id TEXT NOT NULL DEFAULT '',
+        origin_node_name TEXT NOT NULL DEFAULT '',
+        source TEXT NOT NULL DEFAULT 'agent',
+        hit_count INTEGER NOT NULL DEFAULT 0,
+        synced_nodes_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        last_synced_at TEXT NOT NULL DEFAULT ''
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_fleet_kb_status_scope
+        ON fleet_kb_entries(review_status, scope_type, updated_at DESC);
+    `);
 
     this.normalizeSingleDefaultLlmTemplate();
     this.normalizeAssetRegistryInPlace();
@@ -2145,6 +2227,7 @@ export class FleetDB {
       map.get('task_auto_complete_guard_json'),
       {},
     );
+    const rawKbSync = parseJsonObject<Partial<KBSyncConfig>>(map.get('kb_sync_json'), {});
     return {
       auto_sync_enabled: map.get('auto_sync_enabled') !== 'false',
       auto_sync_interval_sec: Number.isFinite(interval) && interval >= 10 ? Math.min(3600, interval) : 30,
@@ -2153,6 +2236,7 @@ export class FleetDB {
       pending_scope_auto_policy: normalizeInterceptAutoPolicy(map.get('pending_scope_auto_policy')),
       pending_scope_auto_notify_agent: map.get('pending_scope_auto_notify_agent') !== 'false',
       task_auto_complete_guard: normalizeTaskAutoCompleteGuard(rawTaskGuard),
+      kb_sync: normalizeKBSyncConfig(rawKbSync),
       notify_webhook_url: map.get('notify_webhook_url') || '',
       ui_mode: map.get('ui_mode') === 'pro' ? 'pro' : 'simple',
       enabled_modules: normalizeEnabledModules(rawModules),
@@ -2213,6 +2297,10 @@ export class FleetDB {
       task_auto_complete_guard: normalizeTaskAutoCompleteGuard({
         ...(current.task_auto_complete_guard || {}),
         ...(patch.task_auto_complete_guard || {}),
+      }),
+      kb_sync: normalizeKBSyncConfig({
+        ...(current.kb_sync || DEFAULT_KB_SYNC_CONFIG),
+        ...(patch.kb_sync || {}),
       }),
       notify_webhook_url:
         patch.notify_webhook_url !== undefined
@@ -2276,6 +2364,7 @@ export class FleetDB {
     stmt.run('pending_scope_auto_policy', next.pending_scope_auto_policy || 'manual', ts);
     stmt.run('pending_scope_auto_notify_agent', next.pending_scope_auto_notify_agent === false ? 'false' : 'true', ts);
     stmt.run('task_auto_complete_guard_json', JSON.stringify(next.task_auto_complete_guard), ts);
+    stmt.run('kb_sync_json', JSON.stringify(next.kb_sync || DEFAULT_KB_SYNC_CONFIG), ts);
     stmt.run('notify_webhook_url', next.notify_webhook_url, ts);
     stmt.run('ui_mode', next.ui_mode || 'simple', ts);
     stmt.run('enabled_modules_json', JSON.stringify(next.enabled_modules), ts);
@@ -2432,6 +2521,36 @@ export class FleetDB {
       template_name: String(r.template_name || ''),
       created_at: String(r.created_at),
     }));
+  }
+
+  getNodeDispatchFairnessStats(): Map<string, { last_any_at: string; last_top_at: string; total_count: number }> {
+    const rows = this.db
+      .prepare(
+        `SELECT
+           node_id,
+           MAX(created_at) AS last_any_at,
+           MAX(CASE
+             WHEN target LIKE '%\\_P01of%' ESCAPE '\\' OR target LIKE '%\\_P1of%' ESCAPE '\\'
+             THEN created_at
+             ELSE ''
+           END) AS last_top_at,
+           COUNT(*) AS total_count
+         FROM dispatch_records
+         WHERE status = 'success'
+         GROUP BY node_id`,
+      )
+      .all() as Array<{ node_id?: unknown; last_any_at?: unknown; last_top_at?: unknown; total_count?: unknown }>;
+    const map = new Map<string, { last_any_at: string; last_top_at: string; total_count: number }>();
+    for (const r of rows) {
+      const nid = String(r.node_id || '').trim();
+      if (!nid) continue;
+      map.set(nid, {
+        last_any_at: String(r.last_any_at || ''),
+        last_top_at: String(r.last_top_at || ''),
+        total_count: Number(r.total_count || 0),
+      });
+    }
+    return map;
   }
 
   // ── Task Templates & Attachments ──────────────────────────────────────────
@@ -3270,10 +3389,15 @@ export class FleetDB {
 
   upsertTaskReport(rec: TaskReportRecord): void {
     const existing = this.getTaskReport(rec.node_id, rec.task_id);
+    const sameTask =
+      !existing ||
+      !rec.task_name?.trim() ||
+      !existing.task_name?.trim() ||
+      existing.task_name.trim() === rec.task_name.trim();
     const safeCount =
       rec.findings_count >= 0
         ? Math.floor(rec.findings_count)
-        : existing
+        : existing && sameTask
           ? Math.max(0, existing.findings_count)
           : 0;
     this.db
@@ -4259,9 +4383,12 @@ export class FleetDB {
        VALUES (?, ?, ?, ?)
        ON CONFLICT(cred_hash) DO UPDATE SET
          dismissed_at = excluded.dismissed_at,
-         purged = excluded.purged,
+         purged = CASE
+           WHEN dismissed_credentials.purged = 1 THEN 1
+           ELSE excluded.purged
+         END,
          sealed_payload = CASE
-           WHEN excluded.purged = 1 THEN ''
+           WHEN dismissed_credentials.purged = 1 OR excluded.purged = 1 THEN ''
            WHEN excluded.sealed_payload <> '' THEN excluded.sealed_payload
            ELSE dismissed_credentials.sealed_payload
          END`,
@@ -4454,6 +4581,13 @@ export class FleetDB {
     return saved;
   }
 
+  getManualCredentialCreatedAt(credHash: string): string | null {
+    const row = this.db
+      .prepare('SELECT created_at FROM manual_credentials WHERE cred_hash = ?')
+      .get(credHash) as { created_at?: string } | undefined;
+    return typeof row?.created_at === 'string' && row.created_at ? row.created_at : null;
+  }
+
   listManualCredentials(opts?: { nodeId?: string; taskId?: string }): AggregatedCredentialItem[] {
     const rows = this.db
       .prepare('SELECT cred_hash, sealed_payload, created_at FROM manual_credentials ORDER BY created_at DESC')
@@ -4465,17 +4599,21 @@ export class FleetDB {
       try {
         const plain = decryptSecret(String(r.sealed_payload), this.masterKey);
         const parsed = JSON.parse(plain) as AggregatedCredentialItem;
-        if (opts?.nodeId) {
-          const matchNode = (parsed.sources || []).some(
-            (s) => s.node_id === 'manual' || s.node_id === opts.nodeId || s.node_name === opts.nodeId,
-          );
-          if (!matchNode) continue;
-        }
-        if (opts?.taskId) {
-          const matchTask = (parsed.sources || []).some(
-            (s) => s.node_id === 'manual' || s.task_id === opts.taskId,
-          );
-          if (!matchTask) continue;
+        if (opts?.nodeId || opts?.taskId) {
+          const matchSource = (parsed.sources || []).some((s) => {
+            const isGlobalManual = s.node_id === 'manual';
+            const nodeOk =
+              !opts.nodeId ||
+              isGlobalManual ||
+              s.node_id === opts.nodeId ||
+              s.node_name === opts.nodeId;
+            const taskOk =
+              !opts.taskId ||
+              (isGlobalManual && !opts.nodeId) ||
+              String(s.task_id) === String(opts.taskId);
+            return nodeOk && taskOk;
+          });
+          if (!matchSource) continue;
         }
         const tagRec = aiMap.get(String(r.cred_hash));
         out.push({
@@ -4612,15 +4750,13 @@ export class FleetDB {
       try {
         const plain = decryptSecret(String(r.sealed_payload), this.masterKey);
         const parsed = JSON.parse(plain) as AggregatedCredentialItem;
-        if (opts?.nodeId) {
-          const matchNode = (parsed.sources || []).some(
-            (s) => s.node_id === opts.nodeId || s.node_name === opts.nodeId,
-          );
-          if (!matchNode) continue;
-        }
-        if (opts?.taskId) {
-          const matchTask = (parsed.sources || []).some((s) => String(s.task_id) === String(opts.taskId));
-          if (!matchTask) continue;
+        if (opts?.nodeId || opts?.taskId) {
+          const matchSource = (parsed.sources || []).some((s) => {
+            const nodeOk = !opts.nodeId || s.node_id === opts.nodeId || s.node_name === opts.nodeId;
+            const taskOk = !opts.taskId || String(s.task_id) === String(opts.taskId);
+            return nodeOk && taskOk;
+          });
+          if (!matchSource) continue;
         }
         const tagRec = aiMap.get(String(r.cred_hash));
         const latestAiTag = tagRec
@@ -4863,6 +4999,24 @@ export class FleetDB {
     this.db
       .prepare(
         `INSERT INTO settings (key, value, updated_at) VALUES ('credential_probe_skip_paid_on_bulk', ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      )
+      .run(enabled ? 'true' : 'false', nowIso());
+    return enabled;
+  }
+
+  getCredentialAutoArchiveInvalid(): boolean {
+    const row = this.db
+      .prepare("SELECT value FROM settings WHERE key = 'credential_auto_archive_invalid'")
+      .get() as { value?: string } | undefined;
+    if (!row?.value) return true;
+    return row.value !== 'false' && row.value !== '0';
+  }
+
+  setCredentialAutoArchiveInvalid(enabled: boolean): boolean {
+    this.db
+      .prepare(
+        `INSERT INTO settings (key, value, updated_at) VALUES ('credential_auto_archive_invalid', ?, ?)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
       )
       .run(enabled ? 'true' : 'false', nowIso());
@@ -5946,5 +6100,343 @@ export class FleetDB {
   clearStatusHookLogs(): number {
     const info = this.db.prepare('DELETE FROM status_hook_logs').run();
     return Number(info.changes);
+  }
+
+  private rowToFleetKBEntry(r: Row): FleetKBEntry {
+    const polRaw = String(r.polarity || 'positive').trim().toLowerCase();
+    const polarity: FleetKBEntry['polarity'] =
+      polRaw === 'negative' || polRaw === 'context' ? polRaw : 'positive';
+    const scopeRaw = String(r.scope_type || 'generic').trim().toLowerCase();
+    const scope_type: KBScopeType = scopeRaw === 'incident' ? 'incident' : 'generic';
+    const revRaw = String(r.review_status || 'pending').trim().toLowerCase();
+    const review_status: KBReviewStatus =
+      revRaw === 'approved' || revRaw === 'rejected' || revRaw === 'deleted' ? revRaw : 'pending';
+    return {
+      code: String(r.code),
+      title: String(r.title || ''),
+      component: String(r.component || ''),
+      category: String(r.category || 'methodology'),
+      polarity,
+      kind: String(r.kind || 'playbook'),
+      severity: String(r.severity || ''),
+      tags: parseJsonObject<string[]>(r.tags_json, []),
+      cve: String(r.cve || ''),
+      summary: String(r.summary || ''),
+      usage: String(r.usage || ''),
+      content: String(r.content || ''),
+      verified: Boolean(r.verified),
+      scope_type,
+      scope_reason: String(r.scope_reason || ''),
+      review_status,
+      origin_node_id: String(r.origin_node_id || ''),
+      origin_node_name: String(r.origin_node_name || ''),
+      source: String(r.source || 'agent'),
+      hit_count: Number(r.hit_count || 0),
+      synced_nodes: parseJsonObject<string[]>(r.synced_nodes_json, []),
+      created_at: String(r.created_at || ''),
+      updated_at: String(r.updated_at || ''),
+      last_synced_at: String(r.last_synced_at || ''),
+    };
+  }
+
+  listFleetKBEntries(filter?: {
+    q?: string;
+    review_status?: KBReviewStatus | 'all_active' | 'all';
+    scope_type?: KBScopeType;
+    polarity?: string;
+    component?: string;
+    include_deleted?: boolean;
+  }): FleetKBEntry[] {
+    const conds: string[] = [];
+    const args: Array<string | number> = [];
+    const status = filter?.review_status;
+    if (status && status !== 'all' && status !== 'all_active') {
+      conds.push('review_status = ?');
+      args.push(status);
+    } else if (!filter?.include_deleted && status !== 'all') {
+      conds.push("review_status <> 'deleted'");
+    }
+    if (filter?.scope_type === 'generic' || filter?.scope_type === 'incident') {
+      conds.push('scope_type = ?');
+      args.push(filter.scope_type);
+    }
+    if (filter?.polarity && (filter.polarity === 'positive' || filter.polarity === 'context' || filter.polarity === 'negative')) {
+      conds.push('polarity = ?');
+      args.push(filter.polarity);
+    }
+    if (filter?.component && filter.component.trim()) {
+      conds.push('LOWER(component) LIKE ?');
+      args.push(`%${filter.component.trim().toLowerCase()}%`);
+    }
+
+    const whereSQL = conds.length > 0 ? `WHERE ${conds.join(' AND ')}` : '';
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM fleet_kb_entries ${whereSQL}
+         ORDER BY CASE review_status WHEN 'pending' THEN 0 WHEN 'approved' THEN 1 WHEN 'rejected' THEN 2 ELSE 3 END ASC,
+                  hit_count DESC, updated_at DESC`,
+      )
+      .all(...args) as Row[];
+
+    let items = rows.map((r) => this.rowToFleetKBEntry(r));
+    const q = (filter?.q || '').trim().toLowerCase();
+    if (q) {
+      const tokens = q.split(/\s+/).filter(Boolean);
+      items = items.filter((it) => {
+        const hay = `${it.code} ${it.title} ${it.component} ${it.category} ${it.cve} ${it.summary} ${it.usage} ${it.content} ${it.tags.join(' ')} ${it.origin_node_name}`.toLowerCase();
+        return tokens.every((tok) => hay.includes(tok));
+      });
+    }
+    return items;
+  }
+
+  getFleetKBEntry(code: string): FleetKBEntry | null {
+    const k = String(code || '').trim().toLowerCase();
+    if (!k) return null;
+    const row = this.db.prepare('SELECT * FROM fleet_kb_entries WHERE LOWER(code) = ?').get(k) as Row | undefined;
+    return row ? this.rowToFleetKBEntry(row) : null;
+  }
+
+  upsertFleetKBEntry(input: {
+    code: string;
+    title: string;
+    component?: string;
+    category?: string;
+    polarity?: 'positive' | 'context' | 'negative';
+    kind?: string;
+    severity?: string;
+    tags?: string[];
+    cve?: string;
+    summary?: string;
+    usage?: string;
+    content?: string;
+    verified?: boolean;
+    scope_type?: KBScopeType;
+    scope_reason?: string;
+    review_status?: KBReviewStatus;
+    origin_node_id?: string;
+    origin_node_name?: string;
+    source?: string;
+    hit_count?: number;
+    synced_nodes?: string[];
+    created_at?: string;
+    last_synced_at?: string;
+    preserve_manual_review?: boolean;
+    allow_resurrect?: boolean;
+  }): { entry: FleetKBEntry; created: boolean; tombstone_skipped: boolean } {
+    const code = String(input.code || '').trim().toLowerCase();
+    if (!code) throw new Error('KB code is required');
+    const existing = this.getFleetKBEntry(code);
+    if (existing && existing.review_status === 'deleted' && !input.allow_resurrect) {
+      return { entry: existing, created: false, tombstone_skipped: true };
+    }
+
+    const ts = nowIso();
+    const mergedSynced = Array.from(
+      new Set([...(existing?.synced_nodes || []), ...(input.synced_nodes || [])].filter(Boolean)),
+    );
+    const keepMasterContent = Boolean(
+      input.preserve_manual_review &&
+        existing &&
+        (existing.review_status === 'approved' ||
+          existing.review_status === 'rejected' ||
+          existing.source === 'manual' ||
+          (existing.last_synced_at && existing.updated_at > existing.last_synced_at)),
+    );
+    const keepDecision = Boolean(
+      input.preserve_manual_review && existing && (existing.review_status === 'approved' || existing.review_status === 'rejected'),
+    );
+    const nextReviewStatus: KBReviewStatus = keepDecision
+      ? existing!.review_status
+      : (input.review_status ?? existing?.review_status ?? 'pending');
+    const nextScopeType: KBScopeType = keepMasterContent
+      ? existing!.scope_type
+      : (input.scope_type ?? existing?.scope_type ?? 'generic');
+    const nextScopeReason = keepMasterContent && existing?.scope_reason
+      ? existing.scope_reason
+      : (input.scope_reason ?? existing?.scope_reason ?? '');
+    const nextHitCount = Math.max(existing?.hit_count ?? 0, Math.max(0, Number(input.hit_count || 0)));
+    const nextVerified = Boolean(existing?.verified || input.verified);
+    const nextTags = keepMasterContent
+      ? existing!.tags
+      : input.tags && input.tags.length > 0
+        ? input.tags
+        : (existing?.tags ?? []);
+    const nextCreatedAt = existing?.created_at || input.created_at || ts;
+    const nextUpdatedAt = keepMasterContent ? existing!.updated_at : ts;
+    const nextLastSyncedAt = keepMasterContent
+      ? existing!.last_synced_at
+      : (input.last_synced_at ?? existing?.last_synced_at ?? '');
+
+    this.db
+      .prepare(
+        `INSERT INTO fleet_kb_entries (
+          code, title, component, category, polarity, kind, severity, tags_json, cve,
+          summary, usage, content, verified, scope_type, scope_reason, review_status,
+          origin_node_id, origin_node_name, source, hit_count, synced_nodes_json,
+          created_at, updated_at, last_synced_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(code) DO UPDATE SET
+          title = excluded.title,
+          component = excluded.component,
+          category = excluded.category,
+          polarity = excluded.polarity,
+          kind = excluded.kind,
+          severity = excluded.severity,
+          tags_json = excluded.tags_json,
+          cve = excluded.cve,
+          summary = excluded.summary,
+          usage = excluded.usage,
+          content = excluded.content,
+          verified = excluded.verified,
+          scope_type = excluded.scope_type,
+          scope_reason = excluded.scope_reason,
+          review_status = excluded.review_status,
+          origin_node_id = excluded.origin_node_id,
+          origin_node_name = excluded.origin_node_name,
+          source = excluded.source,
+          hit_count = excluded.hit_count,
+          synced_nodes_json = excluded.synced_nodes_json,
+          updated_at = excluded.updated_at,
+          last_synced_at = excluded.last_synced_at`,
+      )
+      .run(
+        code,
+        keepMasterContent ? existing!.title : input.title.trim(),
+        keepMasterContent ? existing!.component : (input.component ?? existing?.component ?? '').trim(),
+        keepMasterContent ? existing!.category : ((input.category ?? existing?.category ?? 'methodology').trim().toLowerCase() || 'methodology'),
+        keepMasterContent ? existing!.polarity : (input.polarity ?? existing?.polarity ?? 'positive'),
+        keepMasterContent ? existing!.kind : ((input.kind ?? existing?.kind ?? 'playbook').trim().toLowerCase() || 'playbook'),
+        keepMasterContent ? existing!.severity : (input.severity ?? existing?.severity ?? '').trim().toLowerCase(),
+        JSON.stringify(nextTags),
+        keepMasterContent ? existing!.cve : (input.cve ?? existing?.cve ?? '').trim(),
+        keepMasterContent ? existing!.summary : (input.summary ?? existing?.summary ?? '').trim(),
+        keepMasterContent ? existing!.usage : (input.usage ?? existing?.usage ?? '').trim(),
+        keepMasterContent ? existing!.content : (input.content ?? existing?.content ?? '').trim(),
+        nextVerified ? 1 : 0,
+        nextScopeType,
+        nextScopeReason,
+        nextReviewStatus,
+        keepMasterContent ? existing!.origin_node_id : (input.origin_node_id ?? existing?.origin_node_id ?? ''),
+        keepMasterContent ? existing!.origin_node_name : (input.origin_node_name ?? existing?.origin_node_name ?? ''),
+        keepMasterContent ? existing!.source : (input.source ?? existing?.source ?? 'agent'),
+        nextHitCount,
+        JSON.stringify(mergedSynced),
+        nextCreatedAt,
+        nextUpdatedAt,
+        nextLastSyncedAt,
+      );
+
+    return {
+      entry: this.getFleetKBEntry(code)!,
+      created: !existing,
+      tombstone_skipped: false,
+    };
+  }
+
+  updateFleetKBEntry(
+    code: string,
+    patch: Partial<{
+      title: string;
+      component: string;
+      category: string;
+      polarity: 'positive' | 'context' | 'negative';
+      kind: string;
+      severity: string;
+      tags: string[];
+      cve: string;
+      summary: string;
+      usage: string;
+      content: string;
+      verified: boolean;
+      scope_type: KBScopeType;
+      scope_reason: string;
+      review_status: KBReviewStatus;
+      synced_nodes: string[];
+      last_synced_at: string;
+    }>,
+  ): FleetKBEntry | null {
+    const existing = this.getFleetKBEntry(code);
+    if (!existing) return null;
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `UPDATE fleet_kb_entries SET
+          title = ?, component = ?, category = ?, polarity = ?, kind = ?, severity = ?,
+          tags_json = ?, cve = ?, summary = ?, usage = ?, content = ?, verified = ?,
+          scope_type = ?, scope_reason = ?, review_status = ?, synced_nodes_json = ?,
+          updated_at = ?, last_synced_at = ?
+         WHERE code = ?`,
+      )
+      .run(
+        patch.title !== undefined ? patch.title.trim() : existing.title,
+        patch.component !== undefined ? patch.component.trim() : existing.component,
+        patch.category !== undefined ? patch.category.trim().toLowerCase() : existing.category,
+        patch.polarity !== undefined ? patch.polarity : existing.polarity,
+        patch.kind !== undefined ? patch.kind.trim().toLowerCase() : existing.kind,
+        patch.severity !== undefined ? patch.severity.trim().toLowerCase() : existing.severity,
+        JSON.stringify(patch.tags !== undefined ? patch.tags : existing.tags),
+        patch.cve !== undefined ? patch.cve.trim() : existing.cve,
+        patch.summary !== undefined ? patch.summary.trim() : existing.summary,
+        patch.usage !== undefined ? patch.usage.trim() : existing.usage,
+        patch.content !== undefined ? patch.content.trim() : existing.content,
+        (patch.verified !== undefined ? patch.verified : existing.verified) ? 1 : 0,
+        patch.scope_type !== undefined ? patch.scope_type : existing.scope_type,
+        patch.scope_reason !== undefined ? patch.scope_reason : existing.scope_reason,
+        patch.review_status !== undefined ? patch.review_status : existing.review_status,
+        JSON.stringify(patch.synced_nodes !== undefined ? patch.synced_nodes : existing.synced_nodes),
+        ts,
+        patch.last_synced_at !== undefined ? patch.last_synced_at : existing.last_synced_at,
+        existing.code,
+      );
+    return this.getFleetKBEntry(existing.code);
+  }
+
+  markFleetKBDeleted(code: string): FleetKBEntry | null {
+    const existing = this.getFleetKBEntry(code);
+    if (!existing) return null;
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `UPDATE fleet_kb_entries SET review_status = 'deleted', synced_nodes_json = '[]', updated_at = ? WHERE code = ?`,
+      )
+      .run(ts, existing.code);
+    return this.getFleetKBEntry(existing.code);
+  }
+
+  purgeFleetKBEntry(code: string): boolean {
+    const k = String(code || '').trim().toLowerCase();
+    if (!k) return false;
+    const info = this.db.prepare('DELETE FROM fleet_kb_entries WHERE LOWER(code) = ?').run(k);
+    return Number(info.changes) > 0;
+  }
+
+  getFleetKBStats(): FleetKBStats {
+    const rows = this.db
+      .prepare('SELECT review_status, scope_type, COUNT(*) AS cnt FROM fleet_kb_entries GROUP BY review_status, scope_type')
+      .all() as Array<{ review_status: string; scope_type: string; cnt: number }>;
+    const stats: FleetKBStats = {
+      total: 0,
+      approved: 0,
+      pending: 0,
+      rejected: 0,
+      deleted: 0,
+      generic: 0,
+      incident: 0,
+    };
+    for (const r of rows) {
+      const cnt = Number(r.cnt || 0);
+      if (r.review_status === 'deleted') {
+        stats.deleted += cnt;
+        continue;
+      }
+      stats.total += cnt;
+      if (r.review_status === 'approved') stats.approved += cnt;
+      else if (r.review_status === 'rejected') stats.rejected += cnt;
+      else stats.pending += cnt;
+      if (r.scope_type === 'incident') stats.incident += cnt;
+      else stats.generic += cnt;
+    }
+    return stats;
   }
 }

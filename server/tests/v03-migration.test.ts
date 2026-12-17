@@ -97,8 +97,8 @@ test('v03_lite env, 2-container compose (pgdata_v03), SELinux overlay, and arch 
   assert.ok(compose.includes('- ./data:/app/data'));
   assert.ok(compose.includes('- ./skills:/app/skills'));
   const [, pgSection = '', artexSection = ''] = compose.split(/\n  (?:postgres|artex):\n/);
-  assert.ok(pgSection.includes('mem_limit: ${POSTGRES_MEM_LIMIT:-512m}'));
-  assert.ok(pgSection.includes('memswap_limit: ${POSTGRES_MEMSWAP_LIMIT:-768m}'));
+  assert.ok(pgSection.includes('mem_limit: ${POSTGRES_MEM_LIMIT:-1536m}'));
+  assert.ok(pgSection.includes('memswap_limit: ${POSTGRES_MEMSWAP_LIMIT:-2048m}'));
   assert.equal(pgSection.includes('6963m'), false);
   assert.ok(artexSection.includes('mem_limit: ${ARTEX_MEM_LIMIT:-6963m}'));
   assert.ok(artexSection.includes('memswap_limit: ${ARTEX_MEMSWAP_LIMIT:-7168m}'));

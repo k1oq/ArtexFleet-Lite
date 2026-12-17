@@ -6,6 +6,7 @@ import { loadConfig } from './config.js';
 import { loadOrCreateMasterKey } from './crypto.js';
 import { FleetDB } from './db.js';
 import { FleetOrchestrator } from './deployer.js';
+import { FleetKBSyncService } from './kb-sync.js';
 import { EgressProxyBridge } from './egress-proxy-bridge.js';
 import { ProbeEgressRouter } from './probe-egress-router.js';
 import { createApiApp } from './routes.js';
@@ -33,7 +34,8 @@ function main(): void {
   const orchestrator = new FleetOrchestrator(db, config, tunnels, artexClient);
   const probeEgressRouter = new ProbeEgressRouter(db, tunnels);
   const egressProxyBridge = new EgressProxyBridge(probeEgressRouter);
-  const scheduler = new AutoSyncScheduler(db, orchestrator);
+  const kbSync = new FleetKBSyncService(db, artexClient);
+  const scheduler = new AutoSyncScheduler(db, orchestrator, { kbSync });
 
   const app = createApiApp({
     config,
@@ -44,6 +46,7 @@ function main(): void {
     artexClient,
     orchestrator,
     scheduler,
+    kbSync,
     probeEgressRouter,
     egressProxyBridge,
   });
@@ -64,7 +67,7 @@ function main(): void {
   nodeProxies.attachUpgradeHandler(server);
 
   const shutdown = () => {
-    console.log('\n[ArtexFleet] Shutting down...');
+    console.log('\n[ArtexFleet Lite] Shutting down...');
     scheduler.stop();
     egressProxyBridge.close();
     probeEgressRouter.closeAll();

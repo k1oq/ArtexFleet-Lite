@@ -242,6 +242,9 @@ test('targeted re-probe supports single item, multi-item group, zeroCostOnly inh
   assert.equal(singleBody.results.length, 1);
   assert.equal(singleBody.results[0].tier, 'invalid');
   assert.deepEqual(probeCalls, [{ secret: keyA, zeroCostOnly: false }]);
+  // Auto-archive invalid key by default, then restore it before testing multi-item active group re-probe
+  assert.equal(db.listArchivedCredentials().some((c) => c.secret === keyA), true);
+  db.restoreDismissedCredentials([{ secret: keyA, domain: 'a.example.com', username: '' }]);
 
   // 2) Enable persistent zero_cost_only setting and verify multi-item group targeted re-probe via secrets inherits it and skips untouched keyC
   const zeroToggleRes = await fetch(`${panelUrl}/api/sessions/credentials/ai-classify`, {

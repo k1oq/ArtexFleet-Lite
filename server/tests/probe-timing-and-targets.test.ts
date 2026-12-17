@@ -49,15 +49,15 @@ function mockResp(status: number, body: unknown, headers: Record<string, string>
   };
 }
 
-test('FleetDB persists auto_probe_timing (default Scheme B after_task_done) and per-provider target_probe_models', () => {
+test('FleetDB persists auto_probe_timing (default realtime) and per-provider target_probe_models', () => {
   const { dir, db } = createTempDb();
   try {
     assert.equal(db.getCredentialProbeAutoTiming(), DEFAULT_CREDENTIAL_PROBE_AUTO_TIMING);
-    assert.equal(db.getCredentialProbeAutoTiming(), 'after_task_done');
-    assert.equal(db.setCredentialProbeAutoTiming('realtime'), 'realtime');
     assert.equal(db.getCredentialProbeAutoTiming(), 'realtime');
     assert.equal(db.setCredentialProbeAutoTiming('after_task_done'), 'after_task_done');
     assert.equal(db.getCredentialProbeAutoTiming(), 'after_task_done');
+    assert.equal(db.setCredentialProbeAutoTiming('realtime'), 'realtime');
+    assert.equal(db.getCredentialProbeAutoTiming(), 'realtime');
 
     const defaults = db.getCredentialProbeTargetModels();
     assert.deepEqual(defaults, DEFAULT_CREDENTIAL_PROBE_TARGET_MODELS);
@@ -126,9 +126,9 @@ test('probeCredentialLive prioritizes configured flagship models, fixes gpt-6 ma
       return mockResp(200, { choices: [{ message: { content: '1' } }] });
     },
   });
-  assert.equal(oaiRegular.tier, 'paid');
+  assert.equal(oaiRegular.tier, 'free');
   assert.deepEqual(oaiTried, ['gpt-6.3-astra', 'gpt-6-luna']);
-  assert.match(oaiRegular.summary, /常规付费.*gpt-6-luna.*无gpt-6\.3-astra/);
+  assert.match(oaiRegular.summary, /低阶可用.*gpt-6-luna.*无gpt-6\.3-astra/);
 
   // 3. Custom OpenAI model name without gpt-5/6 prefix auto-retries with max_completion_tokens on 400 unsupported_parameter
   let astraAttempts = 0;
@@ -206,9 +206,9 @@ test('probeCredentialLive prioritizes configured flagship models, fixes gpt-6 ma
       },
     },
   );
-  assert.equal(antDowngrade.tier, 'paid');
+  assert.equal(antDowngrade.tier, 'free');
   assert.deepEqual(antTried2, ['claude-fable-5-2', 'claude-opus-5-5', 'claude-sonnet-4-6']);
-  assert.match(antDowngrade.summary, /常规付费.*claude-sonnet-4-6.*无claude-fable-5-2/);
+  assert.match(antDowngrade.summary, /低阶可用.*claude-sonnet-4-6.*无claude-fable-5-2/);
 
   // 5. AWS Bedrock ABSK highlights configured flagship model via real Converse inference
   const bedrockRes = await probeCredentialLive(
@@ -271,6 +271,7 @@ test('Scheme B (after_task_done) defers running-task keys until task finishes wh
   );
 
   try {
+    db.setCredentialProbeAutoTiming('after_task_done');
     db.setCredentialProbeSkipProviders([]);
     const node = db.createNode({
       name: 'node-scheme-b',

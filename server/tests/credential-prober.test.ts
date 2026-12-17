@@ -2103,8 +2103,8 @@ test('probeCredentialLive classifies Gemini and Vertex AI keys into 大额(4-neo
       },
     },
   );
-  assert.equal(gemSmall.tier, 'paid');
-  assert.match(gemSmall.summary, /小额.*无4-neon/);
+  assert.equal(gemSmall.tier, 'free');
+  assert.match(gemSmall.summary, /免费\/低阶.*无4-neon/);
   assert.ok(!(gemSmall.models_sample || []).includes('gemini-4-neon'));
 
   // 3. Vertex Express Key big vs small
@@ -2149,8 +2149,8 @@ test('probeCredentialLive classifies Gemini and Vertex AI keys into 大额(4-neo
       },
     },
   );
-  assert.equal(vExpSmall.tier, 'paid');
-  assert.match(vExpSmall.summary, /Vertex小额.*无4-neon/);
+  assert.equal(vExpSmall.tier, 'free');
+  assert.match(vExpSmall.summary, /仅低阶可用.*无4-neon/);
 
   // 4. Vertex SA JSON big (gemini-4-neon 200 with candidates)
   const { privateKey } = crypto.generateKeyPairSync('rsa', {
@@ -2259,8 +2259,8 @@ test('probeCredentialLive classifies Gemini and Vertex AI keys into 大额(4-neo
       },
     },
   );
-  assert.equal(vSaFallback.tier, 'paid');
-  assert.match(vSaFallback.summary, /Vertex小额\(无4-neon\)·参考US·2025-07/);
+  assert.equal(vSaFallback.tier, 'free');
+  assert.match(vSaFallback.summary, /仅低阶可用\(无4-neon\)·参考US·2025-07/);
 });
 
 test('probeCredentialLive Vertex hardened checks (billing, closed account, 403/429 inference, quota RPM, Claude, 4-neon 429, zeroCost) & same-project dedup', async () => {
@@ -2480,7 +2480,7 @@ test('probeCredentialLive Vertex hardened checks (billing, closed account, 403/4
       },
     },
   );
-  assert.equal(trialRes.tier, 'paid');
+  assert.equal(trialRes.tier, 'free');
   assert.match(trialRes.summary, /疑似试用/);
 
   // 7. gemini-2.5-flash 200, gemini-4-neon 429 -> 'paid' with '4-neon限流' (NOT '小额(无4-neon)')
@@ -2660,8 +2660,8 @@ test('Top-Down Early-Exit probing stops on flagship success and falls back clean
       },
     },
   );
-  assert.equal(gemFallback.tier, 'paid');
-  assert.match(gemFallback.summary, /小额可用\(无4-neon\)/);
+  assert.equal(gemFallback.tier, 'free');
+  assert.match(gemFallback.summary, /免费\/低阶.*无4-neon/);
   assert.ok(!gemFallback.models_sample?.includes('gemini-4-neon'));
   assert.ok(gemFallback.models_sample?.includes('gemini-3.1-flash-lite'));
   assert.ok(gemFallbackPosts.some((u) => u.includes('gemini-4-neon:generateContent')));
@@ -2944,7 +2944,7 @@ test('Prober v2: sweet-spot anchors, error-scope circuit breaking, and lazy Vert
       },
     },
   );
-  assert.equal(gemSkipNeon.tier, 'paid');
+  assert.equal(gemSkipNeon.tier, 'free');
   assert.equal(gemSkipNeonPosts.length, 1);
   assert.ok(gemSkipNeonPosts[0].includes('gemini-3.1-flash-lite:generateContent'));
 
@@ -2959,7 +2959,7 @@ test('Prober v2: sweet-spot anchors, error-scope circuit breaking, and lazy Vert
       },
     },
   );
-  assert.equal(gemTransient429.tier, 'paid');
+  assert.equal(gemTransient429.tier, 'free');
   assert.match(gemTransient429.summary, /限流429/);
   assert.equal(gemTransientPosts.length, 1);
 
@@ -3016,7 +3016,7 @@ test('Prober v2: sweet-spot anchors, error-scope circuit breaking, and lazy Vert
       return mockResp(404, {});
     },
   });
-  assert.equal(saSmall.tier, 'paid');
+  assert.equal(saSmall.tier, 'free');
   assert.equal(smallClaudeCalls, 0);
 
   let disabledOptClaudeCalls = 0;
@@ -3751,7 +3751,7 @@ test('AQ.Ab8 dual-endpoint probing rescues Google AI Studio keys and phase3 drop
     },
   );
   assert.equal(rescuedRes.probed, true);
-  assert.equal(rescuedRes.tier, 'paid');
+  assert.equal(rescuedRes.tier, 'free');
   assert.equal(rescuedRes.sub_provider, 'Gemini');
   assert.ok(hitUrls.some((u) => u.includes('aiplatform.googleapis.com')));
   assert.ok(hitUrls.some((u) => u.includes('generativelanguage.googleapis.com')));
@@ -3898,7 +3898,7 @@ test('P0+P1 prober & extractor handle Azure Claude/APIM/Foundry/Responses, Anthr
       },
     },
   );
-  assert.equal(azClaudeStepDown.tier, 'paid');
+  assert.equal(azClaudeStepDown.tier, 'free');
   assert.equal(azClaudeStepDown.sub_provider, 'Azure Claude');
   assert.deepEqual(azClaudeModelsTried, ['claude-fable-5-2', 'claude-sonnet-4-6']);
 
@@ -4102,7 +4102,7 @@ test('P0+P1 prober & extractor handle Azure Claude/APIM/Foundry/Responses, Anthr
       },
     },
   );
-  assert.equal(gemFastOrderRes.tier, 'paid');
+  assert.equal(gemFastOrderRes.tier, 'free');
   assert.match(gemFastOrderRes.summary, /gemini-3\.5-flash-lit/);
   assert.equal(gemFastOrderCalls.length, 2);
   assert.ok(gemFastOrderCalls[1].includes('gemini-3.5-flash-lite:generateContent'));
@@ -4191,4 +4191,201 @@ test('extracts and probes Google-Antigravity-Plan auth_json from native and CLIP
   assert.equal(liveRes.probed, true);
   assert.equal(liveRes.tier, 'paid');
   assert.match(liveRes.summary, /ops@darmist\.com/);
+});
+
+test('probeCredentialLive classifies third-party relay 403 quota/disabled/WAF, 503 no-channel step-down, and 405/404 non-chat endpoints', async () => {
+  const quota403 = await probeCredentialLive(
+    makeCred({
+      kind: 'relay_api_key',
+      provider_group: 'other',
+      secret: 'relay|https://quota403.relay.net/v1|sk-8Kp3mN9qR2vT5xW7zA1cD4fG6hJ0kL2pQ5sT8uV',
+    }),
+    {
+      httpRequest: async (req) => {
+        if (req.url.endsWith('/models')) return { status: 200, headers: {}, body: JSON.stringify({ data: [{ id: 'gpt-4o' }] }) };
+        return {
+          status: 403,
+          headers: {},
+          body: JSON.stringify({ error: { code: 'insufficient_user_quota', type: 'new_api_error', message: '用户额度不足, 剩余额度: $0.000000' } }),
+        };
+      },
+    },
+  );
+  assert.equal(quota403.probed, true);
+  assert.equal(quota403.tier, 'free');
+  assert.match(quota403.summary, /零余额|欠费/);
+
+  const step503 = await probeCredentialLive(
+    makeCred({
+      kind: 'relay_api_key',
+      provider_group: 'other',
+      secret: 'relay|https://step503.relay.net/v1|sk-9Lq4nP0sU3wX6yZ8bB2eF5gH7jK1mN3rS6vW9xY',
+    }),
+    {
+      targetModels: { openai: ['gpt-6.3-astra'] },
+      httpRequest: async (req) => {
+        if (req.url.endsWith('/models')) {
+          return { status: 200, headers: {}, body: JSON.stringify({ data: [{ id: 'gpt-6.3-astra' }, { id: 'gpt-4o' }] }) };
+        }
+        const parsed = JSON.parse(req.body || '{}') as { model?: string };
+        if (parsed.model === 'gpt-6.3-astra') {
+          return {
+            status: 503,
+            headers: {},
+            body: JSON.stringify({ error: { code: 'model_not_found', message: 'No available channel for model gpt-6.3-astra under group default' } }),
+          };
+        }
+        return { status: 200, headers: {}, body: JSON.stringify({ choices: [{ message: { content: 'ok' } }] }) };
+      },
+    },
+  );
+  assert.equal(step503.probed, true);
+  assert.equal(step503.tier, 'paid');
+
+  const dead503 = await probeCredentialLive(
+    makeCred({
+      kind: 'relay_api_key',
+      provider_group: 'other',
+      secret: 'relay|https://dead503.relay.net/v1|sk-7Jm2lK8pQ1tV4wY6zC9dF3gH5jM8nP0rT4vX7yZ',
+    }),
+    {
+      httpRequest: async (req) => {
+        if (req.url.endsWith('/models')) return { status: 200, headers: {}, body: JSON.stringify({ data: [{ id: 'gpt-4o' }] }) };
+        return {
+          status: 503,
+          headers: {},
+          body: JSON.stringify({ error: { code: 'model_not_found', message: 'No available channel for model gpt-4o under group default' } }),
+        };
+      },
+    },
+  );
+  assert.equal(dead503.probed, true);
+  assert.equal(dead503.tier, 'invalid');
+  assert.equal(dead503.summary, '实测503无可用渠道');
+
+  const method405 = await probeCredentialLive(
+    makeCred({
+      kind: 'relay_api_key',
+      provider_group: 'other',
+      secret: 'relay|https://method405.relay.net/v1|sk-6Hk1jG7nM0sR3uW5yA8bE2fH4jL7pQ9sU3wZ6xB',
+    }),
+    {
+      httpRequest: async (req) => {
+        if (req.url.endsWith('/models')) return { status: 200, headers: {}, body: JSON.stringify({ data: [{ id: 'gpt-4o' }] }) };
+        return { status: 405, headers: {}, body: JSON.stringify({ detail: 'Method Not Allowed' }) };
+      },
+    },
+  );
+  assert.equal(method405.probed, true);
+  assert.equal(method405.tier, 'invalid');
+  assert.equal(method405.summary, '实测405非标准对话接口');
+
+  const waf403 = await probeCredentialLive(
+    makeCred({
+      kind: 'relay_api_key',
+      provider_group: 'other',
+      secret: 'relay|https://waf403.relay.net/v1|sk-5Gj0hF6mL9rQ2tV4xZ7aD1eG3hK6nP8rT2vY5wA',
+    }),
+    {
+      httpRequest: async (req) => {
+        if (req.url.endsWith('/models')) return { status: 200, headers: {}, body: JSON.stringify({ data: [{ id: 'gpt-4o' }] }) };
+        return { status: 403, headers: {}, body: '<!DOCTYPE html><html><title>Just a moment...</title><body>Cloudflare</body></html>' };
+      },
+    },
+  );
+  assert.equal(waf403.probed, true);
+  assert.equal(waf403.tier, 'unverified');
+
+  const disabled403 = await probeCredentialLive(
+    makeCred({
+      kind: 'relay_api_key',
+      provider_group: 'other',
+      secret: 'relay|https://disabled403.relay.net/v1|sk-4Fi9gE5kK8qP1sU3wY6zC0dF2gJ5mN7qS1uX4vZ',
+    }),
+    {
+      httpRequest: async (req) => {
+        if (req.url.endsWith('/models')) return { status: 200, headers: {}, body: JSON.stringify({ data: [{ id: 'gpt-4o' }] }) };
+        return { status: 403, headers: {}, body: JSON.stringify({ error: { message: '当前令牌已禁用' } }) };
+      },
+    },
+  );
+  assert.equal(disabled403.probed, true);
+  assert.equal(disabled403.tier, 'invalid');
+
+  const notfound404 = await probeCredentialLive(
+    makeCred({
+      kind: 'relay_api_key',
+      provider_group: 'other',
+      secret: 'relay|https://notfound404.relay.net/v1|sk-3Eh8fD4jJ7pN0rT2vX5yB9cE1fH4lM6pR0tW3uY',
+    }),
+    {
+      httpRequest: async (req) => {
+        if (req.url.endsWith('/models')) return { status: 200, headers: {}, body: JSON.stringify({ data: [{ id: 'gpt-4o' }] }) };
+        return { status: 404, headers: {}, body: JSON.stringify({ detail: 'Not Found' }) };
+      },
+    },
+  );
+  assert.equal(notfound404.probed, true);
+  assert.equal(notfound404.tier, 'invalid');
+  assert.equal(notfound404.summary, '实测404无对话接口');
+
+  // Public third-party ECONNREFUSED -> invalid & cached by host:port; official/private ECONNREFUSED stays unverified
+  const ctx = createProbeBatchContext();
+  let refusedCalls = 0;
+  const refusedHttp: ProbeHttpRequestFn = async (req) => {
+    if (req.url.includes('dead-port-relay.net:9000')) {
+      refusedCalls += 1;
+      const err = new Error('connect ECONNREFUSED 203.0.113.77:9000') as NodeJS.ErrnoException;
+      err.code = 'ECONNREFUSED';
+      throw err;
+    }
+    if (req.url.includes('10.20.30.40:8000') || req.url.includes('api.openai.com')) {
+      const err = new Error('connect ECONNREFUSED') as NodeJS.ErrnoException;
+      err.code = 'ECONNREFUSED';
+      throw err;
+    }
+    throw new Error(`Unexpected URL: ${req.url}`);
+  };
+  const r1 = await probeCredentialLive(
+    makeCred({
+      kind: 'relay_api_key',
+      provider_group: 'other',
+      secret: 'relay|https://dead-port-relay.net:9000/v1|sk-2Dg7eC3iI6oM9qS1uW4xA8bD0eG3kL5oQ9sV2tX',
+    }),
+    { batchContext: ctx, httpRequest: refusedHttp },
+  );
+  assert.equal(r1.probed, true);
+  assert.equal(r1.tier, 'invalid');
+  assert.equal(r1.summary, '实测端口拒绝连接(已下线)');
+  assert.equal(refusedCalls, 1);
+
+  const r2 = await probeCredentialLive(
+    makeCred({
+      kind: 'relay_api_key',
+      provider_group: 'other',
+      secret: 'relay|https://dead-port-relay.net:9000/v1|sk-1Cf6dB2hH5nL8pR0tV3wZ7aC9dF2jK4nP8rU1sW',
+    }),
+    { batchContext: ctx, httpRequest: refusedHttp },
+  );
+  assert.equal(r2.probed, true);
+  assert.equal(r2.tier, 'invalid');
+  assert.equal(refusedCalls, 1, '2nd probe on same host:port must short-circuit with 0 HTTP calls');
+
+  const officialRefused = await probeCredentialLive(
+    makeCred({ kind: 'openai_key', provider_group: 'oai', secret: 'sk-proj-' + 'OfficialConnRefused9A8b7C6d5E4f3G2h1J0k9L8' }),
+    { batchContext: ctx, httpRequest: refusedHttp },
+  );
+  assert.equal(officialRefused.probed, false);
+  assert.equal(officialRefused.tier, 'unverified');
+
+  const privateRefused = await probeCredentialLive(
+    makeCred({
+      kind: 'relay_api_key',
+      provider_group: 'other',
+      secret: 'relay|http://10.20.30.40:8000/v1|sk-0Be5cA1gG4mK7oQ9sU2vY6zB8cE1iJ3mO7qT0rV',
+    }),
+    { allowPrivateUrlForTest: true, batchContext: ctx, httpRequest: refusedHttp },
+  );
+  assert.equal(privateRefused.probed, false);
+  assert.equal(privateRefused.tier, 'unverified');
 });

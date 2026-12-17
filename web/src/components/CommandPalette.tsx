@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BookOpen,
   Cpu,
   ExternalLink,
   FileSpreadsheet,
@@ -94,7 +95,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       { id: 'nav:llm', group: '导航', title: '模型', subtitle: '模型模板与网关', icon: Cpu, run: () => onNavigate('llm') },
       { id: 'nav:ops', group: '导航', title: '运维', subtitle: '启停、技能同步与备份', icon: RefreshCw, run: () => onNavigate('ops') },
       { id: 'nav:templates', group: '导航', title: '模板', subtitle: '任务模板与附件', icon: FileText, run: () => onNavigate('templates') },
-      { id: 'nav:dispatch', group: '导航', title: '派发', subtitle: '新建与批量派发', icon: Layers, run: () => onNavigate('dispatch') },
+      { id: 'nav:kb', group: '导航', title: '知识库', subtitle: '主控 KB 审核、通用/事件分级与同步', icon: BookOpen, run: () => onNavigate('kb') },
+      { id: 'nav:dispatch', group: '导航', title: '派发', subtitle: '队列循环与批量派发', icon: Layers, run: () => onNavigate('dispatch') },
       { id: 'nav:sessions', group: '导航', title: '会话', subtitle: '对话、战果与凭据', icon: MessageSquare, run: () => onNavigate('sessions') },
       { id: 'nav:reports', group: '导航', title: '报告', subtitle: '查看与导出报告', icon: FileSpreadsheet, run: () => onNavigate('reports') },
       { id: 'nav:command', group: '导航', title: '审批', subtitle: '拦截审批与模型状态', icon: RefreshCw, run: () => onNavigate('command') },
