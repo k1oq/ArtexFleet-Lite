@@ -1,11 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
+  CornerDownLeft,
   Cpu,
   ExternalLink,
-  FileSpreadsheet,
   FileText,
-  Layers,
   Link2,
   MessageSquare,
   Moon,
@@ -13,14 +12,16 @@ import {
   RefreshCw,
   ScrollText,
   Search,
+  Send,
   Server,
   Settings,
-  Sliders,
-  Sparkles,
+  ShieldCheck,
   Sun,
-  Terminal,
+  Zap,
 } from 'lucide-react';
-import type { FleetEnabledModules, FleetUiMode, NavTab, NodePublic, TaskTemplateRecord } from '../types';
+import type { NavTab, NodePublic, TaskTemplateRecord } from '../types';
+import type { SettingsCategory } from './FleetSettingsModal';
+import { APPLE_TINTS, AppleIconBadge, AppleKbd, registerTopEscapeHandler } from './AppleKit';
 import { StatusBadge } from './StatusBadge';
 
 export interface CommandItem {
@@ -33,14 +34,14 @@ export interface CommandItem {
   run: () => void;
 }
 
-interface CommandPaletteProps {
+export interface CommandPaletteProps {
   open: boolean;
   onClose: () => void;
   nodes: NodePublic[];
   taskTemplates: TaskTemplateRecord[];
   theme: 'dark' | 'light';
-  uiMode?: FleetUiMode;
-  enabledModules?: FleetEnabledModules;
+  pendingCount?: number;
+  tunnelsCount?: number;
   onNavigate: (tab: NavTab) => void;
   onOpenSession: (nodeId: string, taskId?: string) => void;
   onEnterNodePanel: (node: NodePublic) => void;
@@ -49,19 +50,33 @@ interface CommandPaletteProps {
   onSyncCluster: () => void;
   onCollectSessions: () => void;
   onOpenTunnels: () => void;
-  onOpenSettings?: () => void;
-  onToggleUiMode?: () => void;
+  onOpenApprovals?: () => void;
+  onOpenSettings?: (category?: SettingsCategory) => void;
   onToggleTheme: () => void;
 }
 
+/** Display order + tile tint for each Spotlight section. */
+const GROUP_ORDER: Array<CommandItem['group']> = ['导航', '快捷操作', '节点', '模板'];
+const GROUP_TINT: Record<CommandItem['group'], string> = {
+  导航: APPLE_TINTS.blue,
+  快捷操作: APPLE_TINTS.graphite,
+  节点: APPLE_TINTS.green,
+  模板: APPLE_TINTS.indigo,
+};
+
+/**
+ * Spotlight-style command palette (search-fields.md, searching.md).
+ * Floating functional layer → Liquid Glass; results grouped by section with
+ * quiet headers; keyboard selection uses the macOS accent selection highlight.
+ */
 export const CommandPalette: React.FC<CommandPaletteProps> = ({
   open,
   onClose,
   nodes,
   taskTemplates,
   theme,
-  uiMode = 'simple',
-  enabledModules,
+  pendingCount = 0,
+  tunnelsCount = 0,
   onNavigate,
   onOpenSession,
   onEnterNodePanel,
@@ -70,78 +85,113 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onSyncCluster,
   onCollectSessions,
   onOpenTunnels,
+  onOpenApprovals,
   onOpenSettings,
-  onToggleUiMode,
   onToggleTheme,
 }) => {
   const [query, setQuery] = useState('');
   const [activeIdx, setActiveIdx] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const itemRefs = useRef<Map<number, HTMLButtonElement>>(new Map());
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
-    if (open) {
-      setQuery('');
-      setActiveIdx(0);
-      window.setTimeout(() => inputRef.current?.focus(), 20);
-    }
+    if (!open) return;
+    setQuery('');
+    setActiveIdx(0);
+    const timer = window.setTimeout(() => inputRef.current?.focus(), 20);
+    const unregisterEsc = registerTopEscapeHandler(() => onCloseRef.current());
+    return () => {
+      window.clearTimeout(timer);
+      unregisterEsc();
+    };
   }, [open]);
 
   const allItems = useMemo<CommandItem[]>(() => {
-    const rawPages: CommandItem[] = [
-      { id: 'nav:dashboard', group: '导航', title: '总览', subtitle: '节点状态与统计', icon: Layers, run: () => onNavigate('dashboard') },
-      { id: 'nav:connect', group: '导航', title: '接入', subtitle: 'URL 直连与 SSH 纳管', icon: Link2, run: () => onNavigate('connect') },
-      { id: 'nav:nodes', group: '导航', title: '节点', subtitle: '服务器与环境探测', icon: Server, run: () => onNavigate('nodes') },
-      { id: 'nav:deploy', group: '导航', title: '部署', subtitle: '批量部署节点', icon: Terminal, run: () => onNavigate('deploy') },
-      { id: 'nav:llm', group: '导航', title: '模型', subtitle: '模型模板与网关', icon: Cpu, run: () => onNavigate('llm') },
-      { id: 'nav:ops', group: '导航', title: '运维', subtitle: '启停、技能同步与备份', icon: RefreshCw, run: () => onNavigate('ops') },
-      { id: 'nav:templates', group: '导航', title: '模板', subtitle: '任务模板与附件', icon: FileText, run: () => onNavigate('templates') },
-      { id: 'nav:kb', group: '导航', title: '知识库', subtitle: '主控 KB 审核、通用/事件分级与同步', icon: BookOpen, run: () => onNavigate('kb') },
-      { id: 'nav:dispatch', group: '导航', title: '派发', subtitle: '队列循环与批量派发', icon: Layers, run: () => onNavigate('dispatch') },
-      { id: 'nav:sessions', group: '导航', title: '会话', subtitle: '对话、战果与凭据', icon: MessageSquare, run: () => onNavigate('sessions') },
-      { id: 'nav:reports', group: '导航', title: '报告', subtitle: '查看与导出报告', icon: FileSpreadsheet, run: () => onNavigate('reports') },
-      { id: 'nav:command', group: '导航', title: '审批', subtitle: '拦截审批与模型状态', icon: RefreshCw, run: () => onNavigate('command') },
-      { id: 'nav:cluster', group: '导航', title: '漏洞', subtitle: '漏洞汇总与任务控制', icon: Layers, run: () => onNavigate('cluster') },
-      { id: 'nav:logs', group: '导航', title: '日志', subtitle: '操作、作业与容器日志', icon: ScrollText, run: () => onNavigate('logs') },
+    const pages: CommandItem[] = [
+      { id: 'nav:sessions', group: '导航', title: '会话', subtitle: '对话、凭据、账号池与 Slack', icon: MessageSquare, run: () => onNavigate('sessions') },
+      { id: 'nav:dispatch', group: '导航', title: '派发', subtitle: '上传资产清单与空闲自动满载循环', icon: Send, run: () => onNavigate('dispatch') },
+      { id: 'nav:templates', group: '导航', title: '管理模板', subtitle: '任务模板与附件管理', icon: FileText, run: () => onNavigate('templates') },
+      { id: 'nav:nodes', group: '导航', title: '节点', subtitle: '服务器、接入部署与运维', icon: Server, run: () => onNavigate('nodes') },
+      { id: 'nav:llm', group: '导航', title: '模型', subtitle: '工作模型与网关接入', icon: Cpu, run: () => onNavigate('llm') },
+      { id: 'nav:probe', group: '导航', title: '验活模型', subtitle: '各平台自动验活目标模型', icon: Zap, run: () => onNavigate('probe') },
     ];
-    const pages = enabledModules
-      ? rawPages.filter((p) => {
-          const k = p.id.replace('nav:', '');
-          return k in enabledModules ? enabledModules[k as keyof FleetEnabledModules] !== false : true;
-        })
-      : rawPages;
 
     const quick: CommandItem[] = [
-      { id: 'act:sync', group: '快捷操作', title: '同步集群数据', subtitle: '刷新任务、漏洞与待审批', icon: RefreshCw, run: onSyncCluster },
+      ...(onOpenApprovals
+        ? [
+            {
+              id: 'act:approvals',
+              group: '快捷操作' as const,
+              title: '待审批',
+              subtitle: pendingCount > 0 ? `${pendingCount} 项工具拦截或扩域等待确认` : '查看审批与扩域请求',
+              badge: pendingCount > 0 ? String(pendingCount) : undefined,
+              icon: ShieldCheck,
+              run: onOpenApprovals,
+            },
+          ]
+        : []),
+      {
+        id: 'act:add-node',
+        group: '快捷操作',
+        title: '添加 / 部署节点',
+        subtitle: 'URL 直连纳管或 SSH 一键部署',
+        icon: Link2,
+        run: () => onNavigate('connect'),
+      },
+      { id: 'act:sync', group: '快捷操作', title: '同步集群数据', subtitle: '刷新节点状态、任务与待审批', icon: RefreshCw, run: onSyncCluster },
       { id: 'act:collect-sess', group: '快捷操作', title: '同步会话索引', subtitle: '拉取各节点任务会话状态', icon: MessageSquare, run: onCollectSessions },
-      { id: 'act:tunnels', group: '快捷操作', title: 'SSH 隧道', subtitle: '查看活跃端口转发', icon: Network, run: onOpenTunnels },
+      {
+        id: 'act:tunnels',
+        group: '快捷操作',
+        title: 'SSH 隧道',
+        subtitle: '查看与管理活跃端口转发',
+        badge: tunnelsCount > 0 ? String(tunnelsCount) : undefined,
+        icon: Network,
+        run: onOpenTunnels,
+      },
       ...(onOpenSettings
         ? [
             {
               id: 'act:settings',
               group: '快捷操作' as const,
               title: '系统设置',
-              subtitle: '模块开关、巡检与告警',
+              subtitle: '通用、巡检审批、知识库与日志',
               icon: Settings,
-              run: onOpenSettings,
+              run: () => onOpenSettings('general'),
             },
-          ]
-        : []),
-      ...(onToggleUiMode
-        ? [
             {
-              id: 'act:ui-mode',
+              id: 'act:patrol',
               group: '快捷操作' as const,
-              title: uiMode === 'simple' ? '切至完整模式' : '切至精简模式',
-              subtitle: uiMode === 'simple' ? '展开全部导航与高阶项' : '侧栏仅保留常用入口',
-              icon: uiMode === 'simple' ? Sliders : Sparkles,
-              run: onToggleUiMode,
+              title: '巡检与审批策略',
+              subtitle: '定时巡检、自动审批与守卫配置',
+              icon: ShieldCheck,
+              run: () => onOpenSettings('patrol'),
+            },
+            {
+              id: 'act:kb',
+              group: '快捷操作' as const,
+              title: '知识库',
+              subtitle: '系统设置 → 知识库条目与同步',
+              icon: BookOpen,
+              run: () => onOpenSettings('kb'),
+            },
+            {
+              id: 'act:logs',
+              group: '快捷操作' as const,
+              title: '操作日志',
+              subtitle: '系统设置 → 操作事件与批量作业',
+              icon: ScrollText,
+              run: () => onOpenSettings('logs'),
             },
           ]
         : []),
       {
         id: 'act:theme',
         group: '快捷操作',
-        title: theme === 'dark' ? '切至亮色' : '切至暗色',
+        title: theme === 'dark' ? '切至浅色' : '切至深色',
         subtitle: '切换界面主题',
         icon: theme === 'dark' ? Sun : Moon,
         run: onToggleTheme,
@@ -192,8 +242,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     nodes,
     taskTemplates,
     theme,
-    uiMode,
-    enabledModules,
+    pendingCount,
+    tunnelsCount,
     onNavigate,
     onOpenSession,
     onEnterNodePanel,
@@ -202,8 +252,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     onSyncCluster,
     onCollectSessions,
     onOpenTunnels,
+    onOpenApprovals,
     onOpenSettings,
-    onToggleUiMode,
     onToggleTheme,
   ]);
 
@@ -220,11 +270,40 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       .slice(0, 24);
   }, [allItems, query]);
 
+  /** Results bucketed by section, with a flat index for keyboard navigation. */
+  const sections = useMemo(() => {
+    const buckets = new Map<CommandItem['group'], CommandItem[]>();
+    for (const it of filtered) {
+      const arr = buckets.get(it.group) || [];
+      arr.push(it);
+      buckets.set(it.group, arr);
+    }
+    let flat = 0;
+    return GROUP_ORDER.filter((g) => buckets.has(g)).map((g) => ({
+      group: g,
+      items: (buckets.get(g) || []).map((item) => ({ item, index: flat++ })),
+    }));
+  }, [filtered]);
+
+  const ordered = useMemo(() => sections.flatMap((s) => s.items.map((x) => x.item)), [sections]);
+
   useEffect(() => {
-    if (activeIdx >= filtered.length) setActiveIdx(0);
-  }, [filtered.length, activeIdx]);
+    if (activeIdx >= ordered.length) setActiveIdx(0);
+  }, [ordered.length, activeIdx]);
+
+  // Keep the keyboard selection visible (macOS Spotlight behaviour).
+  useEffect(() => {
+    if (!open) return;
+    itemRefs.current.get(activeIdx)?.scrollIntoView({ block: 'nearest' });
+  }, [activeIdx, open]);
 
   if (!open) return null;
+
+  const runItem = (item: CommandItem | undefined) => {
+    if (!item) return;
+    item.run();
+    onClose();
+  };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Escape') {
@@ -232,28 +311,35 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       onClose();
     } else if (e.key === 'ArrowDown') {
       e.preventDefault();
-      if (filtered.length > 0) setActiveIdx((i) => (i + 1) % filtered.length);
+      if (ordered.length > 0) setActiveIdx((i) => (i + 1) % ordered.length);
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      if (filtered.length > 0) setActiveIdx((i) => (i - 1 + filtered.length) % filtered.length);
-    } else if (e.key === 'Enter' && filtered[activeIdx]) {
+      if (ordered.length > 0) setActiveIdx((i) => (i - 1 + ordered.length) % ordered.length);
+    } else if (e.key === 'Enter' && ordered[activeIdx]) {
       e.preventDefault();
-      filtered[activeIdx].run();
-      onClose();
+      runItem(ordered[activeIdx]);
     }
   };
 
+  const activeItem = ordered[activeIdx];
+
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/60 backdrop-blur-[2px] flex items-start justify-center pt-[12vh] px-4"
+      className="fixed inset-0 z-50 bg-black/15 dark:bg-black/45 flex items-start justify-center pt-[14vh] px-4"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
       onKeyDown={handleKeyDown}
     >
-      <div className="w-full max-w-xl bg-surface border border-line-strong rounded-xl shadow-2xl overflow-hidden flex flex-col">
-        <div className="flex items-center gap-2.5 px-4 py-3 border-b border-line">
-          <Search className="w-4 h-4 text-ink-muted shrink-0" />
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="快速搜索"
+        className="w-full max-w-[640px] apple-glass-floating rounded-[22px] overflow-hidden flex flex-col apple-pop-in"
+      >
+        {/* Spotlight field */}
+        <div className="flex items-center gap-3 px-5 h-[58px]">
+          <Search className="w-[22px] h-[22px] text-ink-muted shrink-0" strokeWidth={2.2} />
           <input
             ref={inputRef}
             value={query}
@@ -261,56 +347,115 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
               setQuery(e.target.value);
               setActiveIdx(0);
             }}
-            placeholder="搜索页面、节点、模板或命令..."
-            className="w-full bg-transparent text-sm text-ink placeholder:text-ink-muted focus:outline-none"
+            role="combobox"
+            aria-expanded="true"
+            aria-controls="spotlight-results"
+            aria-activedescendant={activeItem ? `spotlight-${activeItem.id}` : undefined}
+            placeholder="搜索页面、节点、模板或命令"
+            className="w-full bg-transparent text-[20px] leading-7 font-normal tracking-[-0.01em] text-ink placeholder:text-ink-muted focus:outline-none"
           />
-          <kbd className="px-1.5 py-0.5 text-[10px] font-mono rounded bg-subtle border border-line text-ink-muted">
-            ESC
-          </kbd>
+          <AppleKbd className="shrink-0">esc</AppleKbd>
         </div>
 
-        <div className="max-h-[58vh] overflow-y-auto p-2 space-y-0.5">
-          {filtered.length === 0 ? (
-            <div className="py-10 text-center text-xs text-ink-muted">未找到匹配项</div>
+        {/* Results */}
+        <div
+          ref={listRef}
+          id="spotlight-results"
+          role="listbox"
+          className="max-h-[min(58vh,520px)] overflow-y-auto apple-hairline-t px-2 pb-2"
+        >
+          {ordered.length === 0 ? (
+            <div className="py-12 text-center">
+              <div className="text-[13px] font-medium text-ink">没有结果</div>
+              <div className="mt-1 text-[12px] text-ink-muted">换个关键词试试，例如节点名、主机或模板名。</div>
+            </div>
           ) : (
-            filtered.map((item, idx) => {
-              const Icon = item.icon;
-              const isSelected = idx === activeIdx;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onMouseEnter={() => setActiveIdx(idx)}
-                  onClick={() => {
-                    item.run();
-                    onClose();
-                  }}
-                  className={`w-full text-left px-3 py-2 rounded-lg flex items-center justify-between gap-3 transition-colors ${
-                    isSelected ? 'bg-brand-soft text-ink' : 'hover:bg-subtle text-ink-secondary'
-                  }`}
-                >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <Icon className={`w-4 h-4 shrink-0 ${isSelected ? 'text-brand-fg' : 'text-ink-muted'}`} />
-                    <div className="min-w-0">
-                      <div className="text-sm font-medium text-ink truncate">{item.title}</div>
-                      {item.subtitle && (
-                        <div className="text-[11px] text-ink-muted truncate">{item.subtitle}</div>
-                      )}
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    {item.badge && <StatusBadge status={item.badge} />}
-                    <span className="text-[10px] text-ink-muted">{item.group}</span>
-                  </div>
-                </button>
-              );
-            })
+            sections.map((section) => (
+              <div key={section.group} role="group" aria-label={section.group} className="pt-2">
+                <div className="px-3 pt-1 pb-1 text-[11.5px] font-semibold text-ink-muted tracking-[0.01em]">
+                  {section.group}
+                </div>
+                {section.items.map(({ item, index }) => {
+                  const Icon = item.icon;
+                  const isSelected = index === activeIdx;
+                  return (
+                    <button
+                      key={item.id}
+                      id={`spotlight-${item.id}`}
+                      ref={(el) => {
+                        if (el) itemRefs.current.set(index, el);
+                        else itemRefs.current.delete(index);
+                      }}
+                      type="button"
+                      role="option"
+                      aria-selected={isSelected}
+                      onMouseMove={() => {
+                        if (activeIdx !== index) setActiveIdx(index);
+                      }}
+                      onClick={() => runItem(item)}
+                      className={`w-full text-left h-[46px] px-2.5 rounded-[10px] flex items-center justify-between gap-3 focus:outline-none ${
+                        isSelected ? 'bg-selection text-white' : 'text-ink'
+                      }`}
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <AppleIconBadge icon={Icon} color={GROUP_TINT[item.group]} size="sm" />
+                        <div className="min-w-0">
+                          <div
+                            className={`text-[13.5px] leading-[18px] font-medium truncate ${
+                              isSelected ? 'text-white' : 'text-ink'
+                            }`}
+                          >
+                            {item.title}
+                          </div>
+                          {item.subtitle && (
+                            <div
+                              className={`text-[11.5px] leading-[15px] truncate ${
+                                isSelected ? 'text-white/90' : 'text-ink-muted'
+                              }`}
+                            >
+                              {item.subtitle}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {item.badge &&
+                          (isSelected ? (
+                            <span className="h-5 px-2 inline-flex items-center rounded-full bg-white/20 text-white text-[11px] font-medium tabular-nums">
+                              {item.badge}
+                            </span>
+                          ) : (
+                            <StatusBadge status={item.badge} />
+                          ))}
+                        <span
+                          aria-hidden="true"
+                          className={`w-5 inline-flex justify-center ${isSelected ? 'opacity-100' : 'opacity-0'}`}
+                        >
+                          <CornerDownLeft className="w-3.5 h-3.5 text-white/90" strokeWidth={2.4} />
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            ))
           )}
         </div>
 
-        <div className="px-4 py-2 border-t border-line bg-subtle/50 flex items-center justify-between text-[11px] text-ink-muted">
-          <span>↑↓ 选择 · Enter 执行</span>
-          <span>Ctrl + K 随时呼出</span>
+        {/* Hint bar */}
+        <div className="px-5 h-9 apple-hairline-t flex items-center justify-between text-[11.5px] text-ink-muted">
+          <span className="flex items-center gap-1.5">
+            <AppleKbd>↑</AppleKbd>
+            <AppleKbd>↓</AppleKbd>
+            <span className="ml-0.5">选择</span>
+            <AppleKbd className="ml-2">↩</AppleKbd>
+            <span className="ml-0.5">打开</span>
+          </span>
+          <span className="flex items-center gap-1.5">
+            <AppleKbd>⌘</AppleKbd>
+            <AppleKbd>K</AppleKbd>
+            <span className="ml-0.5">随时呼出</span>
+          </span>
         </div>
       </div>
     </div>

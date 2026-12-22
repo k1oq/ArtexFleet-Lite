@@ -83,11 +83,20 @@ export function inferKindFromSecret(rawSecret: string, explicitKind?: string, ex
   if (/^https?:\/\/[^|]+\|[^|]+/i.test(s)) {
     return { kind: 'azure_openai_key', provider_group: 'azure', normalizedSecret: s, extraNote };
   }
-  if (/^(?:ABSK|AKIA|ASIA)[A-Za-z0-9+/=_-]{10,}/i.test(s)) {
+  if (/^ABSK[A-Za-z0-9+/=_-]{10,}/i.test(s)) {
     return { kind: 'aws_bedrock_key', provider_group: 'aws', normalizedSecret: s, extraNote };
+  }
+  if (/^(?:AKIA|ASIA)[0-9A-Z]{16}/i.test(s)) {
+    return { kind: 'aws_ak', provider_group: 'other', normalizedSecret: s, extraNote };
   }
   if (s.startsWith('sk-or-v1-')) {
     return { kind: 'openrouter_key', provider_group: 'or', normalizedSecret: s, extraNote };
+  }
+  if (s.startsWith('sk-kimi-')) {
+    return { kind: 'moonshot_key', provider_group: 'moonshot', normalizedSecret: s, extraNote };
+  }
+  if (s.startsWith('xai-') && s.length >= 24) {
+    return { kind: 'xai_key', provider_group: 'xai', normalizedSecret: s, extraNote };
   }
   if (s.startsWith('sk-ant-')) {
     return { kind: 'anthropic_key', provider_group: 'ant', normalizedSecret: s, extraNote };

@@ -35,6 +35,38 @@ export function buildPruneTopLevelCommand(remoteDir: string, keepNames: string[]
   ].join('\n');
 }
 
+export function buildPruneNestedFilesCommand(remoteDir: string, keepRelFiles: string[]): string {
+  const cleanDir = remoteDir.trim().replace(/\/+$/, '');
+  if (!cleanDir || !cleanDir.startsWith('/') || cleanDir.length < 4 || cleanDir.includes('..')) {
+    throw new Error(`Refusing to prune unsafe remote directory: ${remoteDir}`);
+  }
+  const safeKeep = Array.from(
+    new Set(
+      keepRelFiles
+        .map((p) => p.trim().replace(/^\/+/, ''))
+        .filter((p) => p && !p.includes('..') && !p.includes('\0')),
+    ),
+  );
+  if (safeKeep.length === 0) {
+    throw new Error('Refusing to prune remote directory with empty file keep list');
+  }
+  const casePattern = safeKeep.map((p) => shellQuote(p)).join('|');
+  const qDir = shellQuote(cleanDir);
+  return [
+    `root=${qDir}`,
+    `if [ -d "$root" ]; then`,
+    `  find "$root" -type f | while IFS= read -r f; do`,
+    `    rel="\${f#"$root"/}"`,
+    `    case "$rel" in`,
+    `      ${casePattern}) ;;`,
+    `      *) rm -f -- "$f" && printf 'PRUNED:%s\\n' "$rel" ;;`,
+    `    esac`,
+    `  done`,
+    `  find "$root" -depth -mindepth 1 -type d -empty -delete 2>/dev/null || true`,
+    `fi`,
+  ].join('\n');
+}
+
 export interface ExecOptions {
   sudo?: boolean;
   sudoPassword?: string;
@@ -57,6 +89,7 @@ export class SSHConnection {
   readonly host: string;
   readonly port: number;
   private closed = false;
+  private closeNotified = false;
   private sftpPromise: Promise<SFTPWrapper> | null = null;
   private readonly closeListeners = new Set<() => void>();
 
@@ -69,11 +102,26 @@ export class SSHConnection {
     this.client.on('close', () => {
       this.closed = true;
       this.sftpPromise = null;
-      for (const fn of this.closeListeners) fn();
+      this.notifyCloseOnce();
     });
     this.client.on('error', () => {
       this.closed = true;
+      this.sftpPromise = null;
+      try {
+        this.client.destroy();
+      } catch {
+        // ignore
+      }
+      this.notifyCloseOnce();
     });
+  }
+
+  private notifyCloseOnce(): void {
+    if (this.closeNotified) return;
+    this.closeNotified = true;
+    for (const fn of this.closeListeners) {
+      fn();
+    }
   }
 
   static connect(node: NodePublic, secrets: NodeSecrets, timeoutMs = 25000): Promise<SSHConnection> {
@@ -144,10 +192,25 @@ export class SSHConnection {
   }
 
   close(): void {
-    if (!this.closed) {
-      this.closed = true;
-      this.client.end();
+    const wasClosed = this.closed;
+    this.closed = true;
+    this.sftpPromise = null;
+    if (!wasClosed) {
+      try {
+        this.client.end();
+      } catch {
+        // ignore
+      }
+      const forceDestroyTimer = setTimeout(() => {
+        try {
+          this.client.destroy();
+        } catch {
+          // ignore
+        }
+      }, 1500);
+      forceDestroyTimer.unref?.();
     }
+    this.notifyCloseOnce();
   }
 
   private getSftp(): Promise<SFTPWrapper> {
@@ -452,18 +515,70 @@ export class SSHConnection {
       );
     }
 
+    if (opts.prune && files.length > 0) {
+      const pruneNestedCmd = buildPruneNestedFilesCommand(
+        remoteDir,
+        files.map((f) => f.rel),
+      );
+      const pruneNestedRes = await this.execChecked(pruneNestedCmd, {
+        sudo: useSudo,
+        sudoPassword: opts.sudoPassword,
+      });
+      for (const line of pruneNestedRes.stdout.split(/\r?\n/)) {
+        const m = /^PRUNED:(.+)$/.exec(line.trim());
+        if (m?.[1]) opts.onPrune?.(m[1]);
+      }
+    }
+
     return files.length;
   }
 
-  forwardOut(srcIP: string, srcPort: number, dstIP: string, dstPort: number): Promise<ClientChannel> {
+  forwardOut(
+    srcIP: string,
+    srcPort: number,
+    dstIP: string,
+    dstPort: number,
+    timeoutMs = 10_000,
+  ): Promise<ClientChannel> {
     if (this.closed) {
       return Promise.reject(new Error('SSH connection is closed'));
     }
     return new Promise((resolve, reject) => {
-      this.client.forwardOut(srcIP, srcPort, dstIP, dstPort, (err, stream) => {
-        if (err) reject(err);
-        else resolve(stream);
-      });
+      let settled = false;
+      let timer: NodeJS.Timeout | undefined;
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          reject(new Error(`SSH 隧道转发通道打开超时 (${Math.round(timeoutMs / 1000)}s)`));
+        }, timeoutMs);
+        timer.unref?.();
+      }
+      try {
+        this.client.forwardOut(srcIP, srcPort, dstIP, dstPort, (err, stream) => {
+          if (timer) clearTimeout(timer);
+          if (settled) {
+            if (stream) {
+              try {
+                stream.close();
+                stream.destroy();
+              } catch {
+                // ignore
+              }
+            }
+            return;
+          }
+          settled = true;
+          if (err) reject(err);
+          else resolve(stream);
+        });
+      } catch (err) {
+        if (timer) clearTimeout(timer);
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      }
     });
   }
 }

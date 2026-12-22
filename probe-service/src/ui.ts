@@ -36,6 +36,7 @@ export function renderProbeTesterHtml(opts?: { authRequired?: boolean }): string
     .mono { font-family: ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
     .badge { display:inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; }
     .b-paid { background: rgba(34,197,94,.18); color: #86efac; }
+    .b-low_tier { background: rgba(6,182,212,.18); color: #67e8f9; }
     .b-free { background: rgba(245,158,11,.18); color: #fcd34d; }
     .b-invalid { background: rgba(239,68,68,.18); color: #fca5a5; }
     .b-mock { background: rgba(148,163,184,.18); color: #cbd5e1; }
@@ -95,7 +96,7 @@ export function renderProbeTesterHtml(opts?: { authRequired?: boolean }): string
           <h3>1. 两个开关有什么用？（默认都不勾最适合日常）</h3>
           <ul>
             <li><strong>默认（都不勾）</strong>：零消耗查 <code>/models</code> 剔除 401 死 Key + 发 1 条极小对话（4~16 tokens）实测真余额与顶级模型权限；Vertex SA 不扫 GCP 管理面，兼顾准确与低调。</li>
-            <li><strong>仅零消费探活</strong>：禁止发任何对话推理请求，只调免费只读接口（<code>/models</code>、OpenRouter <code>/auth/key</code>、DeepSeek <code>/user/balance</code>、Bedrock <code>/foundation-models</code>）。适合大批量 0 消耗初筛死 Key，但 OpenAI/Claude/Gemini 无法区分真余额与零余额（标为 <code>待核验</code>）。</li>
+            <li><strong>仅零消费探活</strong>：禁止发任何对话推理请求，只调免费只读接口（<code>/models</code>、OpenRouter <code>/auth/key</code>、DeepSeek <code>/user/balance</code>、xAI <code>/v1/api-key</code>、Bedrock <code>/foundation-models</code>）。适合大批量 0 消耗初筛死 Key，但 OpenAI/Claude/Gemini/xAI 无法区分真余额与零余额（标为 <code>待核验</code>）。</li>
             <li><strong>深度审计 (Vertex)</strong>：仅对 Vertex SA JSON 生效，额外查 GCP 结算账单、币种、是否疑似试用、注册地/区域、项目创建月、RPM 及 Vertex Claude 权限；适合筛出好货准备交货前单条深查。</li>
           </ul>
         </div>
@@ -103,15 +104,16 @@ export function renderProbeTesterHtml(opts?: { authRequired?: boolean }): string
           <h3>2. 顶级优先模型怎么测？（不会全模型重测！）</h3>
           <ul>
             <li>采用<strong>由高到低早停（Top-Down Early-Exit）</strong>，正常只发 <strong>1 次</strong>对话请求（高级模型可用，低级模型理论也可用）。</li>
-            <li><strong>填写顶级模型（默认推荐）</strong>：优先直测你填的顶级模型（如 <code>gpt-6.3-astra</code> / <code>claude-fable-5-2</code> / <code>gemini-4-neon</code> / <code>deepseek-flash</code>），命中直接标 <code>顶级可用</code>；若返回 403/404 无权限，才降级测 1 次常规模型并明确标为 <code>常规付费(无顶级)</code>。</li>
+            <li><strong>填写顶级模型（默认推荐）</strong>：优先直测你填的顶级模型（如 <code>gpt-6.3-astra</code> / <code>claude-fable-5-2</code> / <code>gemini-4-neon</code> / <code>grok-4.7</code> / <code>deepseek-flash</code>），命中直接标 <code>顶级可用</code>；若返回 403/404 无权限，才降级测 1 次常规模型并明确标为 <code>常规付费(无顶级)</code>。</li>
             <li><strong>留空不填</strong>：自动从 <code>/models</code> 返回列表中挑最高级对话模型测 1 次，403/404 时最多降级 1 次，不做顶级对比标签。</li>
-            <li>注：DeepSeek 官方 Key 优先调免费 <code>/user/balance</code> 直接拿精确余额，余额接口不可用或中转网关时才落到 <code>deepseek-flash</code>（即 DeepSeek-V4.1-Flash）对话实测。</li>
+            <li>注：DeepSeek 官方 Key 优先调免费 <code>/user/balance</code> 直接拿精确余额，余额接口不可用或中转网关时才落到 <code>deepseek-flash</code>（即 DeepSeek-V4.1-Flash）对话实测；xAI 官方 Key 先调零消费 <code>/v1/api-key</code> 查禁用/封禁与 <code>/v1/models</code>（含 <code>grok-imagine-video</code> 权限），深度验余额只对对话模型（<code>grok-4.7</code> / <code>grok-4.5</code>）发极小请求。</li>
           </ul>
         </div>
         <div class="doc-box">
           <h3>3. 支持粘贴的凭据格式（一行一条，自动识别）</h3>
           <pre>sk-proj-xxxx                         # OpenAI 官方
 sk-ant-xxxx                          # Anthropic Claude
+xai-xxxx                             # xAI (Grok)
 AIzaSyxxxx                           # Google AI Studio (Gemini)
 AQ.Ab8xxxx                           # Vertex Express / Google AI Studio Key
 {"type":"service_account",...}       # Vertex SA JSON（可整段粘贴）
@@ -198,8 +200,8 @@ curl -s -X POST http://127.0.0.1:9099/v1/probe \\
     const DEFAULTS = ${defaultsJson};
     const LABELS = {
       openai:'OpenAI', anthropic:'Anthropic (Claude)', gemini:'Google AI Studio (Gemini)', vertex:'Google Vertex AI',
-      azure_openai:'Azure OpenAI', azure_claude:'Azure Claude', aws_bedrock:'AWS Bedrock',
-      zhipu:'智谱 Zhipu', moonshot:'Moonshot (Kimi)', deepseek:'DeepSeek (默认 V4.1 Flash)'
+      azure_openai:'Azure OpenAI', azure_claude:'Azure Claude', aws_bedrock:'AWS Bedrock', aws_claude:'AWS Claude',
+      openrouter:'OpenRouter', zhipu:'智谱 Zhipu', moonshot:'Moonshot (Kimi)', deepseek:'DeepSeek (默认 V4.1 Flash)', xai:'xAI (Grok)'
     };
     const grid = document.getElementById('targetsGrid');
     for (const [k, label] of Object.entries(LABELS)) {
@@ -405,7 +407,7 @@ curl -s -X POST http://127.0.0.1:9099/v1/probe \\
         lastResults = data.results || [];
         renderTable(lastResults);
         const c = data.counts || {};
-        stats.textContent = '完成 ' + lastResults.length + ' 条 (' + data.duration_ms + 'ms) · 付费 ' + (c.paid||0) + ' · 免费/零余 ' + (c.free||0) + ' · 失效 ' + (c.invalid||0) + ' · 待核验 ' + (c.unverified||0);
+        stats.textContent = '完成 ' + lastResults.length + ' 条 (' + data.duration_ms + 'ms) · 付费 ' + (c.paid||0) + ' · 仅低阶 ' + (c.low_tier||0) + ' · 免费/零余 ' + (c.free||0) + ' · 失效 ' + (c.invalid||0) + ' · 待核验 ' + (c.unverified||0);
         document.getElementById('copyPaidBtn').disabled = !lastResults.some(r => r.tier === 'paid');
         document.getElementById('exportCsvBtn').disabled = lastResults.length === 0;
       } catch (err) {
@@ -419,7 +421,7 @@ curl -s -X POST http://127.0.0.1:9099/v1/probe \\
       const card = document.getElementById('resultCard');
       const tbody = document.getElementById('tbody');
       card.style.display = results.length ? 'block' : 'none';
-      const tierLabel = { paid:'付费可用', free:'零余/受限', invalid:'已失效', mock:'假Key', unverified:'待核验' };
+      const tierLabel = { paid:'付费可用', low_tier:'仅低阶可用', free:'零余/受限', invalid:'已失效', mock:'假Key', unverified:'待核验' };
       tbody.innerHTML = results.map((r, i) => {
         const lim = (r.rate_limit_tpm || r.rate_limit_rpm) ? ('TPM ' + fmtNum(r.rate_limit_tpm) + ' / RPM ' + fmtNum(r.rate_limit_rpm)) : '-';
         const mods = (r.models_sample || []).slice(0, 4).join(', ') || '-';

@@ -432,7 +432,7 @@ test('P0-2: extractCredentialsAndKeys classifies structured ArtexStar task crede
   assert.ok(oaiItem && oaiItem.provider_group === 'oai' && oaiItem.source === 'session_extract');
 
   const awsAkItem = items.find((i) => i.kind === 'aws_ak' && i.secret === `${awsAk}|${awsSk}|us-west-2`);
-  assert.ok(awsAkItem && awsAkItem.provider_group === 'aws');
+  assert.ok(awsAkItem && awsAkItem.provider_group === 'other');
 
   const abskItem = items.find((i) => i.kind === 'aws_bedrock_key' && i.secret === `${abskSecret}|us-east-1`);
   assert.ok(abskItem && abskItem.provider_group === 'aws');

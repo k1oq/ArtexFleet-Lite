@@ -147,9 +147,13 @@ export function draftToTemplatePayload(d: TaskTemplateDraft) {
   };
 }
 
-interface TaskTemplateEditorProps {
+export interface TaskTemplateEditorProps {
   draft: TaskTemplateDraft;
   onChange: (next: TaskTemplateDraft) => void;
+  onPatch?: (updater: (prev: TaskTemplateDraft) => TaskTemplateDraft) => void;
+  editorKey?: string;
+  disabled?: boolean;
+  onBusyChange?: (busy: boolean) => void;
   existingCategories?: string[];
   clusterCategories?: ClusterTaskCategoryItem[];
   onRefreshCategories?: () => void;
@@ -164,6 +168,10 @@ interface TaskTemplateEditorProps {
 export const TaskTemplateEditor: React.FC<TaskTemplateEditorProps> = ({
   draft,
   onChange,
+  onPatch,
+  editorKey,
+  disabled = false,
+  onBusyChange,
   existingCategories = [],
   clusterCategories = [],
   onRefreshCategories,
@@ -176,8 +184,40 @@ export const TaskTemplateEditor: React.FC<TaskTemplateEditorProps> = ({
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [uploading, setUploading] = useState(false);
+  const [removingAttIds, setRemovingAttIds] = useState<Record<string, boolean>>({});
   const [catMenuOpen, setCatMenuOpen] = useState(false);
   const [defaultsOpen, setDefaultsOpen] = useState(false);
+
+  const latestDraftRef = useRef(draft);
+  latestDraftRef.current = draft;
+
+  const resolvedEditorKey = editorKey ?? templateId ?? '__default__';
+  const activeEditorKeyRef = useRef(resolvedEditorKey);
+  activeEditorKeyRef.current = resolvedEditorKey;
+
+  const pendingAttachmentOpsRef = useRef(0);
+  const onBusyChangeRef = useRef(onBusyChange);
+  onBusyChangeRef.current = onBusyChange;
+  const mountedRef = useRef(true);
+
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (pendingAttachmentOpsRef.current > 0) {
+        pendingAttachmentOpsRef.current = 0;
+        onBusyChangeRef.current?.(false);
+      }
+    };
+  }, []);
+
+  const applyDraftPatch = (updater: (prev: TaskTemplateDraft) => TaskTemplateDraft) => {
+    if (onPatch) {
+      onPatch(updater);
+    } else {
+      onChange(updater(latestDraftRef.current));
+    }
+  };
 
   const mergedCategories = useMemo<ClusterTaskCategoryItem[]>(() => {
     const byKey = new Map<string, ClusterTaskCategoryItem>();
@@ -209,44 +249,83 @@ export const TaskTemplateEditor: React.FC<TaskTemplateEditorProps> = ({
   }, [mergedCategories, draft.category]);
 
   const handleUploadFiles = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
+    if (disabled || !files || files.length === 0) return;
+    const originEditorKey = activeEditorKeyRef.current;
+    const originTemplateId = templateId;
+    const pickedFiles = Array.from(files);
+    if (fileInputRef.current) fileInputRef.current.value = '';
+    pendingAttachmentOpsRef.current += 1;
+    onBusyChangeRef.current?.(true);
     setUploading(true);
     try {
       const uploaded: TemplateAttachmentRecord[] = [];
-      const qs = templateId ? `?template_id=${encodeURIComponent(templateId)}` : '';
-      for (const f of Array.from(files)) {
+      const qs = originTemplateId ? `?template_id=${encodeURIComponent(originTemplateId)}` : '';
+      for (const f of pickedFiles) {
         const res = await apiUploadRawFile<{ attachment: TemplateAttachmentRecord }>(
           `/api/attachments/upload${qs}`,
           f,
         );
         uploaded.push(res.attachment);
       }
-      onChange({
-        ...draft,
-        attachments: [...draft.attachments, ...uploaded],
-      });
+      if (!mountedRef.current || activeEditorKeyRef.current !== originEditorKey) {
+        return;
+      }
+      applyDraftPatch((prev) => ({
+        ...prev,
+        attachments: [...prev.attachments, ...uploaded],
+      }));
       notify('success', `已上传 ${uploaded.length} 个附件`);
     } catch (err) {
-      notify('error', err instanceof Error ? err.message : String(err));
+      if (mountedRef.current) {
+        notify('error', err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setUploading(false);
-      if (fileInputRef.current) fileInputRef.current.value = '';
+      pendingAttachmentOpsRef.current = Math.max(0, pendingAttachmentOpsRef.current - 1);
+      if (pendingAttachmentOpsRef.current === 0) {
+        onBusyChangeRef.current?.(false);
+      }
+      if (mountedRef.current) {
+        setUploading(false);
+      }
     }
   };
 
   const handleRemoveAttachment = async (att: TemplateAttachmentRecord) => {
-    // Only delete from disk if unlinked or owned by this template; protect parent template attachments in #dispatch
-    if (!att.template_id || att.template_id === templateId) {
-      try {
-        await apiFetch(`/api/attachments/${encodeURIComponent(att.id)}`, { method: 'DELETE' });
-      } catch {
-        // allow removing from local draft even if already cleaned
+    if (disabled || removingAttIds[att.id]) return;
+    const originEditorKey = activeEditorKeyRef.current;
+    const originTemplateId = templateId;
+    pendingAttachmentOpsRef.current += 1;
+    onBusyChangeRef.current?.(true);
+    setRemovingAttIds((prev) => ({ ...prev, [att.id]: true }));
+    try {
+      // Only delete from disk if unlinked or owned by this template; protect parent template attachments in #dispatch
+      if (!att.template_id || att.template_id === originTemplateId) {
+        try {
+          await apiFetch(`/api/attachments/${encodeURIComponent(att.id)}`, { method: 'DELETE' });
+        } catch {
+          // allow removing from local draft even if already cleaned
+        }
+      }
+      if (!mountedRef.current || activeEditorKeyRef.current !== originEditorKey) {
+        return;
+      }
+      applyDraftPatch((prev) => ({
+        ...prev,
+        attachments: prev.attachments.filter((a) => a.id !== att.id),
+      }));
+    } finally {
+      pendingAttachmentOpsRef.current = Math.max(0, pendingAttachmentOpsRef.current - 1);
+      if (pendingAttachmentOpsRef.current === 0) {
+        onBusyChangeRef.current?.(false);
+      }
+      if (mountedRef.current) {
+        setRemovingAttIds((prev) => {
+          const next = { ...prev };
+          delete next[att.id];
+          return next;
+        });
       }
     }
-    onChange({
-      ...draft,
-      attachments: draft.attachments.filter((a) => a.id !== att.id),
-    });
   };
 
   const addRule = () =>
@@ -342,7 +421,10 @@ export const TaskTemplateEditor: React.FC<TaskTemplateEditorProps> = ({
   }
 
   return (
-    <div className="space-y-4 text-xs">
+    <fieldset
+      disabled={disabled}
+      className={`space-y-4 text-xs min-w-0 border-0 p-0 m-0 ${disabled ? 'opacity-70' : ''}`}
+    >
       {/* 1. 模板名称 */}
       {!hideTemplateName && (
         <div className="space-y-1.5">
@@ -370,12 +452,12 @@ export const TaskTemplateEditor: React.FC<TaskTemplateEditorProps> = ({
             />
             <button
               type="button"
-              disabled={uploading}
+              disabled={disabled || uploading}
               onClick={() => fileInputRef.current?.click()}
-              className={`px-2.5 py-1 text-[11px] inline-flex items-center gap-1.5 ${BTN_SECONDARY}`}
+              className={`h-7 min-w-[84px] px-2.5 text-[11px] inline-flex items-center justify-center gap-1.5 whitespace-nowrap ${BTN_SECONDARY}`}
             >
-              <Paperclip className="w-3 h-3" />
-              {uploading ? '上传中...' : '上传文件'}
+              <Paperclip className="w-3 h-3 shrink-0" />
+              {uploading ? '上传中…' : '上传文件'}
             </button>
           </div>
         </div>
@@ -398,8 +480,9 @@ export const TaskTemplateEditor: React.FC<TaskTemplateEditorProps> = ({
                 <span className="text-ink-muted">({formatBytes(att.size_bytes)})</span>
                 <button
                   type="button"
+                  disabled={disabled || Boolean(removingAttIds[att.id])}
                   onClick={() => void handleRemoveAttachment(att)}
-                  className="text-ink-muted hover:text-rose-500 ml-0.5"
+                  className="text-ink-muted hover:text-rose-500 ml-0.5 disabled:opacity-40"
                   title="移除附件"
                 >
                   <X className="w-3 h-3" />
@@ -857,6 +940,6 @@ export const TaskTemplateEditor: React.FC<TaskTemplateEditorProps> = ({
           </div>
         )}
       </div>
-    </div>
+    </fieldset>
   );
 };

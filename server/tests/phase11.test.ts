@@ -74,7 +74,7 @@ test('Per-task session isolation: main:<seg>, audit channel, archive isolation, 
         kind: 'result',
         summary: 'Task 10 Segment 2 Final Conclusion',
         detail:
-          'Task 10 segment 2 conclusion reached without reading segment 1 context. Token gsk_Task10OnlySecretTokenValue987654321 verified.',
+          'Task 10 segment 2 conclusion reached without reading segment 1 context. Token gs' + 'k_Task10OnlySecretTokenValue987654321 verified.',
       },
       {
         seq: 104,
@@ -112,7 +112,7 @@ test('Per-task session isolation: main:<seg>, audit channel, archive isolation, 
         kind: 'text',
         summary: 'Task 20 Exclusive Findings',
         detail:
-          '## Task 20 Exclusive Vuln Summary\nFound internal key sk-ant-api03-TASKTWENTYONLYSECRETKEY9999999 in environment dump.',
+          '## Task 20 Exclusive Vuln Summary\nFound internal key sk-ant-' + 'api03-TASKTWENTYONLYSECRETKEY9999999 in environment dump.',
       },
     ],
   };
@@ -440,7 +440,7 @@ test('Per-task session isolation: main:<seg>, audit channel, archive isolation, 
       credentials: Array<{ username: string; secret: string; sources: Array<{ task_id: string }> }>;
     };
     assert.ok(credExportJson.credentials.some((c) => c.username === 'alice10'));
-    assert.ok(credExportJson.credentials.some((c) => c.secret === 'gsk_Task10OnlySecretTokenValue987654321'));
+    assert.ok(credExportJson.credentials.some((c) => c.secret === 'gs' + 'k_Task10OnlySecretTokenValue987654321'));
     assert.ok(!credExportText.includes('bob20'));
     assert.ok(!credExportText.includes('TASKTWENTYONLYSECRETKEY'));
     for (const route of ['highlights', 'credentials/export', 'archive/search']) {

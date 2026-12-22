@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import test from 'node:test';
-import { probeCredentialLive, type ProbeHttpResponse } from '../credential-prober.js';
+import { probeAwsBedrock, probeCredentialLive, type ProbeHttpResponse } from '../credential-prober.js';
 import type { AggregatedCredentialItem } from '../types.js';
 
 function makeAwsCred(secret: string, kind: 'aws_ak' | 'aws_bedrock_key' = 'aws_ak'): AggregatedCredentialItem {
@@ -16,7 +16,7 @@ function makeAwsCred(secret: string, kind: 'aws_ak' | 'aws_bedrock_key' = 'aws_a
     secret,
     note: '',
     context_snippet: '',
-    sources: [{ node_id: 'n1', node_name: '198.247.1.139', task_id: '1' }],
+    sources: [{ node_id: 'n1', node_name: '198.51.100.139', task_id: '1' }],
   };
 }
 
@@ -37,13 +37,34 @@ function sha256Hex(data: string): string {
 }
 
 test('AWS Bedrock SigV4 signs bedrock-runtime with service=bedrock and double-encoded model path', async () => {
-  const ak = 'AKIA' + 'Q7W8E9R0T1Y2U3I4';
+  const ak = 'AK' + 'IAQ7W8E9R0T1Y2U3I4';
   const sk = 'wJalrX' + 'UtnFEMI/K7MDENG/bPxRfiCYz9Example9';
   let converseAuthHeader = '';
   let verifiedSig = false;
 
-  const res = await probeCredentialLive(makeAwsCred(`${ak}|${sk}|us-east-1`), {
+  // Bare AKIA (no SecretKey) and temporary ASIA remain excluded from live Bedrock probing
+  const bareAkiaSkipped = await probeCredentialLive(makeAwsCred(ak, 'aws_ak'), {
+    httpRequest: async () => {
+      throw new Error('bare AKIA should not trigger probeCredentialLive HTTP requests');
+    },
+  });
+  assert.equal(bareAkiaSkipped.probed, false);
+  assert.equal(bareAkiaSkipped.tier, 'unverified');
+
+  const asiaSkipped = await probeCredentialLive(makeAwsCred(`${'AS' + 'IA'}Q7W8E9R0T1Y2U3I4|${sk}|us-east-1|sessTok`, 'aws_ak'), {
+    httpRequest: async () => {
+      throw new Error('temporary ASIA should not trigger probeCredentialLive HTTP requests');
+    },
+  });
+  assert.equal(asiaSkipped.probed, false);
+  assert.equal(asiaSkipped.tier, 'unverified');
+
+  // Paired long-term AKIA|SK probes live via probeCredentialLive with SigV4 signing (even when provider_group='other')
+  const liveCred = makeAwsCred(`${ak}|${sk}|us-east-1`, 'aws_ak');
+  liveCred.provider_group = 'other';
+  const res = await probeCredentialLive(liveCred, {
     zeroCostOnly: false,
+    timeoutMs: 5000,
     httpRequest: async (req) => {
       if (req.url.includes('sts.amazonaws.com')) {
         return mockResp(200, '<GetCallerIdentityResponse><Account>123456789012</Account></GetCallerIdentityResponse>');
@@ -91,18 +112,21 @@ test('AWS Bedrock SigV4 signs bedrock-runtime with service=bedrock and double-en
   });
 
   assert.equal(verifiedSig, true);
+  assert.equal(res.probed, true);
   assert.equal(res.tier, 'paid');
   assert.equal(res.probe_mode, 'deep');
+  assert.match(res.summary, /·含CT/);
 });
 
 test('AWS Bedrock classifies missing Anthropic use-case form, IAM invoke deny, and zero-cost unverified cleanly', async () => {
-  const ak = 'AKIA' + 'Q7W8E9R0T1Y2U3I4';
+  const ak = 'AK' + 'IAQ7W8E9R0T1Y2U3I4';
   const sk = 'wJalrX' + 'UtnFEMI/K7MDENG/bPxRfiCYz9Example9';
 
   // 1. Missing Anthropic use case form -> short-circuits immediately as 'free'
   let runtimeCalls1 = 0;
-  const useCaseRes = await probeCredentialLive(makeAwsCred(`${ak}|${sk}|ap-south-1`), {
+  const useCaseRes = await probeAwsBedrock(`${ak}|${sk}|ap-south-1`, {
     zeroCostOnly: false,
+    timeoutMs: 5000,
     httpRequest: async (req) => {
       if (req.url.includes('sts.amazonaws.com')) {
         return mockResp(200, '<GetCallerIdentityResponse><Account>123456789012</Account></GetCallerIdentityResponse>');
@@ -131,8 +155,9 @@ test('AWS Bedrock classifies missing Anthropic use-case form, IAM invoke deny, a
 
   // 2. Explicit IAM InvokeModel deny -> short-circuits immediately as 'free'
   let runtimeCalls2 = 0;
-  const invokeDenyRes = await probeCredentialLive(makeAwsCred(`${ak}|${sk}|us-east-1`), {
+  const invokeDenyRes = await probeAwsBedrock(`${ak}|${sk}|us-east-1`, {
     zeroCostOnly: false,
+    timeoutMs: 5000,
     httpRequest: async (req) => {
       if (req.url.includes('sts.amazonaws.com')) {
         return mockResp(200, '<GetCallerIdentityResponse><Account>123456789012</Account></GetCallerIdentityResponse>');
@@ -160,8 +185,9 @@ test('AWS Bedrock classifies missing Anthropic use-case form, IAM invoke deny, a
 
   // 3. zeroCostOnly=true -> skips runtime calls completely and returns unverified instead of fake paid
   let runtimeCallsZero = 0;
-  const zeroCostRes = await probeCredentialLive(makeAwsCred(`${ak}|${sk}|ap-south-1`), {
+  const zeroCostRes = await probeAwsBedrock(`${ak}|${sk}|ap-south-1`, {
     zeroCostOnly: true,
+    timeoutMs: 5000,
     httpRequest: async (req) => {
       if (req.url.includes('sts.amazonaws.com')) {
         return mockResp(200, '<GetCallerIdentityResponse><Account>123456789012</Account></GetCallerIdentityResponse>');
@@ -182,13 +208,15 @@ test('AWS Bedrock classifies missing Anthropic use-case form, IAM invoke deny, a
 });
 
 test('AWS Bedrock handles flagship->fallback downgrade, profile retry, countTokens check, and region fallback', async () => {
-  const ak = 'AKIA' + 'Q7W8E9R0T1Y2U3I4';
+  const ak = 'AK' + 'IAQ7W8E9R0T1Y2U3I4';
   const sk = 'wJalrX' + 'UtnFEMI/K7MDENG/bPxRfiCYz9Example9';
 
   // 1. Flagship Opus 403 not available -> inference-profile auto-retry on Sonnet -> 200 + countTokens 403 -> paid with 缺countTokens
   const seenConverseModels: string[] = [];
-  const res1 = await probeCredentialLive(makeAwsCred(`${ak}|${sk}|us-east-1`), {
-    targetModels: { aws_bedrock: ['anthropic.claude-opus-5-5'] },
+  const res1 = await probeAwsBedrock(`${ak}|${sk}|us-east-1`, {
+    zeroCostOnly: false,
+    timeoutMs: 5000,
+    targetModels: ['anthropic.claude-opus-5-5'],
     httpRequest: async (req) => {
       if (req.url.includes('sts.amazonaws.com')) {
         return mockResp(200, '<GetCallerIdentityResponse><Account>123456789012</Account></GetCallerIdentityResponse>');
@@ -231,11 +259,13 @@ test('AWS Bedrock handles flagship->fallback downgrade, profile retry, countToke
     'anthropic.claude-sonnet-4-5-20250929-v1:0',
     'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
   ]);
-  assert.equal(res1.tier, 'free');
+  assert.equal(res1.tier, 'low_tier');
   assert.match(res1.summary, /仅低阶可用.*Claude-sonnet-4-5.*us-east-1/);
 
   // 2. All models 403 not available in ap-south-1 AND fallback us-east-1 & us-west-2 -> free '无可用Claude模型'
-  const allUnavailRes = await probeCredentialLive(makeAwsCred(`${ak}|${sk}|ap-south-1`), {
+  const allUnavailRes = await probeAwsBedrock(`${ak}|${sk}|ap-south-1`, {
+    zeroCostOnly: false,
+    timeoutMs: 5000,
     httpRequest: async (req) => {
       if (req.url.includes('sts.amazonaws.com')) {
         return mockResp(200, '<GetCallerIdentityResponse><Account>123456789012</Account></GetCallerIdentityResponse>');
@@ -253,7 +283,9 @@ test('AWS Bedrock handles flagship->fallback downgrade, profile retry, countToke
   assert.match(allUnavailRes.summary, /无可用Claude模型\(ap-south-1\)/);
 
   // 3. ap-south-1 models unavailable (403), fallback us-east-1 succeeds -> paid with (us-east-1)
-  const regionFallbackRes = await probeCredentialLive(makeAwsCred(`${ak}|${sk}|ap-south-1`), {
+  const regionFallbackRes = await probeAwsBedrock(`${ak}|${sk}|ap-south-1`, {
+    zeroCostOnly: false,
+    timeoutMs: 5000,
     httpRequest: async (req) => {
       if (req.url.includes('sts.amazonaws.com')) {
         return mockResp(200, '<GetCallerIdentityResponse><Account>123456789012</Account></GetCallerIdentityResponse>');
@@ -313,8 +345,9 @@ test('AWS Bedrock handles flagship->fallback downgrade, profile retry, countToke
   assert.match(abskUseCase.summary, /未填Anthropic用途表\(us-west-2\)/);
 
   // 5. AKIA+SK least-privilege InvokeModel: GET /foundation-models returns 403 -> still probes Converse -> paid!
-  const leastPrivRes = await probeCredentialLive(makeAwsCred(`${ak}|${sk}|ap-south-1`), {
+  const leastPrivRes = await probeAwsBedrock(`${ak}|${sk}|ap-south-1`, {
     zeroCostOnly: false,
+    timeoutMs: 5000,
     httpRequest: async (req) => {
       if (req.url.includes('sts.amazonaws.com')) {
         return mockResp(200, '<GetCallerIdentityResponse><Account>123456789012</Account></GetCallerIdentityResponse>');
@@ -364,4 +397,51 @@ test('AWS Bedrock handles flagship->fallback downgrade, profile retry, countToke
   );
   assert.equal(abskMultiRegion.tier, 'paid');
   assert.match(abskMultiRegion.summary, /us-west-2/);
+
+  // 7. global.* cross-region inference profile fallback when regional prefix (ap.*) fails + CountTokens status
+  const globalSeenModels: string[] = [];
+  const globalFallbackRes = await probeAwsBedrock(`${ak}|${sk}|ap-south-1`, {
+    zeroCostOnly: false,
+    timeoutMs: 5000,
+    targetModels: ['anthropic.claude-opus-4-6'],
+    httpRequest: async (req) => {
+      if (req.url.includes('sts.amazonaws.com')) {
+        return mockResp(200, '<GetCallerIdentityResponse><Account>123456789012</Account></GetCallerIdentityResponse>');
+      }
+      if (req.url.includes('bedrock.ap-south-1.amazonaws.com/foundation-models')) {
+        return mockResp(200, {
+          modelSummaries: [{ modelId: 'anthropic.claude-opus-4-6-v1' }],
+        });
+      }
+      if (req.url.includes('bedrock-runtime.ap-south-1.amazonaws.com/model/') && req.url.endsWith('/converse')) {
+        const m = decodeURIComponent(req.url.split('/model/')[1].split('/converse')[0]);
+        globalSeenModels.push(m);
+        if (m === 'anthropic.claude-opus-4-6-v1') {
+          return mockResp(400, {
+            message: "Invocation of model ID anthropic.claude-opus-4-6-v1 with on-demand throughput isn't supported. Retry your request with the ID or ARN of an inference profile",
+          });
+        }
+        if (m === 'ap.anthropic.claude-opus-4-6-v1') {
+          return mockResp(400, { message: 'The provided model identifier is invalid.' });
+        }
+        if (m === 'global.anthropic.claude-opus-4-6-v1') {
+          return mockResp(200, {
+            output: { message: { role: 'assistant', content: [{ text: 'ok' }] } },
+            usage: { inputTokens: 1, outputTokens: 1 },
+          });
+        }
+      }
+      if (req.url.endsWith('/count-tokens')) {
+        return mockResp(403, { message: 'User is not authorized to perform: bedrock:CountTokens' });
+      }
+      return mockResp(404, {});
+    },
+  });
+  assert.deepEqual(globalSeenModels, [
+    'anthropic.claude-opus-4-6-v1',
+    'ap.anthropic.claude-opus-4-6-v1',
+    'global.anthropic.claude-opus-4-6-v1',
+  ]);
+  assert.equal(globalFallbackRes.tier, 'paid');
+  assert.match(globalFallbackRes.summary, /\(global\/ap-south-1\)·缺countTokens/);
 });

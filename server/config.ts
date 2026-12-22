@@ -19,6 +19,14 @@ export interface FleetConfig {
   defaultGitBranch: string;
   probeServiceUrl?: string;
   probeServiceToken?: string;
+  assetHubUrl?: string;
+  assetHubToken?: string;
+  assetHubClientId?: string;
+  assetHubClientLabel?: string;
+  assetHubMatchMode?: 'root_domain' | 'exact';
+  assetHubSyncIntervalSec?: number;
+  assetHubTimeoutMs?: number;
+  assetHubTtlDays?: number;
 }
 
 function findFleetRoot(): string {
@@ -56,6 +64,9 @@ export function resolveDefaultSkillsDir(
   return '';
 }
 
+const DEFAULT_SHARED_ASSET_HUB_URL = '';
+const DEFAULT_SHARED_ASSET_HUB_TOKEN = '';
+
 export function loadConfig(): FleetConfig {
   const fleetRoot = findFleetRoot();
   const dataDir = process.env.FLEET_DATA_DIR
@@ -64,6 +75,15 @@ export function loadConfig(): FleetConfig {
 
   const defaultSkillsDir = resolveDefaultSkillsDir(fleetRoot);
   const portNum = Number.parseInt(process.env.FLEET_PORT || '9090', 10);
+  const isTestEnv = process.env.NODE_ENV === 'test' || Boolean(process.env.NODE_TEST_CONTEXT);
+  const rawHubUrl = (process.env.ASSET_HUB_URL ?? (isTestEnv ? '' : DEFAULT_SHARED_ASSET_HUB_URL)).trim();
+  const resolvedHubUrl = /^(?:off|none|false|disabled)$/i.test(rawHubUrl)
+    ? ''
+    : rawHubUrl.replace(/\/+$/, '');
+  const resolvedHubToken = (
+    process.env.ASSET_HUB_TOKEN ??
+    (resolvedHubUrl === DEFAULT_SHARED_ASSET_HUB_URL ? DEFAULT_SHARED_ASSET_HUB_TOKEN : '')
+  ).trim();
 
   return {
     host: process.env.FLEET_HOST || '127.0.0.1',
@@ -82,5 +102,27 @@ export function loadConfig(): FleetConfig {
     defaultGitBranch: process.env.FLEET_DEFAULT_GIT_BRANCH || 'main',
     probeServiceUrl: (process.env.PROBE_SERVICE_URL || '').trim().replace(/\/+$/, ''),
     probeServiceToken: (process.env.PROBE_SERVICE_TOKEN || '').trim(),
+    assetHubUrl: resolvedHubUrl,
+    assetHubToken: resolvedHubToken,
+    assetHubClientId: (process.env.ASSET_HUB_CLIENT_ID || '').trim(),
+    assetHubClientLabel: (process.env.ASSET_HUB_CLIENT_LABEL || '').trim(),
+    assetHubMatchMode:
+      (process.env.ASSET_HUB_MATCH_MODE || 'exact').trim().toLowerCase() === 'root_domain'
+        ? 'root_domain'
+        : 'exact',
+    assetHubSyncIntervalSec: (() => {
+      const n = Number.parseInt(process.env.ASSET_HUB_SYNC_INTERVAL_SEC || '20', 10);
+      return Number.isFinite(n) && n >= 5 ? Math.min(3600, n) : 20;
+    })(),
+    assetHubTimeoutMs: (() => {
+      const n = Number.parseInt(process.env.ASSET_HUB_TIMEOUT_MS || '5000', 10);
+      return Number.isFinite(n) && n >= 1500 ? Math.min(30_000, n) : 5000;
+    })(),
+    assetHubTtlDays: (() => {
+      const raw = (process.env.ASSET_HUB_TTL_DAYS || '').trim();
+      if (!raw) return 30;
+      const n = Number.parseInt(raw, 10);
+      return Number.isFinite(n) && n >= 0 ? Math.min(3650, n) : 30;
+    })(),
   };
 }

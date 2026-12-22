@@ -35,6 +35,16 @@ function renderTierBadge(tier?: string, summary?: string) {
       </span>
     );
   }
+  if (tier === 'low_tier') {
+    return (
+      <span
+        className="px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border border-cyan-500/30 text-[10px] font-medium"
+        title={summary || '仅低阶模型可用'}
+      >
+        仅低阶可用
+      </span>
+    );
+  }
   if (tier === 'free') {
     return (
       <span

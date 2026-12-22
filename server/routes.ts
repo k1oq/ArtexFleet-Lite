@@ -5,6 +5,8 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { normalizeArtexBaseUrl, probeDirectArtexUrl, type ArtexClient } from './artex-client.js';
+import type { AssetHubConflictItem } from './asset-hub-client.js';
+import { AssetHubSyncService, formatConflictOwnersSummary } from './asset-hub-sync.js';
 import type { FleetConfig } from './config.js';
 import { CredentialClassifierManager, isSlackTokenCredential } from './credential-classifier.js';
 import { probeAccountLive } from './credential-prober.js';
@@ -12,11 +14,12 @@ import { EgressProxyBridge } from './egress-proxy-bridge.js';
 import { ProbeEgressRouter } from './probe-egress-router.js';
 import {
   addCredentialsToRotationPool,
+  autoEnlistDeepSeekFuelToRotationPool,
   getCredentialRotationPoolState,
   removeCredentialsFromRotationPool,
   syncCredentialRotationPoolFromGateway,
 } from './credential-rotation-pool.js';
-import { isOpenAiCreditsBonusHighRisk } from './credential-supply-format.js';
+import { assessDeepSeekFuelCredential, isOpenAiCreditsBonusHighRisk } from './credential-supply-format.js';
 import {
   ACCOUNT_PROVIDER_ORDER,
   buildAccountStaticTagMeta,
@@ -117,10 +120,8 @@ import type {
   KBSyncMode,
   LLMTemplateInput,
   NodeInput,
-  NodePublic,
-  RemoteNodeTaskTemplate,
-  ScopeKindMode,
-  Sub2ApiDiscoveredModel,
+  NodePublic,  RemoteNodeTaskTemplate,
+  ScopeKindMode,  Sub2ApiDiscoveredModel,
   Sub2ApiOverview,
   TargetGateMode,
   TaskLLMProfileOption,
@@ -133,8 +134,7 @@ import {
   buildSimpleXlsxBuffer,
   extractCanonicalTargetsFromBuffer,
   extractCredentialsFromBuffer,
-  extractScopesFromAttachmentBuffer,
-  type CanonicalAssetTarget,
+  extractScopesFromAttachmentBuffer,  type CanonicalAssetTarget,
 } from './xlsx-scope.js';
 
 export function buildNodeLogsCommand(deployDir: string, cArgs: string, tail: number, service = ''): string {
@@ -244,10 +244,12 @@ export interface RouterDeps {
   probeEgressRouter?: ProbeEgressRouter;
   egressProxyBridge?: EgressProxyBridge;
   taskCleanup?: TaskCleanupManager;
+  assetHub?: AssetHubSyncService;
 }
 
 export function createApiApp(deps: RouterDeps): express.Express {
   const { config, db, masterKey, tunnels, nodeProxies, artexClient, orchestrator, scheduler } = deps;
+  const assetHub = deps.assetHub ?? new AssetHubSyncService(db, config);
   const kbSync = deps.kbSync ?? new FleetKBSyncService(db, artexClient);
   const probeEgressRouter = deps.probeEgressRouter ?? new ProbeEgressRouter(db, tunnels);
   const egressProxyBridge = deps.egressProxyBridge ?? new EgressProxyBridge(probeEgressRouter);
@@ -2182,11 +2184,15 @@ export function createApiApp(deps: RouterDeps): express.Express {
     const guardSummary = guardCfg?.enabled
       ? `${guardCfg.max_runtime_hours}h/${guardCfg.stall_minutes}m${guardCfg.zero_yield_hours ? `/零突破${guardCfg.zero_yield_hours}h` : ''}`
       : '关闭';
+    const diskCfg = settings.disk_auto_cleanup;
+    const diskSummary = diskCfg?.enabled
+      ? `保留${diskCfg.finished_task_retention_hours}h/水位${diskCfg.high_watermark_pct || 0}%/每${diskCfg.check_interval_minutes}m`
+      : '关闭';
     db.addLog({
       level: 'info',
       category: 'system',
       title: '更新系统设置与模块开关',
-      detail: `自动巡检=${settings.auto_sync_enabled ? `${settings.auto_sync_interval_sec}s` : '关闭'} · 自动结单守卫=${guardSummary} · KB同步=${settings.kb_sync?.mode || 'off'}(${settings.kb_sync?.interval_hours ?? 6}h) · 部署模式=${settings.custom_deploy_mode || 'bundle'} · 授权码=${settings.has_artex_license_code ? '已保存' : '未配置'} · 审批策略=${nextPolicy} · 范围策略=${nextScopePolicy} · 界面模式=${settings.ui_mode === 'pro' ? '专业' : '极简'}`,
+      detail: `自动巡检=${settings.auto_sync_enabled ? `${settings.auto_sync_interval_sec}s` : '关闭'} · 自动结单守卫=${guardSummary} · 磁盘自动清理=${diskSummary} · KB同步=${settings.kb_sync?.mode || 'off'}(${settings.kb_sync?.interval_hours ?? 6}h) · 部署模式=${settings.custom_deploy_mode || 'bundle'} · 授权码=${settings.has_artex_license_code ? '已保存' : '未配置'} · 审批策略=${nextPolicy} · 范围策略=${nextScopePolicy} · 界面模式=${settings.ui_mode === 'pro' ? '专业' : '极简'}`,
     });
     res.json({
       settings,
@@ -2273,6 +2279,8 @@ export function createApiApp(deps: RouterDeps): express.Express {
     extractCredentialsFromFile?: boolean;
     dedupTargets: boolean;
     maxPendingQueue?: number;
+    remoteConflictKeys?: Set<string>;
+    remoteConflictDetails?: Map<string, AssetHubConflictItem>;
   }, generatedFiles: string[]) => {
     const itemsInput: Array<{
       attachment_id: string;
@@ -2302,11 +2310,17 @@ export function createApiApp(deps: RouterDeps): express.Express {
         if (canonicalRes.parsed && canonicalRes.targets.length > 0) {
           dedupSummary.original_targets += canonicalRes.rawCount;
           const existingSet = db.findExistingAssetTargets(canonicalRes.targets.map((t) => t.key));
+          if (opts.remoteConflictKeys && opts.remoteConflictKeys.size > 0) {
+            for (const k of opts.remoteConflictKeys) existingSet.add(k);
+          }
           const fresh: CanonicalAssetTarget[] = [];
+          const fileRemoteConflicts: AssetHubConflictItem[] = [];
           let dupCount = canonicalRes.rawCount - canonicalRes.targets.length;
           for (const t of canonicalRes.targets) {
             if (existingSet.has(t.key) || batchSeenKeys.has(t.key)) {
               dupCount++;
+              const remoteHit = opts.remoteConflictDetails?.get(t.key);
+              if (remoteHit) fileRemoteConflicts.push(remoteHit);
             } else {
               batchSeenKeys.add(t.key);
               fresh.push(t);
@@ -2342,12 +2356,13 @@ export function createApiApp(deps: RouterDeps): express.Express {
               size_bytes: generated.buffer.length,
               sha256,
             });
+            const ownerNote = formatConflictOwnersSummary(fileRemoteConflicts);
             itemsInput.push({
               attachment_id: dedupAtt.id,
               file_name: dedupAtt.original_name,
               size_bytes: dedupAtt.size_bytes,
               parsed_scopes_count: opts.parseScopeFromFile ? fresh.length : 0,
-              parsed_scope_note: `已去重：保留 ${fresh.length} 条新目标（过滤 ${dupCount} 条重复）`,
+              parsed_scope_note: `已去重：保留 ${fresh.length} 条新目标（过滤 ${dupCount} 条重复${ownerNote ? `，其中${ownerNote}` : ''}）`,
               freshTargets: fresh,
             });
             continue;
@@ -2454,7 +2469,61 @@ export function createApiApp(deps: RouterDeps): express.Express {
     }
   };
 
-  app.post('/api/dispatch/attachments/inspect', (req, res) => {
+  const claimFileBatchTargetsOnHub = async (
+    attIds: string[],
+    scopeMode: ScopeKindMode,
+    batchIdHint: string,
+  ): Promise<{
+    remoteConflictKeys: Set<string>;
+    remoteConflictDetails: Map<string, AssetHubConflictItem>;
+    acceptedKeys: string[];
+  }> => {
+    const empty = {
+      remoteConflictKeys: new Set<string>(),
+      remoteConflictDetails: new Map<string, AssetHubConflictItem>(),
+      acceptedKeys: [] as string[],
+    };
+    if (!assetHub.isEnabled() || attIds.length === 0) return empty;
+    const allTargets: Array<{
+      target_key: string;
+      display_value: string;
+      scope_kind: string;
+      source_file: string;
+      batch_id: string;
+    }> = [];
+    for (const attId of attIds) {
+      const att = db.getAttachment(attId);
+      if (!att) continue;
+      const resolved = resolveAttachmentPath(att.stored_path);
+      if (!resolved || !fs.existsSync(resolved)) continue;
+      const buf = fs.readFileSync(resolved);
+      const canonicalRes = extractCanonicalTargetsFromBuffer(att.original_name, buf, scopeMode);
+      if (!canonicalRes.parsed || canonicalRes.targets.length === 0) continue;
+      const localExisting = db.findExistingAssetTargets(canonicalRes.targets.map((t) => t.key));
+      for (const t of canonicalRes.targets) {
+        if (localExisting.has(t.key)) continue;
+        allTargets.push({
+          target_key: t.key,
+          display_value: t.display,
+          scope_kind: t.scope_kind,
+          source_file: att.original_name,
+          batch_id: batchIdHint,
+        });
+      }
+    }
+    if (allTargets.length === 0) return empty;
+    const claimRes = await assetHub.claimAcquiredTargets(allTargets, {
+      batchId: batchIdHint,
+      mode: 'claimed',
+    });
+    return {
+      remoteConflictKeys: claimRes.conflictKeys,
+      remoteConflictDetails: claimRes.conflictDetails,
+      acceptedKeys: claimRes.usedRemote ? Array.from(claimRes.acceptedKeys) : [],
+    };
+  };
+
+  app.post('/api/dispatch/attachments/inspect', async (req, res) => {
     try {
       const attachmentIds = Array.isArray(req.body?.attachment_ids)
         ? (req.body.attachment_ids as string[])
@@ -2493,13 +2562,30 @@ export function createApiApp(deps: RouterDeps): express.Express {
           const canon = extractCanonicalTargetsFromBuffer(att.original_name, buf, scopeMode);
           if (canon.parsed && canon.targets.length > 0) {
             const existingSet = db.findExistingAssetTargets(canon.targets.map((t) => t.key));
+            let remoteDetails = new Map<string, AssetHubConflictItem>();
+            if (assetHub.isEnabled()) {
+              const remoteCheck = await assetHub.checkTargets(
+                canon.targets.map((t) => ({
+                  target_key: t.key,
+                  display_value: t.display,
+                  scope_kind: t.scope_kind,
+                })),
+              );
+              if (remoteCheck.usedRemote) {
+                for (const k of remoteCheck.conflictKeys) existingSet.add(k);
+                remoteDetails = remoteCheck.conflictDetails;
+              }
+            }
             let newCount = 0;
             let dupCount = canon.rawCount - canon.targets.length;
             const dupSamples: string[] = [];
             for (const t of canon.targets) {
               if (existingSet.has(t.key) || batchSeen.has(t.key)) {
                 dupCount++;
-                if (dupSamples.length < 5) dupSamples.push(t.display);
+                if (dupSamples.length < 5) {
+                  const hit = remoteDetails.get(t.key);
+                  dupSamples.push(hit ? `${t.display} (${hit.owner_label || hit.owner_client_id})` : t.display);
+                }
               } else {
                 batchSeen.add(t.key);
                 newCount++;
@@ -2613,22 +2699,39 @@ export function createApiApp(deps: RouterDeps): express.Express {
       };
 
       const dedupTargets = Boolean(body.dedup_targets);
-      const { batch, dedupSummary } = enqueueFiles({
-        attIds,
-        scopeMode: configBatch.scope_mode,
-        parseScopeFromFile: configBatch.parse_scope_from_file,
-        extractCredentialsFromFile: configBatch.extract_credentials_from_file,
-        dedupTargets,
-        maxPendingQueue: body.max_pending_queue,
-      }, (items) => db.createFileDispatchBatch({
-        label: body.label?.trim() || `${tpl?.name || '附件清单'} (${items.length} 个文件)`,
-        template_id: tpl?.id || body.template_id || '',
-        template_name: body.template_name || tpl?.name || '',
-        config: configBatch,
-        paused_as_idle: Boolean(body.paused_as_idle),
-        auto_watch: Boolean(body.auto_watch),
-        items,
-      }));
+      const hubBatchId = `file-batch:${crypto.randomUUID()}`;
+      const hubClaim = dedupTargets
+        ? await claimFileBatchTargetsOnHub(attIds, configBatch.scope_mode, hubBatchId)
+        : { remoteConflictKeys: new Set<string>(), remoteConflictDetails: new Map<string, AssetHubConflictItem>(), acceptedKeys: [] as string[] };
+      let batch: FileDispatchBatchRecord | null;
+      let dedupSummary: FileBatchDedupSummary;
+      try {
+        const resEnqueue = enqueueFiles({
+          attIds,
+          scopeMode: configBatch.scope_mode,
+          parseScopeFromFile: configBatch.parse_scope_from_file,
+          extractCredentialsFromFile: configBatch.extract_credentials_from_file,
+          dedupTargets,
+          maxPendingQueue: body.max_pending_queue,
+          remoteConflictKeys: hubClaim.remoteConflictKeys,
+          remoteConflictDetails: hubClaim.remoteConflictDetails,
+        }, (items) => db.createFileDispatchBatch({
+          label: body.label?.trim() || `${tpl?.name || '附件清单'} (${items.length} 个文件)`,
+          template_id: tpl?.id || body.template_id || '',
+          template_name: body.template_name || tpl?.name || '',
+          config: configBatch,
+          paused_as_idle: Boolean(body.paused_as_idle),
+          auto_watch: Boolean(body.auto_watch),
+          items,
+        }));
+        batch = resEnqueue.batch;
+        dedupSummary = resEnqueue.dedupSummary;
+      } catch (err) {
+        if (hubClaim.acceptedKeys.length > 0) {
+          void assetHub.releaseTargets({ targetKeys: hubClaim.acceptedKeys, batchId: hubBatchId });
+        }
+        throw err;
+      }
 
       if (!batch) {
         if (dedupTargets && dedupSummary.skipped_files.length > 0) {
@@ -2650,10 +2753,10 @@ export function createApiApp(deps: RouterDeps): express.Express {
           dedupTargets ? ` · dedup=开(新:${dedupSummary.new_targets}/跳过:${dedupSummary.skipped_targets})` : ''
         }`,
       });
-
       if (batch.auto_watch) {
         scheduler?.reconfigure();
       }
+
       if (body.dispatch_immediately === false) {
         res.status(201).json({
           batch,
@@ -2694,18 +2797,35 @@ export function createApiApp(deps: RouterDeps): express.Express {
       }
 
       const dedupTargets = body.dedup_targets !== undefined ? Boolean(body.dedup_targets) : true;
-      const { batch: updatedBatch, dedupSummary } = enqueueFiles({
-        attIds,
-        scopeMode: existingBatch.config.scope_mode,
-        parseScopeFromFile: existingBatch.config.parse_scope_from_file,
-        extractCredentialsFromFile: existingBatch.config.extract_credentials_from_file !== false,
-        dedupTargets,
-        maxPendingQueue: body.max_pending_queue,
-      }, (items) => {
-        const updated = db.appendFileDispatchItems(existingBatch.id, items);
-        if (!updated) throw new Error('文件分发批次不存在');
-        return updated;
-      });
+      const hubBatchId = `file-batch:${existingBatch.id}:append:${Date.now()}`;
+      const hubClaim = dedupTargets
+        ? await claimFileBatchTargetsOnHub(attIds, existingBatch.config.scope_mode, hubBatchId)
+        : { remoteConflictKeys: new Set<string>(), remoteConflictDetails: new Map<string, AssetHubConflictItem>(), acceptedKeys: [] as string[] };
+      let updatedBatch: FileDispatchBatchRecord | null;
+      let dedupSummary: FileBatchDedupSummary;
+      try {
+        const resEnqueue = enqueueFiles({
+          attIds,
+          scopeMode: existingBatch.config.scope_mode,
+          parseScopeFromFile: existingBatch.config.parse_scope_from_file,
+          extractCredentialsFromFile: existingBatch.config.extract_credentials_from_file !== false,
+          dedupTargets,
+          maxPendingQueue: body.max_pending_queue,
+          remoteConflictKeys: hubClaim.remoteConflictKeys,
+          remoteConflictDetails: hubClaim.remoteConflictDetails,
+        }, (items) => {
+          const updated = db.appendFileDispatchItems(existingBatch.id, items);
+          if (!updated) throw new Error('文件分发批次不存在');
+          return updated;
+        });
+        updatedBatch = resEnqueue.batch;
+        dedupSummary = resEnqueue.dedupSummary;
+      } catch (err) {
+        if (hubClaim.acceptedKeys.length > 0) {
+          void assetHub.releaseTargets({ targetKeys: hubClaim.acceptedKeys, batchId: hubBatchId });
+        }
+        throw err;
+      }
 
       if (!updatedBatch) {
         if (dedupTargets && dedupSummary.skipped_files.length > 0) {
@@ -2727,10 +2847,10 @@ export function createApiApp(deps: RouterDeps): express.Express {
           ? `新目标 ${dedupSummary.new_targets} 条 · 去重跳过 ${dedupSummary.skipped_targets} 条`
           : '',
       });
-
       if (updatedBatch.auto_watch) {
         scheduler?.reconfigure();
       }
+
       if (body.dispatch_immediately === false) {
         res.json({
           batch: updatedBatch,
@@ -2756,7 +2876,13 @@ export function createApiApp(deps: RouterDeps): express.Express {
 
   app.delete('/api/dispatch/asset-pool', (req, res) => {
     const batchId = typeof req.query.batch_id === 'string' ? req.query.batch_id : undefined;
+    const keysToRelease = assetHub.isEnabled()
+      ? (batchId ? db.listAssetTargetKeysByFilter({ batch_id: batchId }) : db.listAllAssetTargets().map((t) => t.target_key))
+      : [];
     const deleted = db.clearAssetTargets(batchId);
+    if (keysToRelease.length > 0) {
+      void assetHub.releaseTargets({ targetKeys: keysToRelease, batchId });
+    }
     db.addLog({
       level: 'info',
       category: 'dispatch',
@@ -4246,26 +4372,79 @@ export function createApiApp(deps: RouterDeps): express.Express {
       }
     };
 
+    const normalizeSavedCredential = (item: (typeof rawExtracted)[number]): (typeof rawExtracted)[number] | null => {
+      if (item.kind === 'aws_ak' || /^(?:AKIA|ASIA)[0-9A-Z]{16}(?:\||$)/.test(item.secret || '')) {
+        const parts = (item.secret || '').split('|').map((s) => s.trim());
+        if (!parts[0] || !parts[1] || (parts[0].startsWith('ASIA') && !parts[3])) {
+          return null;
+        }
+        return {
+          ...item,
+          kind: 'aws_ak',
+          provider_group: 'other',
+          label: !item.label || item.label === 'AWS Bedrock Key' ? 'AWS IAM AK' : item.label,
+        };
+      }
+      const rawSec = (item.secret || '').trim();
+      const relayOrTok = /^(?:relay|token)\|([^|]+)\|(.+)$/i.exec(rawSec);
+      const unwrappedKey = relayOrTok ? relayOrTok[2].trim() : rawSec;
+      const unwrappedHost = relayOrTok
+        ? relayOrTok[1].trim().replace(/^https?:\/\//i, '').split(/[/?#:]/)[0].toLowerCase()
+        : '';
+      if (
+        (unwrappedKey.startsWith('xai-') && unwrappedKey.length >= 24 && !/\s/.test(unwrappedKey)) ||
+        (relayOrTok && /(?:^|\.)x\.ai$/i.test(unwrappedHost) && unwrappedKey.length >= 20 && !/\s/.test(unwrappedKey))
+      ) {
+        return {
+          ...item,
+          kind: 'xai_key',
+          provider_group: 'xai',
+          label: 'xAI Key',
+          domain: '',
+          username: '',
+          secret: unwrappedKey,
+        };
+      }
+      if (
+        relayOrTok &&
+        ((unwrappedKey.startsWith('sk-kimi-') && unwrappedKey.length >= 24) ||
+          (unwrappedKey.startsWith('sk-proj-') && unwrappedKey.length >= 24) ||
+          (unwrappedKey.startsWith('sk-ant-') && unwrappedKey.length >= 24) ||
+          (unwrappedKey.startsWith('sk-or-v1-') && unwrappedKey.length >= 32) ||
+          /^AIza[0-9A-Za-z_-]{35}$/.test(unwrappedKey))
+      ) {
+        return {
+          ...item,
+          secret: unwrappedKey,
+          domain: '',
+          username: '',
+        };
+      }
+      return item;
+    };
+
     for (const item of rawExtracted) {
-      mergeWithOverride(item);
+      const normalized = normalizeSavedCredential(item);
+      if (normalized) mergeWithOverride(normalized);
     }
     for (const pItem of preservedItems) {
-      if (pItem.kind === 'aws_ak' || /^(?:AKIA|ASIA)[0-9A-Z]{16}(?:\||$)/.test(pItem.secret || '')) {
-        const parts = (pItem.secret || '').split('|').map((s) => s.trim());
-        if (!parts[0] || !parts[1] || (parts[0].startsWith('ASIA') && !parts[3])) {
-          continue;
-        }
+      const normalized = normalizeSavedCredential(pItem);
+      if (!normalized) continue;
+      if (
+        normalized.kind === 'platform_token' &&
+        normalized.provider_group !== 'other_ai' &&
+        !/^(?:token\|[^|]*(?:bigmodel\.cn|z\.ai|zhipuai\.cn|groq\.com|deepseek\.com|moonshot\.(?:cn|ai)|kimi\.com|x\.ai|mistral\.ai|minimax|deepinfra\.com|nvidia\.com|volces\.com|chutes\.ai|siliconflow|together\.(?:xyz|ai)|fireworks\.ai|perplexity\.ai|cerebras\.ai|aliyuncs\.com)[^|]*\||(?:sk-kimi-|gsk_|nvapi-|xai-|pplx-|csk-|cpk_))/i.test(
+          normalized.secret || '',
+        )
+      ) {
+        continue;
       }
-      mergeWithOverride(pItem);
+      mergeWithOverride(normalized);
     }
     for (const mItem of manualItems) {
-      if (mItem.kind === 'aws_ak' || /^(?:AKIA|ASIA)[0-9A-Z]{16}(?:\||$)/.test(mItem.secret || '')) {
-        const parts = (mItem.secret || '').split('|').map((s) => s.trim());
-        if (!parts[0] || !parts[1] || (parts[0].startsWith('ASIA') && !parts[3])) {
-          continue;
-        }
-      }
-      mergeWithOverride(mItem);
+      const normalized = normalizeSavedCredential(mItem);
+      if (!normalized) continue;
+      mergeWithOverride(normalized);
     }
     const harvested = annotateHarvested(Array.from(mergedByHash.values()));
     const annotated = credentialClassifier.annotateCredentials(harvested);
@@ -4288,8 +4467,80 @@ export function createApiApp(deps: RouterDeps): express.Express {
       .catch(() => undefined);
   };
 
+  let autoPoolMaintenanceRunning = false;
+  const runDeepSeekRotationPoolMaintenance = async (opts?: {
+    credentials?: Awaited<ReturnType<typeof queryAggregatedCredentials>>['items'];
+    syncFirst?: boolean;
+    maxPerRun?: number;
+    ignoreEnabled?: boolean;
+  }) => {
+    if (autoPoolMaintenanceRunning) return null;
+    autoPoolMaintenanceRunning = true;
+    try {
+      const creds = opts?.credentials ?? (await queryAggregatedCredentials()).items;
+      const activeByHash = new Map(creds.map((it) => [computeCredentialTagKey(it), it]));
+      let syncRes = {
+        cleaned_exhausted: 0,
+        invalidated: 0,
+        archived: 0,
+      };
+      if (opts?.syncFirst) {
+        const s = await syncCredentialRotationPoolFromGateway(db, undefined, undefined, {
+          activeCredentialsByHash: activeByHash,
+        }).catch(() => null);
+        if (s) {
+          syncRes = {
+            cleaned_exhausted: s.cleaned_exhausted,
+            invalidated: s.invalidated,
+            archived: s.archived,
+          };
+        }
+      }
+      const enlistRes = await autoEnlistDeepSeekFuelToRotationPool(db, creds, {
+        maxPerRun: opts?.maxPerRun ?? 15,
+        ignoreEnabled: opts?.ignoreEnabled,
+      });
+      return { ...enlistRes, ...syncRes };
+    } finally {
+      autoPoolMaintenanceRunning = false;
+    }
+  };
+
+  credentialClassifier.setOnPaidVerifiedHook((_keyHash, item, rec) => {
+    try {
+      const cfg = db.getDeepSeekAutoPoolConfig();
+      if (!cfg.enabled) return;
+      const gwUrl = db.getSub2ApiSecrets().base_url;
+      const candidate = { ...item, ai_tag: rec };
+      const assess = assessDeepSeekFuelCredential(candidate, {
+        gatewayBaseUrl: gwUrl,
+        includeDsRelays: cfg.include_ds_relays,
+        includeFlagshipRelays: cfg.include_flagship_relays,
+        minBalanceUsd: cfg.min_balance_usd,
+        minBalanceCny: cfg.min_balance_cny,
+        preferredModel: cfg.preferred_model,
+      });
+      if (!assess.eligible) return;
+      void runDeepSeekRotationPoolMaintenance({
+        credentials: [candidate],
+        syncFirst: false,
+        maxPerRun: 5,
+      }).catch(() => undefined);
+    } catch {
+      // ignore closed db or transient hook errors
+    }
+  });
+
   scheduler?.setAfterCredentialSyncHook(triggerAutoClassifyForNodes);
+  scheduler?.setRotationPoolMaintenanceHook(async () => {
+    await runDeepSeekRotationPoolMaintenance({ syncFirst: true, maxPerRun: 15 });
+  });
   orchestrator.setAfterCredentialCollectHook(triggerAutoClassifyForNodes);
+  orchestrator.setTaskCleanup(taskCleanup);
+  taskCleanup.setDefaultCredentialHooks({
+    getActiveCredentials: async (nid, tid) => (await queryAggregatedCredentials(nid, tid)).items,
+    afterRescueSaved: (nodeIds) => triggerAutoClassifyForNodes(nodeIds),
+  });
 
   app.get('/api/sessions/highlights', async (req, res, next) => {
     const nodeId = typeof req.query.node_id === 'string' && req.query.node_id ? req.query.node_id : undefined;
@@ -4594,13 +4845,14 @@ export function createApiApp(deps: RouterDeps): express.Express {
       }
 
       const deepAudit = Boolean(body.deep_audit);
+      const effectiveZeroCostOnly = deepAudit ? false : zeroCostOnly;
       const autoArchiveInvalid = scope !== 'archived' && db.getCredentialAutoArchiveInvalid();
       if (targetedHashSet && targetItems.length <= 50) {
         const targetedRes = await credentialClassifier.classifyTargetedCredentials(targetItems, {
           force,
           modelOverride: body.model,
           mode,
-          zeroCostOnly,
+          zeroCostOnly: effectiveZeroCostOnly,
           deepAudit,
           autoArchiveInvalid,
         });
@@ -4649,7 +4901,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
           force,
           modelOverride: body.model,
           mode,
-          zeroCostOnly,
+          zeroCostOnly: effectiveZeroCostOnly,
           deepAudit,
           skipPaid,
           applySkipProviders,
@@ -4679,7 +4931,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
           force,
           modelOverride: body.model,
           mode,
-          zeroCostOnly,
+          zeroCostOnly: effectiveZeroCostOnly,
           deepAudit,
           skipPaid,
           applySkipProviders,
@@ -4775,8 +5027,47 @@ export function createApiApp(deps: RouterDeps): express.Express {
 
   app.post('/api/sessions/credentials/rotation-pool/sync', async (_req, res) => {
     try {
-      const out = await syncCredentialRotationPoolFromGateway(db);
+      const agg = await queryAggregatedCredentials();
+      const activeByHash = new Map(agg.items.map((it) => [computeCredentialTagKey(it), it]));
+      const out = await syncCredentialRotationPoolFromGateway(db, undefined, undefined, {
+        activeCredentialsByHash: activeByHash,
+      });
       res.json(out);
+    } catch (err) {
+      handleRotationPoolError(res, err);
+    }
+  });
+
+  app.put('/api/sessions/credentials/rotation-pool/auto-config', (req, res) => {
+    try {
+      db.setDeepSeekAutoPoolConfig(req.body || {});
+      res.json(getCredentialRotationPoolState(db));
+    } catch (err) {
+      handleRotationPoolError(res, err);
+    }
+  });
+
+  app.post('/api/sessions/credentials/rotation-pool/auto-enlist', async (req, res) => {
+    try {
+      const agg = await queryAggregatedCredentials();
+      const activeByHash = new Map(agg.items.map((it) => [computeCredentialTagKey(it), it]));
+      const syncOut = await syncCredentialRotationPoolFromGateway(db, undefined, undefined, {
+        activeCredentialsByHash: activeByHash,
+      });
+      const maxPerRun =
+        typeof req.body?.max_per_run === 'number' && Number.isFinite(req.body.max_per_run)
+          ? Math.max(1, Math.min(50, Math.round(req.body.max_per_run)))
+          : 30;
+      const enlistOut = await autoEnlistDeepSeekFuelToRotationPool(db, agg.items, {
+        maxPerRun,
+        ignoreEnabled: req.body?.ignore_enabled !== false,
+      });
+      res.json({
+        ...enlistOut,
+        cleaned_exhausted: syncOut.cleaned_exhausted,
+        invalidated: syncOut.invalidated,
+        archived: syncOut.archived,
+      });
     } catch (err) {
       handleRotationPoolError(res, err);
     }
@@ -5140,8 +5431,8 @@ export function createApiApp(deps: RouterDeps): express.Express {
           query_token: tok,
           suggested_secret: tok,
           suggested_kind: isBareAwsAk ? 'aws_ak' : tok.startsWith('sk-') ? 'generic_sk' : 'custom_relay_key',
-          suggested_provider: isBareAwsAk ? 'aws' : tok.startsWith('sk-') ? 'sk' : 'other',
-          suggested_label: isBareAwsAk ? '裸 AWS AK（需配 SecretKey 才可入池）' : undefined,
+          suggested_provider: isBareAwsAk ? 'other' : tok.startsWith('sk-') ? 'sk' : 'other',
+          suggested_label: isBareAwsAk ? 'AWS IAM AK（不计入 AWS Bedrock）' : undefined,
           is_substring_fallback: isBareAwsAk || undefined,
         });
       }
@@ -5430,8 +5721,8 @@ export function createApiApp(deps: RouterDeps): express.Express {
           return;
         }
         finalKind = 'aws_ak';
-        finalProvider = 'aws';
-        finalLabel = finalLabel || 'AWS Bedrock Key';
+        finalProvider = 'other';
+        finalLabel = finalLabel || 'AWS IAM AK';
       }
 
       const saved = db.upsertManualCredentials([
@@ -5501,11 +5792,15 @@ export function createApiApp(deps: RouterDeps): express.Express {
         note?: string;
       };
       const tier =
-        body.tier === 'paid' || body.tier === 'free' || body.tier === 'invalid' || body.tier === 'unverified'
+        body.tier === 'paid' ||
+        body.tier === 'low_tier' ||
+        body.tier === 'free' ||
+        body.tier === 'invalid' ||
+        body.tier === 'unverified'
           ? body.tier
           : null;
       if (!tier) {
-        res.status(400).json({ error: '无效的状态值（仅支持 paid / free / invalid / unverified）' });
+        res.status(400).json({ error: '无效的状态值（仅支持 paid / low_tier / free / invalid / unverified）' });
         return;
       }
 
@@ -5545,6 +5840,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
       const ts = new Date().toISOString();
       const tierTextMap: Record<string, string> = {
         paid: '人工标注有效/付费',
+        low_tier: '人工标注仅低阶可用',
         free: '人工标注免费/普通',
         invalid: '人工标注已失效',
         unverified: '重置为待人工测活',
@@ -5915,7 +6211,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
           total: 0,
           probed: 0,
           rotated: 0,
-          tier_counts: { paid: 0, free: 0, invalid: 0, unverified: 0 },
+          tier_counts: { paid: 0, low_tier: 0, free: 0, invalid: 0, unverified: 0 },
           results: [],
         });
         return;
@@ -5937,7 +6233,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
         summary: string;
         rotated: boolean;
       }> = [];
-      const tierCounts = { paid: 0, free: 0, invalid: 0, unverified: 0 };
+      const tierCounts = { paid: 0, low_tier: 0, free: 0, invalid: 0, unverified: 0 };
       let probedCount = 0;
       let rotatedCount = 0;
       let archivedCount = 0;
@@ -6011,7 +6307,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
           }
         }
 
-        if (finalTier === 'paid' || finalTier === 'free' || finalTier === 'invalid') {
+        if (finalTier === 'paid' || finalTier === 'low_tier' || finalTier === 'free' || finalTier === 'invalid') {
           tierCounts[finalTier] += 1;
         } else {
           tierCounts.unverified += 1;
@@ -6241,15 +6537,19 @@ export function createApiApp(deps: RouterDeps): express.Express {
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
-      const sessionExpireDays = Number(req.query.session_expire_days) || 2;
+      const sessionExpireDays = Number(req.query.session_expire_days) || undefined;
+      const finishedTaskRetentionHours = Number(req.query.finished_task_retention_hours) || undefined;
       const items = await taskCleanup.inspectClusterDiskHealth({
         nodeIds: nodeIds.length > 0 ? nodeIds : undefined,
         sessionExpireDays,
+        finishedTaskRetentionHours,
       });
       res.json({
         items,
         checked_at: new Date().toISOString(),
         preserved_vault_total: db.countPreservedCredentials(),
+        disk_auto_cleanup: db.getFleetSettings().disk_auto_cleanup,
+        disk_cleanup_status: scheduler?.getStatus().disk_cleanup ?? null,
       });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
@@ -6271,6 +6571,9 @@ export function createApiApp(deps: RouterDeps): express.Express {
         pruneUnusedVolumes: req.body?.prune_unused_volumes !== false,
         pruneExpiredSessions: Boolean(req.body?.prune_expired_sessions),
         sessionExpireDays: Number(req.body?.session_expire_days) || 2,
+        pruneFinishedTasks: Boolean(req.body?.prune_finished_tasks),
+        finishedTaskRetentionHours: Number(req.body?.finished_task_retention_hours) || 24,
+        highWatermarkPct: Number(req.body?.high_watermark_pct) || 0,
       });
       res.json({
         results,
@@ -6279,7 +6582,30 @@ export function createApiApp(deps: RouterDeps): express.Express {
           failed: results.filter((r) => !r.ok).length,
           reclaimed_bytes: results.reduce((a, r) => a + r.reclaimed_bytes, 0),
           expired_sessions_removed: results.reduce((a, r) => a + r.expired_sessions_removed, 0),
+          finished_tasks_removed: results.reduce((a, r) => a + r.finished_tasks_removed.length, 0),
         },
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/cluster/disk-auto-cleanup/run', async (req, res) => {
+    try {
+      const nodeIds = Array.isArray(req.body?.node_ids)
+        ? (req.body.node_ids as unknown[]).map((s) => String(s || '').trim()).filter(Boolean)
+        : undefined;
+      const summary = scheduler
+        ? await scheduler.triggerDiskAutoCleanupNow({ nodeIds, trigger: 'manual' })
+        : await taskCleanup.runAutoDiskCleanup({ nodeIds, trigger: 'manual' });
+      if (!summary) {
+        res.status(409).json({ error: '已有磁盘自动清理任务正在运行，请稍后再试' });
+        return;
+      }
+      res.json({
+        ok: true,
+        summary,
+        disk_cleanup_status: scheduler?.getStatus().disk_cleanup ?? null,
       });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
@@ -6371,6 +6697,32 @@ export function createApiApp(deps: RouterDeps): express.Express {
       const reason = typeof req.body?.reason === 'string' ? req.body.reason : undefined;
       const backgroundWakeup = req.body?.async_wakeup === true || req.body?.background_wakeup === true;
       res.json(await orchestrator.forceCompleteTask(node, taskId, { reason, backgroundWakeup }));
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/nodes/:id/tasks/:taskId/drain-close', async (req, res) => {
+    const node = db.getNode(req.params.id);
+    if (!node) {
+      res.status(404).json({ error: '节点不存在' });
+      return;
+    }
+    const { taskId } = req.params;
+    if (!/^[A-Za-z0-9_-]+$/.test(taskId)) {
+      res.status(400).json({ error: '请提供有效任务 ID' });
+      return;
+    }
+    try {
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason : undefined;
+      const keepIntentIds = Array.isArray(req.body?.keep_intent_ids)
+        ? req.body.keep_intent_ids.map((x: unknown) => Number(x)).filter((n: number) => Number.isFinite(n) && n > 0)
+        : undefined;
+      const timeoutMinutes =
+        typeof req.body?.timeout_minutes === 'number' && Number.isFinite(req.body.timeout_minutes)
+          ? req.body.timeout_minutes
+          : undefined;
+      res.json(await orchestrator.drainCloseTask(node, taskId, { reason, keepIntentIds, timeoutMinutes }));
     } catch (err) {
       res.status(502).json({ error: err instanceof Error ? err.message : String(err) });
     }

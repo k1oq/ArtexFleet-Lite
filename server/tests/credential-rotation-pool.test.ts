@@ -164,17 +164,7 @@ test('planCredentialChannelSpec maps all providers into Mode A families and pick
   assert.equal(azClaudePlan.channelInput.base_url, 'https://foundry.services.ai.azure.com/anthropic');
   assert.equal(azClaudePlan.channelInput.key, azHex);
 
-  // AWS Bedrock AKIA+SK & ABSK -> type 33, family claude; ASIA & secretless AKIA rejected
-  const akiaPlan = planCredentialChannelSpec({
-    kind: 'aws_ak',
-    provider_group: 'aws',
-    secret: `${akiaKey}|${awsSk}|us-west-2`,
-  });
-  assert.equal(akiaPlan.poolFamily, 'claude');
-  assert.equal(akiaPlan.channelInput.type, 33);
-  assert.equal(akiaPlan.channelInput.key, `${akiaKey}|${awsSk}|us-west-2`);
-  assert.equal(akiaPlan.channelInput.other, 'us-west-2');
-
+  // AWS Bedrock ABSK -> type 33, family claude; AKIA & ASIA excluded from AWS Bedrock
   const abskPlan = planCredentialChannelSpec({
     kind: 'aws_bedrock_key',
     provider_group: 'aws',
@@ -184,14 +174,35 @@ test('planCredentialChannelSpec maps all providers into Mode A families and pick
   assert.equal(abskPlan.channelInput.type, 33);
   assert.equal(abskPlan.channelInput.key, `${abskKey}|eu-central-1`);
 
+  // Unverified AKIA|SK, temp ASIA, and secretless AKIA are rejected; paid Bedrock AKIA|SK maps to type 33
+  assert.throws(
+    () =>
+      planCredentialChannelSpec({
+        kind: 'aws_ak',
+        provider_group: 'other',
+        secret: `${akiaKey}|${awsSk}|us-west-2`,
+      }),
+    /AKIA|Bedrock/,
+  );
+  const akiaPaidPlan = planCredentialChannelSpec({
+    kind: 'aws_ak',
+    provider_group: 'other',
+    secret: `${akiaKey}|${awsSk}|us-west-2`,
+    ai_tag: { tier: 'paid', sub_provider: 'AWS Bedrock', summary: '实测Bedrock可用·顶级claude-opus-4-6(us-west-2)·含CT' },
+  });
+  assert.equal(akiaPaidPlan.poolFamily, 'claude');
+  assert.equal(akiaPaidPlan.channelInput.type, 33);
+  assert.equal(akiaPaidPlan.channelInput.key, `${akiaKey}|${awsSk}|us-west-2`);
+  assert.equal(akiaPaidPlan.channelInput.other, 'us-west-2');
   assert.throws(
     () =>
       planCredentialChannelSpec({
         kind: 'aws_ak',
         provider_group: 'aws',
         secret: `${['ASIA', 'TEMP123456789012'].join('')}|${awsSk}|us-east-1|sessTok`,
+        ai_tag: { tier: 'paid' },
       }),
-    /ASIA/,
+    /AKIA|ASIA|Bedrock/,
   );
   assert.throws(
     () =>
@@ -199,8 +210,9 @@ test('planCredentialChannelSpec maps all providers into Mode A families and pick
         kind: 'aws_ak',
         provider_group: 'aws',
         secret: `${akiaKey}||us-east-1`,
+        ai_tag: { tier: 'paid' },
       }),
-    /SecretAccessKey/,
+    /AKIA|SecretAccessKey|Bedrock/,
   );
 
   // Gemini & Vertex (ADC JSON + API key) -> types 24 / 41, family gemini

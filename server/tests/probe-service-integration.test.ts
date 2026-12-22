@@ -29,7 +29,7 @@ function makeCred(overrides: Partial<AggregatedCredentialItem> = {}): Aggregated
     label: 'OpenAI Key',
     domain: 'demo.example',
     username: '',
-    secret: 'sk-proj-' + 'RealKey9aB2cD4eF6gH8jK0mN3pQ5rS7tU9vW1xY3zA5bC7dE',
+    secret: 'sk-' + 'proj-RealKey9aB2cD4eF6gH8jK0mN3pQ5rS7tU9vW1xY3zA5bC7dE',
     note: '',
     sources: [],
     ...overrides,

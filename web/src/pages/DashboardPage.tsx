@@ -3,6 +3,7 @@ import {
   Activity,
   AlertTriangle,
   Cpu,
+  Archive,
   ExternalLink,
   FileSpreadsheet,
   Link2,

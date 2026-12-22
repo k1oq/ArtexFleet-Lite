@@ -304,6 +304,9 @@ export const CredentialInlineBadge: React.FC<{ rawCode: string; lineContext?: st
     if (tier === 'paid') {
       label = `✓ 在池·⚡付费${readSuffix}`;
       cls = 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/35 hover:bg-emerald-500/25';
+    } else if (tier === 'low_tier') {
+      label = `✓ 在池·仅低阶${readSuffix}`;
+      cls = 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border-cyan-500/35 hover:bg-cyan-500/25';
     } else if (tier === 'free') {
       label = `✓ 在池·免费${readSuffix}`;
       cls = 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/35 hover:bg-amber-500/25';
@@ -340,7 +343,7 @@ export const CredentialInlineBadge: React.FC<{ rawCode: string; lineContext?: st
 
   if (match.state === 'archived' && match.item) {
     const tier = match.item.ai_tag?.tier;
-    const tierTag = tier === 'paid' ? '·⚡付费' : tier === 'invalid' ? '·已失效' : '';
+    const tierTag = tier === 'paid' ? '·⚡付费' : tier === 'low_tier' ? '·仅低阶' : tier === 'invalid' ? '·已失效' : '';
     const tip = [
       `已在历史归档库${match.item.archived_at ? ` (${match.item.archived_at.slice(0, 10)})` : ''}`,
       match.item.ai_tag?.summary ? `原结论: ${match.item.ai_tag.summary}` : '',

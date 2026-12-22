@@ -74,7 +74,7 @@ test('Full-vault credential lookup, batch Markdown table reconciliation, manual 
 
   // Create a tunnel-mode node with dead SSH port (1) + valid port-80 style artex_url gate fallback, marked `error`
   const node = db.createNode({
-    name: '198.247.1.135',
+    name: '198.51.100.135',
     host: '127.0.0.1',
     ssh_port: 1,
     ssh_user: 'root',

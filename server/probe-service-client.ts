@@ -62,8 +62,8 @@ export async function callRemoteProbeServiceBatch(
   }
 
   // Allow sufficient headroom for multi-step probes (AWS multi-region, AQ.Ab8 dual-endpoint, slow context relays).
-  const perItemMs = Math.max(6_000, Math.round((opts.timeoutMs ?? 12_000) * 0.5));
-  const reqTimeoutMs = Math.min(180_000, Math.max(60_000, 30_000 + batchItems.length * perItemMs));
+  const perItemMs = Math.max(8_000, Math.round((opts.timeoutMs ?? 12_000) * 0.75));
+  const reqTimeoutMs = Math.min(240_000, Math.max(90_000, 30_000 + batchItems.length * perItemMs));
   let res: Response;
   try {
     res = await fetch(`${base}/v1/probe/batch`, {
@@ -118,6 +118,31 @@ export async function callRemoteProbeServiceBatch(
     r.credits_bonus_status === 'confirmed_paid' ||
     r.credits_bonus_status === 'unknown'
       ? { credits_bonus_status: r.credits_bonus_status }
+      : {}),
+    ...(r.companion_azure_claude && typeof r.companion_azure_claude === 'object'
+      ? {
+          companion_azure_claude: {
+            tier: String((r.companion_azure_claude as Record<string, unknown>).tier || 'paid') as CredentialProbeResult['tier'],
+            base_url: String((r.companion_azure_claude as Record<string, unknown>).base_url || ''),
+            summary: String((r.companion_azure_claude as Record<string, unknown>).summary || ''),
+            ...(typeof (r.companion_azure_claude as Record<string, unknown>).http_status === 'number'
+              ? { http_status: (r.companion_azure_claude as Record<string, unknown>).http_status as number }
+              : {}),
+            ...(Array.isArray((r.companion_azure_claude as Record<string, unknown>).models_sample)
+              ? {
+                  models_sample: ((r.companion_azure_claude as Record<string, unknown>).models_sample as unknown[])
+                    .map((m) => String(m || '').trim())
+                    .filter(Boolean),
+                }
+              : {}),
+            ...(typeof (r.companion_azure_claude as Record<string, unknown>).rate_limit_tpm === 'number'
+              ? { rate_limit_tpm: (r.companion_azure_claude as Record<string, unknown>).rate_limit_tpm as number }
+              : {}),
+            ...(typeof (r.companion_azure_claude as Record<string, unknown>).rate_limit_rpm === 'number'
+              ? { rate_limit_rpm: (r.companion_azure_claude as Record<string, unknown>).rate_limit_rpm as number }
+              : {}),
+          },
+        }
       : {}),
   }));
 }

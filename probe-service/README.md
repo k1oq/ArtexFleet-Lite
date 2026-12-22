@@ -17,6 +17,7 @@
   - Azure OpenAI & Azure Claude（`https://<resource>|key[|apiVersion]`）
   - AWS Bedrock（`ABSK...|region` 或 `AKIA...|SECRET|region`）
   - OpenRouter（`sk-or-v1-...`）
+  - xAI（`xai-...`）：零消费 `/v1/api-key` + `/v1/models`（含 `grok-imagine-video`）+ `grok-4.7` / `grok-4.5` 对话余额实测
   - 智谱 Zhipu（`32hex.alnum`）、Moonshot / Kimi、DeepSeek、Groq、GitHub
   - 自定义中转（`relay|https://...|key` 或空格分隔 `https://... sk-...`）与免密网关（`gateway|https://...|no-auth`）
 - **顶级旗舰模型优先阶梯直测**（2026-12 默认清单，支持每次请求自定义覆写）：
@@ -25,9 +26,11 @@
   - Gemini / Vertex AI：`gemini-4-neon`（自动区分「大额 4-neon」与「小额常规」）
   - Azure OpenAI：`gpt-6.3-astra, gpt-6.2-astra, gpt-6-astra, gpt-6-luna`
   - Azure Claude：`claude-fable-5-2, claude-opus-5-5`
-  - AWS Bedrock：`anthropic.claude-opus-5-5, anthropic.claude-fable-5, openai.gpt-6.2-astra`
-  - 智谱 / Moonshot / DeepSeek：`glm-5.4` / `kimi-k3.1-pro-highspeed` / `deepseek-flash`（官方对应 `DeepSeek-V4.1-Flash-1017`；官方 Key 先走零消费 `/user/balance` 精确余额）
-  - 命中顶级即刻早停（仅 1 次请求）；仅当返回 403/404 无模型权限时降级测 1 次常规模型，并明确标为 `实测常规付费(无<顶级模型>)`。
+  - AWS Bedrock & Claude：`anthropic.claude-opus-5-5`、`anthropic.claude-fable-5`、`openai.gpt-6.2-astra`（自动区分未填用途表、`AccessDenied` 与区域推理可用性）
+  - OpenRouter：`openai/gpt-6.3-astra`、`google/gemini-4-neon`、`anthropic/claude-opus-5-5`（遇 `402` 余额不足立即早停）
+  - xAI：`grok-4.7`、`grok-4.5`、`grok-imagine-video`（自动跳过视频模型发对话请求，仅用 `/models` 核验视频权限）
+  - 智谱 / Moonshot / DeepSeek：`glm-5.4` / `kimi-k3.1-pro-highspeed` / `deepseek-flash`（官方 Key 先走零消费 `/user/balance` 精确余额）
+  - 命中顶级即刻早停（仅 1 次请求）归入 `paid`；当仅低阶/常规模型可用（顶级返回 403/404 无权限）时独立归入 `low_tier`（摘要标明 `仅低阶可用`）；仅余额耗尽/未开通计费归入 `free`。
 - **批处理优化**：同批次自动启用 Dead-DNS 短路缓存、Vertex 同项目 `Probe-1-Infer-N` 复用及同源串行抖动防风控。
 - **可选出口代理**：默认本机直连；支持调用方按请求传 `proxy_url`（HTTP/HTTPS 代理）指定出口。
 - **严格 SSRF 防护**：内置拦截 `127.0.0.1`、RFC1918 内网、云元数据及宿主机自身公网 IP。
@@ -37,6 +40,10 @@
 ## 快速上手（登录服务器后直接使用）
 
 默认监听 **`http://127.0.0.1:9099`**（仅本机可访问，零公网暴露）。
+
+公网部署时保持 `PROBE_SERVICE_HOST=127.0.0.1`，仅通过 Nginx 的 HTTPS 9443 访问。代理转发到本机 9099，并覆盖 `X-Real-IP` 和 `X-Forwarded-For`。服务器本机和 SSH 隧道仍可使用回环地址。
+
+浏览器首次通过 HTTPS 打开页面并成功注册 Service Worker 后，再次打开 `/` 或 `/ui` 时会自动处理短暂断线。登录状态校验也使用相同的重试策略。单次读取限时 10 秒，连接异常或 HTTP 408、502、503、504 时，分别等待 0.5 秒、1.5 秒，最多重试两次。不会缓存页面或自动重发业务 POST 请求。首次连接失败、禁用 Service Worker 或强制刷新时，页面加载可能需要手动重试。
 
 ### 方式 1：终端命令行 `probe-key`（最快捷）
 
@@ -92,7 +99,7 @@ curl -s -X POST http://127.0.0.1:9099/v1/probe \
 在你的 ARTEX 机器上开一条 SSH 本地端口转发隧道：
 
 ```bash
-ssh -fNT -L 9099:127.0.0.1:9099 root@<FLEET_SERVER_IP>
+ssh -fNT -L 9099:127.0.0.1:9099 root@<your-server-ip>
 ```
 
 转发建立后：
@@ -130,7 +137,7 @@ ssh -fNT -L 9099:127.0.0.1:9099 root@<FLEET_SERVER_IP>
   "egress": "direct",
   "zero_cost_only": false,
   "duration_ms": 842,
-  "counts": { "paid": 1, "free": 0, "invalid": 0, "mock": 0, "unverified": 0 },
+  "counts": { "paid": 1, "low_tier": 0, "free": 0, "invalid": 0, "mock": 0, "unverified": 0 },
   "results": [
     {
       "index": 0,
@@ -154,8 +161,9 @@ ssh -fNT -L 9099:127.0.0.1:9099 root@<FLEET_SERVER_IP>
 ```
 
 `tier` 取值说明：
-- `paid`：实测付费可用（`summary` 明确区分 `顶级<模型>` 与 `常规付费(无<顶级模型>)`）
-- `free`：存活但零余额 / 欠费 / 未开通计费 / 额度耗尽
+- `paid`：实测付费可用（命中目标顶级旗舰模型，或非 Quota `429` 限流且确认旗舰权限）
+- `low_tier`：未命中目标顶级旗舰模型，但低阶或常规模型实测调用成功（如仅 `gpt-4.1` / `claude-sonnet-4-5` / `gemini-flash` 可用）
+- `free`：存活但零余额 / `402` 欠费 / `429` 配额耗尽 / 未开通计费 / AWS 未提交用途表或无推理权限
 - `invalid`：实测 401/403 失效、已禁用或域名 DNS 不存在
 - `mock`：本地规则拦截的测试桩/占位假 Key（零外网请求）
 - `unverified`：网络超时、仅零消费探活确认存活未验余额、或暂不支持主动探活的格式

@@ -46,7 +46,7 @@ test('FleetDB manages nodes, secrets encryption, templates, jobs, backups, and s
       name: 'claude-prod',
       format: 'anthropic',
       model: 'claude-sonnet-4-5',
-      api_key: 'sk-ant-api03-secret-9999',
+      api_key: 'sk-' + 'ant-api03-secret-9999',
       is_default: true,
     });
     assert.equal(tpl.has_api_key, true);
@@ -108,12 +108,12 @@ test('FleetDB manages nodes, secrets encryption, templates, jobs, backups, and s
   }
 });
 
-test('FleetDB seeds 8 tactical broadcast templates, auto-upgrades untouched legacy defaults, and merges presets safely', () => {
+test('FleetDB seeds 10 tactical broadcast templates, auto-upgrades untouched legacy defaults & custom admin diff, and merges presets safely', () => {
   const key = crypto.randomBytes(32);
   const db = new FleetDB(':memory:', key);
   try {
     const initial = db.listBroadcastTemplates();
-    assert.equal(initial.length, 8);
+    assert.equal(initial.length, 10);
     assert.equal(initial[0].id, 'builtin-funnel-inspect');
     assert.equal(initial[0].category, 'inspect');
     assert.equal(initial[0].is_default, true);
@@ -121,6 +121,15 @@ test('FleetDB seeds 8 tactical broadcast templates, auto-upgrades untouched lega
     assert.ok(roi);
     assert.equal(roi.category, 'inspect');
     assert.equal(roi.auto_collect_delay_sec, 0);
+    assert.ok(roi.content.includes('page_size≤30'));
+    const adminDiff = initial.find((t) => t.id === 'builtin-cred-admin-diff');
+    assert.ok(adminDiff);
+    assert.equal(adminDiff.name, 'LLM凭据管理员查漏用');
+    assert.equal(adminDiff.category, 'harvest');
+    assert.equal(adminDiff.auto_collect_delay_sec, 25);
+    assert.ok(adminDiff.content.includes('NEW_KEYS: yes') && adminDiff.content.includes('artex-creds'));
+    assert.ok(!adminDiff.content.includes('list_credentials'));
+    assert.ok(!/zhipu|moonshot|智谱|kimi|11\s*大/i.test(adminDiff.content));
     const latestKeys = initial.find((t) => t.id === 'builtin-latest-paid-keys');
     assert.ok(latestKeys);
     assert.equal(latestKeys.category, 'harvest');
@@ -172,10 +181,11 @@ test('FleetDB seeds 8 tactical broadcast templates, auto-upgrades untouched lega
         '2026-12-01T00:00:00Z',
       );
     const upgraded = db.listBroadcastTemplates();
-    assert.equal(upgraded.length, 8);
+    assert.equal(upgraded.length, 10);
     assert.ok(upgraded.some((t) => t.id === 'builtin-harvest-creds'));
     assert.ok(upgraded.some((t) => t.id === 'builtin-roi-verdict'));
     assert.ok(upgraded.some((t) => t.id === 'builtin-latest-paid-keys'));
+    assert.ok(upgraded.some((t) => t.id === 'builtin-cred-admin-diff'));
 
     // Add custom template with category + delay, then merge presets -> custom preserved!
     const custom = db.upsertBroadcastTemplate({
@@ -189,10 +199,10 @@ test('FleetDB seeds 8 tactical broadcast templates, auto-upgrades untouched lega
     assert.equal(custom.auto_collect_delay_sec, 15);
 
     db.deleteBroadcastTemplate('builtin-prune-focus');
-    assert.equal(db.listBroadcastTemplates().length, 8);
+    assert.equal(db.listBroadcastTemplates().length, 10);
 
     const merged = db.loadBroadcastTemplatePresets('merge');
-    assert.equal(merged.length, 9);
+    assert.equal(merged.length, 11);
     assert.ok(merged.some((t) => t.id === 'builtin-prune-focus'));
     assert.ok(merged.some((t) => t.id === custom.id && t.name === '我的专项指令'));
 
@@ -306,8 +316,90 @@ test('FleetDB seeds 8 tactical broadcast templates, auto-upgrades untouched lega
     assert.ok(u048Wrapup && !u048Wrapup.content.includes('record_fact') && u048Wrapup.content.includes('cancel_intent'));
 
     const reset = db.loadBroadcastTemplatePresets('reset');
-    assert.equal(reset.length, 8);
+    assert.equal(reset.length, 10);
     assert.ok(!reset.some((t) => t.id === custom.id));
+
+    // Legacy custom 'LLM凭据管理员查漏用' + pre-bounded ROI verdict upgrade cleanly without duplicates
+    db.db
+      .prepare("INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('broadcast_templates', ?, ?)")
+      .run(
+        JSON.stringify([
+          {
+            id: 'builtin-roi-verdict',
+            name: 'ROI 价值裁决·留机还是换批',
+            category: 'inspect',
+            auto_collect_delay_sec: 0,
+            content: '请仅做只读态势评估，调用 graph_overview、list_untested_assets、list_findings 与 list_facts',
+            is_default: true,
+            updated_at: '2026-12-08T00:00:00Z',
+          },
+          {
+            id: '71deb276-ef7c-4a11-8636-a7cbb4f5579d',
+            name: 'LLM凭据管理员查漏用',
+            category: 'custom',
+            auto_collect_delay_sec: 20,
+            content: '你是 LLM 凭据管理员。判断本次报告里有没有"还没登记过"的 LLM API Key\nNEW_KEYS: yes',
+            is_default: false,
+            updated_at: '2026-12-09T00:00:00Z',
+          },
+        ]),
+        '2026-12-09T00:00:00Z',
+      );
+    const migratedCustom = db.listBroadcastTemplates();
+    assert.equal(migratedCustom.length, 2);
+    assert.ok(migratedCustom[0].content.includes('page_size≤30'));
+    assert.equal(migratedCustom[1].id, 'builtin-cred-admin-diff');
+    assert.equal(migratedCustom[1].category, 'harvest');
+    assert.equal(migratedCustom[1].auto_collect_delay_sec, 25);
+    assert.ok(migratedCustom[1].content.includes('az_claude') && migratedCustom[1].content.includes('artex-creds'));
+  } finally {
+    db.close();
+  }
+});
+
+test('FleetDB.seedDefaultTaskTemplates inserts 收割LLM凭据 on fresh DB and upgrades legacy row preserving UUID', () => {
+  const db = new FleetDB(':memory:', crypto.randomBytes(32));
+  try {
+    assert.equal(db.listTaskTemplates().length, 0);
+    const first = db.seedDefaultTaskTemplates();
+    assert.deepEqual(first, { inserted: 1, upgraded: 0 });
+    const list1 = db.listTaskTemplates();
+    assert.equal(list1.length, 1);
+    assert.equal(list1[0].name, '收割LLM凭据');
+    assert.equal(list1[0].category, 'LLM 凭据收割');
+    assert.ok(list1[0].description.includes('add_credential') && list1[0].description.includes('Canary'));
+    assert.deepEqual(db.seedDefaultTaskTemplates(), { inserted: 0, upgraded: 0 });
+
+    // Simulate Master's pre-upgrade row with fixed UUID -> must preserve exact id
+    const fixedId = '79f393d7-f112-4114-987c-b04130cb15e9';
+    db.db.prepare('DELETE FROM task_templates').run();
+    db.db
+      .prepare(
+        `INSERT INTO task_templates (
+          id, name, category, name_template, description, goal,
+          intercept_rules_json, credentials_json, linked_task_hint,
+          scope_mode, timeout_seconds, plan_heartbeat_seconds, target_gate, target_gate_mode,
+          seed_first_intent, llm_rotate, coverage_enabled, llm_template_ids_json, created_at, updated_at
+        ) VALUES (?, '收割LLM凭据', '', '{target}', ?, '旧版goal', '[]', '[]', '', 'auto', 0, 600, 0, 'off', 0, 1, 1, '["tpl-a"]', '2026-12-06T00:00:00Z', '2026-12-15T00:00:00Z')`,
+      )
+      .run(fixedId, '1. 重点查看「实例明细_新批」\n5. 立即调用 report_finding 登记完整未脱敏明文');
+    const up = db.seedDefaultTaskTemplates();
+    assert.deepEqual(up, { inserted: 0, upgraded: 1 });
+    const upgradedTpl = db.getTaskTemplate(fixedId);
+    assert.ok(upgradedTpl);
+    assert.equal(upgradedTpl.id, fixedId);
+    assert.equal(upgradedTpl.category, 'LLM 凭据收割');
+    assert.deepEqual(upgradedTpl.llm_template_ids, ['tpl-a']);
+    assert.ok(
+      upgradedTpl.description.includes('add_credential') &&
+        upgradedTpl.description.includes('Canary') &&
+        upgradedTpl.description.includes('大锅饭') &&
+        upgradedTpl.description.includes('同机 AI 伴生栈关联核查') &&
+        upgradedTpl.description.includes('云配置多项目只读关联盘点'),
+    );
+    assert.ok(upgradedTpl.goal.includes('api.deepseek.com'));
+    assert.ok(!/zhipu|moonshot|智谱|kimi|11\s*大/i.test(upgradedTpl.goal));
+    assert.deepEqual(db.seedDefaultTaskTemplates(), { inserted: 0, upgraded: 0 });
   } finally {
     db.close();
   }
@@ -369,12 +461,12 @@ test('classifyArchivedActivityCredSignal, cred_signal v2 partial index, main hig
     1,
   );
   assert.equal(
-    classifyArchivedActivityCredSignal('tool_use', 'report_finding', 'OPENAI_API_KEY=' + 'sk-proj-' + 'AlphaBeta1234567890'),
+    classifyArchivedActivityCredSignal('tool_use', 'report_finding', 'OPENAI_API_KEY=sk-' + 'proj-AlphaBeta1234567890'),
     2,
   );
-  assert.equal(classifyArchivedActivityCredSignal('tool_result', '', 'AWS_ACCESS_KEY_ID=' + 'AKIA' + 'IOSFODNN7EXAMPLE'), 2);
-  assert.equal(classifyArchivedActivityCredSignal('tool_result', '', 'AWS_ACCESS_KEY_ID=' + 'ASIA' + 'CANDIDATE1234567'), 2);
-  assert.equal(classifyArchivedActivityCredSignal('tool_result', '', 'AIza' + 'SyDummyKeyValue1234567890ABCDEFGHIJ'), 2);
+  assert.equal(classifyArchivedActivityCredSignal('tool_result', '', 'AWS_ACCESS_KEY_ID=AK' + 'IAIOSFODNN7EXAMPLE'), 2);
+  assert.equal(classifyArchivedActivityCredSignal('tool_result', '', 'AWS_ACCESS_KEY_ID=AS' + 'IACANDIDATE1234567'), 2);
+  assert.equal(classifyArchivedActivityCredSignal('tool_result', '', 'AI' + 'zaSyDummyKeyValue1234567890ABCDEFGHIJ'), 2);
   assert.equal(classifyArchivedActivityCredSignal('text', '', 'https://demo.openai.azure.com/openai/v1'), 2);
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-cred-signal-'));

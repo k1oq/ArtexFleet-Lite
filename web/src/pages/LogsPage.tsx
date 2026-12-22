@@ -1,26 +1,41 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
-  Boxes,
+  Inbox,
   ListChecks,
   RefreshCw,
-  ScrollText,
   Search,
   Terminal,
   Trash2,
 } from 'lucide-react';
 import { apiFetch } from '../api';
+import {
+  APPLE_TINTS,
+  AppleEmptyState,
+  AppleIconBadge,
+  AppleSegmented,
+  AppleStatusDot,
+  type AppleStatusTone,
+} from '../components/AppleKit';
 import { ConfirmModal } from '../components/ConfirmModal';
 import { CopyButton } from '../components/CopyButton';
-import { StatusBadge } from '../components/StatusBadge';
-import { BTN_PRIMARY, BTN_SECONDARY, INPUT_CLS, SELECT_CLS } from '../components/ui';
+import {
+  BTN_DESTRUCTIVE_QUIET,
+  BTN_GHOST,
+  BTN_PRIMARY,
+  BTN_SECONDARY,
+  INPUT_CLS,
+  SELECT_CLS,
+} from '../components/ui';
 import type { FleetLogCategory, FleetLogLevel, FleetLogRecord, JobRecord, NodePublic } from '../types';
 
-interface LogsPageProps {
+export interface LogsPageProps {
+  isActive?: boolean;
   nodes: NodePublic[];
   jobs: JobRecord[];
   onRefreshJobs: () => Promise<void>;
   notify: (type: 'success' | 'error', msg: string) => void;
+  embedded?: boolean;
 }
 
 type LogSubTab = 'events' | 'jobs' | 'containers';
@@ -30,22 +45,122 @@ const CATEGORY_LABELS: Record<FleetLogCategory, string> = {
   dispatch: '批量分发',
   template: '模板库',
   llm: 'LLM 模型',
-  sub2api: 'Sub2API',
-  session: 'Agent 会话',
+  sub2api: '网关接入',
+  session: '任务会话',
   intercept: '拦截审批',
   sync: '巡检同步',
   node: '节点管理',
-  kb: '实战知识库',
+  kb: '知识库',
   system: '系统设置',
 };
 
-const LEVEL_BADGE_CLS: Record<FleetLogLevel, string> = {
-  info: 'bg-sky-500/10 text-sky-600 dark:text-sky-300 border-sky-500/30',
-  warn: 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30',
-  error: 'bg-rose-500/15 text-rose-600 dark:text-rose-300 border-rose-500/30',
+/** Level column: fixed-width dot + text (never color alone). */
+const LEVEL_META: Record<FleetLogLevel, { tone: AppleStatusTone; label: string; text: string }> = {
+  info: { tone: 'info', label: 'INFO', text: 'text-ink-muted' },
+  warn: { tone: 'warn', label: 'WARN', text: 'text-warning' },
+  error: { tone: 'error', label: 'ERROR', text: 'text-danger' },
 };
 
-export const LogsPage: React.FC<LogsPageProps> = ({ nodes, jobs, onRefreshJobs, notify }) => {
+const LEVEL_FILTER_OPTIONS = [
+  { value: '', label: '全部' },
+  { value: 'info', label: 'Info' },
+  { value: 'warn', label: 'Warn' },
+  { value: 'error', label: 'Error' },
+];
+
+/** Job / node / step status → semantic dot tone + short label. */
+const STATUS_META: Record<string, { tone: AppleStatusTone; label: string }> = {
+  running: { tone: 'busy', label: '运行中' },
+  deploying: { tone: 'busy', label: '部署中' },
+  queued: { tone: 'info', label: '排队中' },
+  online: { tone: 'info', label: '在线' },
+  completed: { tone: 'ok', label: '已完成' },
+  done: { tone: 'ok', label: '已完成' },
+  success: { tone: 'ok', label: '成功' },
+  partial: { tone: 'warn', label: '部分成功' },
+  paused: { tone: 'warn', label: '已暂停' },
+  timeout: { tone: 'error', label: '已超时' },
+  error: { tone: 'error', label: '异常' },
+  failed: { tone: 'error', label: '失败' },
+  stopped: { tone: 'idle', label: '已停止' },
+  pending: { tone: 'idle', label: '等待中' },
+  skipped: { tone: 'idle', label: '已跳过' },
+  unknown: { tone: 'idle', label: '未知' },
+};
+
+function statusMeta(status: string): { tone: AppleStatusTone; label: string } {
+  return STATUS_META[String(status || '').toLowerCase()] || { tone: 'idle', label: status || '未知' };
+}
+
+const StatusCell: React.FC<{ status: string; className?: string }> = ({ status, className = '' }) => {
+  const meta = statusMeta(status);
+  return (
+    <span className={`inline-flex items-center gap-1.5 text-[12px] text-ink-secondary whitespace-nowrap shrink-0 ${className}`.trim()}>
+      <AppleStatusDot tone={meta.tone} live={meta.tone === 'busy'} />
+      <span className="truncate">{meta.label}</span>
+    </span>
+  );
+};
+
+/* ---------- Console.app-style log surface ---------- */
+
+const TS_RE =
+  /^(\[?\d{4}[-/]\d{2}[-/]\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\]?|\[?\d{2}:\d{2}:\d{2}(?:[.,]\d+)?\]?)\s+/;
+const ERR_RE = /\b(ERROR|ERR|FATAL|PANIC|CRITICAL|Traceback|Exception)\b/i;
+const WARN_RE = /\b(WARN|WARNING)\b/i;
+
+const ConsoleView: React.FC<{ text: string; placeholder?: boolean; className?: string }> = ({
+  text,
+  placeholder = false,
+  className = '',
+}) => {
+  const lines = useMemo(() => {
+    if (placeholder) return [];
+    return text.split('\n').map((line) => {
+      const m = TS_RE.exec(line);
+      const ts = m ? m[1] : '';
+      const body = m ? line.slice(m[0].length) : line;
+      const level: 'error' | 'warn' | 'info' = ERR_RE.test(body) ? 'error' : WARN_RE.test(body) ? 'warn' : 'info';
+      return { ts, body, level };
+    });
+  }, [text, placeholder]);
+  const hasTs = lines.some((l) => l.ts);
+
+  return (
+    <div
+      role="log"
+      className={`apple-console px-3.5 py-3 text-[11.5px] leading-[1.6] overflow-auto ${className}`.trim()}
+    >
+      {placeholder ? (
+        <div className="text-[#8e8e93]">{text}</div>
+      ) : (
+        lines.map((l, i) => (
+          <div key={i} className="flex gap-3 min-w-0">
+            {hasTs && (
+              <span className="shrink-0 text-[#8e8e93] tabular-nums select-none whitespace-nowrap">{l.ts}</span>
+            )}
+            <span
+              className={`flex-1 min-w-0 whitespace-pre-wrap break-all ${
+                l.level === 'error' ? 'text-[#ff6961]' : l.level === 'warn' ? 'text-[#ffb340]' : ''
+              }`}
+            >
+              {l.body || '\u00a0'}
+            </span>
+          </div>
+        ))
+      )}
+    </div>
+  );
+};
+
+export const LogsPage: React.FC<LogsPageProps> = ({
+  isActive = true,
+  nodes,
+  jobs,
+  onRefreshJobs,
+  notify,
+  embedded = false,
+}) => {
   const [subTab, setSubTab] = useState<LogSubTab>('events');
 
   // Tab 1: Fleet Operation & Scheduler Events
@@ -67,7 +182,7 @@ export const LogsPage: React.FC<LogsPageProps> = ({ nodes, jobs, onRefreshJobs, 
   const [selectedJobNodeId, setSelectedJobNodeId] = useState('');
   const [loadingJob, setLoadingJob] = useState(false);
 
-  // Tab 3: Container Logs
+  // Tab 3: Container Logs (standalone only)
   const [containerNodeId, setContainerNodeId] = useState<string>(() => {
     const sshNode = nodes.find((n) => n.has_ssh_password || n.has_ssh_private_key);
     return sshNode?.id || nodes[0]?.id || '';
@@ -78,6 +193,12 @@ export const LogsPage: React.FC<LogsPageProps> = ({ nodes, jobs, onRefreshJobs, 
   const [containerFilter, setContainerFilter] = useState('');
   const [loadingContainer, setLoadingContainer] = useState(false);
   const [containerError, setContainerError] = useState('');
+
+  useEffect(() => {
+    if (embedded && subTab === 'containers') {
+      setSubTab('events');
+    }
+  }, [embedded, subTab]);
 
   const loadEvents = useCallback(async () => {
     setLoadingEvents(true);
@@ -99,20 +220,20 @@ export const LogsPage: React.FC<LogsPageProps> = ({ nodes, jobs, onRefreshJobs, 
   }, [levelFilter, catFilter, nodeFilter, keyword, notify]);
 
   useEffect(() => {
-    if (subTab !== 'events') return;
+    if (!isActive || subTab !== 'events') return;
     void loadEvents();
     if (!autoRefresh) return;
     const id = window.setInterval(() => {
-      void loadEvents();
+      if (!document.hidden) void loadEvents();
     }, 10_000);
     return () => window.clearInterval(id);
-  }, [subTab, autoRefresh, loadEvents]);
+  }, [isActive, subTab, autoRefresh, loadEvents]);
 
   const handleClearEvents = async () => {
     setClearing(true);
     try {
       const res = await apiFetch<{ cleared: number }>('/api/logs/events', { method: 'DELETE' });
-      notify('success', `已清空 ${res.cleared} 条总控日志`);
+      notify('success', `已清空 ${res.cleared} 条操作事件`);
       setClearConfirmOpen(false);
       await loadEvents();
     } catch (err) {
@@ -136,28 +257,34 @@ export const LogsPage: React.FC<LogsPageProps> = ({ nodes, jobs, onRefreshJobs, 
     }
   }, [selectedJobId, onRefreshJobs, notify]);
 
-  const loadJobDetail = useCallback(async (jobId: string) => {
-    if (!jobId) {
-      setSelectedJobDetail(null);
-      return;
-    }
-    setLoadingJob(true);
-    try {
-      const res = await apiFetch<{ job: JobRecord }>(`/api/jobs/${encodeURIComponent(jobId)}`);
-      setSelectedJobDetail(res.job);
-      setSelectedJobNodeId((prev) =>
-        res.job.nodes?.some((n) => n.node_id === prev) ? prev : res.job.nodes?.[0]?.node_id || '',
-      );
-    } catch (err) {
-      notify('error', err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoadingJob(false);
-    }
-  }, [notify]);
+  const loadJobDetail = useCallback(
+    async (jobId: string) => {
+      if (!jobId) {
+        setSelectedJobDetail(null);
+        return;
+      }
+      setLoadingJob(true);
+      try {
+        const res = await apiFetch<{ job: JobRecord }>(`/api/jobs/${encodeURIComponent(jobId)}`);
+        setSelectedJobDetail(res.job);
+        setSelectedJobNodeId((prev) =>
+          res.job.nodes?.some((n) => n.node_id === prev) ? prev : res.job.nodes?.[0]?.node_id || '',
+        );
+      } catch (err) {
+        notify('error', err instanceof Error ? err.message : String(err));
+      } finally {
+        setLoadingJob(false);
+      }
+    },
+    [notify],
+  );
 
   useEffect(() => {
     setJobList(jobs);
-  }, [jobs]);
+    if (!selectedJobId && jobs[0]?.id) {
+      setSelectedJobId(jobs[0].id);
+    }
+  }, [jobs, selectedJobId]);
 
   useEffect(() => {
     if (subTab === 'jobs' && selectedJobId) {
@@ -212,55 +339,43 @@ export const LogsPage: React.FC<LogsPageProps> = ({ nodes, jobs, onRefreshJobs, 
     [selectedJobDetail, selectedJobNodeId],
   );
 
+  const tabOptions = useMemo(() => {
+    if (embedded) {
+      return [
+        { value: 'events' as const, label: '操作事件' },
+        { value: 'jobs' as const, label: '批量作业' },
+      ];
+    }
+    return [
+      { value: 'events' as const, label: '操作事件' },
+      { value: 'jobs' as const, label: '批量作业' },
+      { value: 'containers' as const, label: '容器日志' },
+    ];
+  }, [embedded]);
+
   return (
-    <div className="space-y-5">
-      {/* Header + 3 subtabs */}
+    <div className={embedded ? 'space-y-4 text-[13px]' : 'space-y-5 text-[13px]'}>
+      {/* Header + Segmented Tabs */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5">
-          <h2 className="text-base font-semibold text-ink">日志</h2>
-          <div className="inline-flex rounded-lg bg-surface border border-line p-1 text-xs">
-            <button
-              type="button"
-              onClick={() => setSubTab('events')}
-              className={`px-3 py-1 rounded-md inline-flex items-center gap-1.5 transition-colors ${
-                subTab === 'events' ? 'bg-primary text-primary-ink font-medium' : 'text-ink-secondary hover:text-ink'
-              }`}
-            >
-              <ScrollText className="w-3.5 h-3.5" />
-              操作日志
-            </button>
-            <button
-              type="button"
-              onClick={() => setSubTab('jobs')}
-              className={`px-3 py-1 rounded-md inline-flex items-center gap-1.5 transition-colors ${
-                subTab === 'jobs' ? 'bg-primary text-primary-ink font-medium' : 'text-ink-secondary hover:text-ink'
-              }`}
-            >
-              <ListChecks className="w-3.5 h-3.5" />
-              批量作业
-            </button>
-            <button
-              type="button"
-              onClick={() => setSubTab('containers')}
-              className={`px-3 py-1 rounded-md inline-flex items-center gap-1.5 transition-colors ${
-                subTab === 'containers'
-                  ? 'bg-primary text-primary-ink font-medium'
-                  : 'text-ink-secondary hover:text-ink'
-              }`}
-            >
-              <Boxes className="w-3.5 h-3.5" />
-              容器日志
-            </button>
-          </div>
+        <div className="flex items-center gap-3">
+          {!embedded && <h2 className="text-[17px] font-semibold tracking-[-0.01em] text-ink">日志</h2>}
+          <AppleSegmented<LogSubTab>
+            size="sm"
+            value={subTab}
+            onChange={setSubTab}
+            options={tabOptions}
+            ariaLabel="日志类型"
+          />
         </div>
       </div>
 
-      {/* SubTab 1: Fleet Operation & Scheduler Logs */}
+      {/* SubTab 1: Fleet Operation & Scheduler Events */}
       {subTab === 'events' && (
-        <div className="bg-surface border border-line rounded-xl p-4 space-y-4 text-xs">
+        <div className="space-y-3">
+          {/* Filter bar: compact search · level segmented · selects · actions */}
           <div className="flex flex-wrap items-center justify-between gap-2.5">
             <div className="flex flex-wrap items-center gap-2 flex-1 min-w-0">
-              <div className="relative w-56">
+              <div className="relative w-48 sm:w-56">
                 <Search className="w-3.5 h-3.5 text-ink-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
                   value={keyword}
@@ -268,26 +383,25 @@ export const LogsPage: React.FC<LogsPageProps> = ({ nodes, jobs, onRefreshJobs, 
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') void loadEvents();
                   }}
-                  placeholder="搜索标题、详情或节点名..."
-                  className={`${INPUT_CLS} pl-8 h-8 text-xs`}
+                  placeholder="搜索标题、详情或节点…"
+                  aria-label="搜索操作事件"
+                  className={`${INPUT_CLS} pl-8 !h-[28px] text-[12px]`}
                 />
               </div>
 
-              <select
+              <AppleSegmented<string>
+                size="sm"
                 value={levelFilter}
-                onChange={(e) => setLevelFilter(e.target.value)}
-                className={`${SELECT_CLS} max-w-28 h-8 text-xs`}
-              >
-                <option value="">全部级别</option>
-                <option value="info">INFO</option>
-                <option value="warn">WARN</option>
-                <option value="error">ERROR</option>
-              </select>
+                onChange={setLevelFilter}
+                options={LEVEL_FILTER_OPTIONS}
+                ariaLabel="日志级别"
+              />
 
               <select
                 value={catFilter}
                 onChange={(e) => setCatFilter(e.target.value)}
-                className={`${SELECT_CLS} max-w-36 h-8 text-xs`}
+                aria-label="分类"
+                className={`${SELECT_CLS} !w-28 !h-[28px] !px-2 text-[12px]`}
               >
                 <option value="">全部分类</option>
                 {Object.entries(CATEGORY_LABELS).map(([k, label]) => (
@@ -300,7 +414,8 @@ export const LogsPage: React.FC<LogsPageProps> = ({ nodes, jobs, onRefreshJobs, 
               <select
                 value={nodeFilter}
                 onChange={(e) => setNodeFilter(e.target.value)}
-                className={`${SELECT_CLS} max-w-44 h-8 text-xs`}
+                aria-label="节点"
+                className={`${SELECT_CLS} !w-32 !h-[28px] !px-2 text-[12px]`}
               >
                 <option value="">全部节点</option>
                 {nodes.map((n) => (
@@ -311,96 +426,123 @@ export const LogsPage: React.FC<LogsPageProps> = ({ nodes, jobs, onRefreshJobs, 
               </select>
             </div>
 
-            <div className="flex items-center gap-2.5 shrink-0">
-              <label className="inline-flex items-center gap-1.5 text-ink-secondary cursor-pointer">
+            <div className="flex items-center gap-2 shrink-0">
+              <label className="inline-flex items-center gap-1.5 text-[12px] text-ink-secondary cursor-pointer whitespace-nowrap select-none">
                 <input
                   type="checkbox"
                   checked={autoRefresh}
                   onChange={(e) => setAutoRefresh(e.target.checked)}
+                  className="w-3.5 h-3.5 accent-[var(--apple-blue)]"
                 />
-                <span>10s 自动刷新</span>
+                <span>自动刷新</span>
               </label>
 
               <button
                 type="button"
                 disabled={loadingEvents}
                 onClick={() => void loadEvents()}
-                className={`px-3 h-8 inline-flex items-center gap-1.5 ${BTN_SECONDARY}`}
+                className={`h-7 min-w-[68px] px-2.5 text-[12px] inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 ${BTN_SECONDARY}`}
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${loadingEvents ? 'animate-spin' : ''}`} />
-                刷新
+                <span>刷新</span>
               </button>
 
               <button
                 type="button"
                 disabled={eventsTotal === 0}
                 onClick={() => setClearConfirmOpen(true)}
-                className="px-3 h-8 rounded-lg border border-rose-500/30 text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 disabled:opacity-40 inline-flex items-center gap-1.5"
+                className={`h-7 min-w-[84px] px-2.5 text-[12px] inline-flex items-center justify-center gap-1.5 whitespace-nowrap tabular-nums shrink-0 disabled:opacity-40 ${BTN_DESTRUCTIVE_QUIET}`}
               >
-                <Trash2 className="w-3.5 h-3.5" />
-                清空 ({eventsTotal})
+                <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                <span>清空 ({eventsTotal})</span>
               </button>
             </div>
           </div>
 
-          {events.length === 0 ? (
-            <div className="py-12 text-center text-ink-muted border border-dashed border-line rounded-lg">
-              暂无操作日志。
-            </div>
-          ) : (
-            <div className="divide-y divide-line border border-line rounded-lg overflow-hidden">
-              {events.map((ev) => (
-                <div key={ev.id} className="px-3.5 py-2.5 hover:bg-subtle/40 transition-colors space-y-1">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2 min-w-0">
-                      <span
-                        className={`px-1.5 py-0.5 rounded border text-[10px] font-mono uppercase ${LEVEL_BADGE_CLS[ev.level]}`}
-                      >
-                        {ev.level}
+          {/* Event table (lists-and-tables.md › Desktop): opaque card, quiet header, hairline rows */}
+          <div className="apple-card overflow-hidden">
+            {events.length === 0 ? (
+              <AppleEmptyState
+                compact
+                icon={Inbox}
+                title="暂无操作事件"
+                description={
+                  levelFilter || catFilter || nodeFilter || keyword.trim()
+                    ? '当前筛选条件下没有记录，可放宽条件后再试。'
+                    : '调度、分发与系统操作产生的事件会显示在这里。'
+                }
+              />
+            ) : (
+              <>
+                <div className="hidden sm:flex items-center gap-3 px-3.5 h-7 apple-hairline-b text-[11px] font-medium text-ink-muted bg-fill-3/40">
+                  <span className="w-[64px] shrink-0">级别</span>
+                  <span className="w-[136px] shrink-0">时间</span>
+                  <span className="w-[76px] shrink-0">分类</span>
+                  <span className="flex-1 min-w-0">事件</span>
+                  <span className="shrink-0 tabular-nums">
+                    {events.length} / {eventsTotal}
+                  </span>
+                </div>
+                {events.map((ev) => {
+                  const lv = LEVEL_META[ev.level] || LEVEL_META.info;
+                  return (
+                    <div
+                      key={ev.id}
+                      className="apple-grouped-row px-3.5 py-2 flex flex-wrap sm:flex-nowrap items-start gap-x-3 gap-y-1 transition-colors hover:bg-fill-3/50"
+                    >
+                      <span className={`w-[64px] h-[18px] shrink-0 inline-flex items-center gap-1.5 text-[11px] font-semibold tracking-[0.02em] ${lv.text}`}>
+                        <AppleStatusDot tone={lv.tone} />
+                        {lv.label}
                       </span>
-                      <span className="px-1.5 py-0.5 rounded bg-subtle border border-line text-[11px] text-ink-secondary">
+                      <span className="w-[136px] h-[18px] shrink-0 inline-flex items-center text-[11.5px] font-mono text-ink-muted tabular-nums whitespace-nowrap">
+                        {new Date(ev.ts).toLocaleString('zh-CN', { hour12: false })}
+                      </span>
+                      <span className="w-[76px] h-[18px] shrink-0 inline-flex items-center text-[12px] text-ink-secondary truncate">
                         {CATEGORY_LABELS[ev.category] || ev.category}
                       </span>
-                      {ev.node_name && (
-                        <span className="px-1.5 py-0.5 rounded bg-brand-soft text-brand-fg font-medium text-[11px]">
-                          {ev.node_name}
-                        </span>
-                      )}
-                      <span className="font-medium text-ink">{ev.title}</span>
+                      <div className="basis-full sm:basis-auto flex-1 min-w-0 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5 min-w-0 leading-[18px]">
+                          {ev.node_name && (
+                            <span className="apple-chip !h-[18px] !px-1.5 !text-[11px] bg-brand-soft text-brand-fg">
+                              {ev.node_name}
+                            </span>
+                          )}
+                          <span className="text-[13px] font-medium text-ink break-words">{ev.title}</span>
+                        </div>
+                        {ev.detail && (
+                          <div className="text-[11.5px] leading-[1.55] font-mono text-ink-muted whitespace-pre-wrap break-all">
+                            {ev.detail}
+                          </div>
+                        )}
+                      </div>
                     </div>
-                    <span className="text-[11px] font-mono text-ink-muted shrink-0">
-                      {new Date(ev.ts).toLocaleString('zh-CN', { hour12: false })}
-                    </span>
-                  </div>
-                  {ev.detail && (
-                    <div className="text-[11px] font-mono text-ink-muted whitespace-pre-wrap break-all pl-1">
-                      {ev.detail}
-                    </div>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
+                  );
+                })}
+              </>
+            )}
+          </div>
         </div>
       )}
 
       {/* SubTab 2: Batch Jobs Execution Logs */}
       {subTab === 'jobs' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start text-xs">
-          <div className="lg:col-span-4 bg-surface border border-line rounded-xl overflow-hidden">
-            <div className="px-4 py-2.5 border-b border-line flex items-center justify-between">
-              <span className="font-semibold text-ink">近期批量作业 ({jobList.length})</span>
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+          <div className="lg:col-span-4 apple-card overflow-hidden">
+            <div className="px-3.5 h-10 apple-hairline-b flex items-center justify-between gap-2">
+              <span className="text-[13px] font-semibold text-ink tabular-nums">
+                近期作业 <span className="font-normal text-ink-muted">{jobList.length}</span>
+              </span>
               <button
                 type="button"
                 onClick={() => void loadJobsList()}
-                className="text-ink-secondary hover:text-ink inline-flex items-center gap-1"
+                className={`h-7 px-2 text-[12px] inline-flex items-center gap-1 whitespace-nowrap ${BTN_GHOST}`}
               >
-                <RefreshCw className="w-3 h-3" /> 刷新
+                <RefreshCw className="w-3.5 h-3.5" /> 刷新
               </button>
             </div>
-            <div className="divide-y divide-line max-h-[65vh] overflow-y-auto">
+            <div className={`p-1.5 overflow-y-auto scrollbar-stable ${embedded ? 'max-h-[380px]' : 'max-h-[65vh]'}`}>
               {jobList.length === 0 ? (
-                <div className="py-10 text-center text-ink-muted">暂无历史批量作业记录</div>
+                <AppleEmptyState compact icon={ListChecks} title="暂无批量作业" description="从节点页发起批量操作后，记录会出现在这里。" />
               ) : (
                 jobList.map((j) => {
                   const active = selectedJobId === j.id;
@@ -409,20 +551,21 @@ export const LogsPage: React.FC<LogsPageProps> = ({ nodes, jobs, onRefreshJobs, 
                       key={j.id}
                       type="button"
                       onClick={() => setSelectedJobId(j.id)}
-                      className={`w-full text-left px-3.5 py-2.5 transition-colors ${
-                        active ? 'bg-brand-soft/60' : 'hover:bg-subtle/60'
+                      aria-current={active ? 'true' : undefined}
+                      className={`w-full text-left px-2.5 py-2 rounded-[9px] transition-colors focus:outline-none focus-visible:ring-[3px] focus-visible:ring-brand/35 ${
+                        active ? 'bg-brand-soft' : 'hover:bg-fill-3/70'
                       }`}
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono font-semibold text-ink">{j.kind}</span>
-                        <StatusBadge status={j.status} />
+                        <span className="font-mono text-[12.5px] font-semibold text-ink truncate">{j.kind}</span>
+                        <StatusCell status={j.status} className="w-[76px] justify-end" />
                       </div>
-                      <div className="flex items-center justify-between gap-2 mt-1 text-[11px] text-ink-muted">
-                        <span>
+                      <div className="flex items-center justify-between gap-2 mt-0.5 text-[11.5px] text-ink-muted tabular-nums">
+                        <span className="whitespace-nowrap">
                           成功 {j.succeeded_nodes}/{j.total_nodes}
-                          {j.failed_nodes > 0 ? ` · 失败 ${j.failed_nodes}` : ''}
+                          {j.failed_nodes > 0 && <span className="text-danger">{` · 失败 ${j.failed_nodes}`}</span>}
                         </span>
-                        <span className="font-mono">{j.created_at.slice(5, 19).replace('T', ' ')}</span>
+                        <span className="font-mono whitespace-nowrap">{j.created_at.slice(5, 19).replace('T', ' ')}</span>
                       </div>
                     </button>
                   );
@@ -431,64 +574,72 @@ export const LogsPage: React.FC<LogsPageProps> = ({ nodes, jobs, onRefreshJobs, 
             </div>
           </div>
 
-          <div className="lg:col-span-8 bg-surface border border-line rounded-xl p-4 space-y-3 min-h-[420px]">
+          <div className="lg:col-span-8 apple-card p-4 space-y-3.5 min-h-[360px]">
             {loadingJob ? (
-              <div className="py-16 text-center text-ink-muted">正在加载作业日志...</div>
+              <div className="py-16 flex items-center justify-center gap-2 text-ink-muted">
+                <RefreshCw className="w-4 h-4 animate-spin" />
+                <span>正在加载作业日志…</span>
+              </div>
             ) : !selectedJobDetail ? (
-              <div className="py-16 text-center text-ink-muted">请在左侧选择一条批量作业查看详细日志</div>
+              <AppleEmptyState icon={Terminal} title="未选择作业" description="请在左侧选择一条批量作业查看详细日志。" />
             ) : (
               <>
-                <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-line">
-                  <div className="flex items-center gap-2">
-                    <Terminal className="w-4 h-4 text-brand-fg" />
-                    <span className="font-mono font-semibold text-sm text-ink">{selectedJobDetail.kind}</span>
-                    <StatusBadge status={selectedJobDetail.status} />
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-3 apple-hairline-b">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <AppleIconBadge icon={Terminal} color={APPLE_TINTS.graphite} size="sm" />
+                    <span className="font-mono font-semibold text-[15px] tracking-[-0.01em] text-ink truncate">{selectedJobDetail.kind}</span>
+                    <StatusCell status={selectedJobDetail.status} />
                   </div>
                   <button
                     type="button"
                     onClick={() => void loadJobDetail(selectedJobDetail.id)}
-                    className={`px-2.5 py-1 text-[11px] inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+                    className={`h-7 min-w-[84px] px-2.5 text-[12px] inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 ${BTN_SECONDARY}`}
                   >
-                    <RefreshCw className="w-3 h-3" /> 刷新作业详情
+                    <RefreshCw className="w-3.5 h-3.5" /> 刷新详情
                   </button>
                 </div>
 
                 {selectedJobDetail.nodes && selectedJobDetail.nodes.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5">
-                    {selectedJobDetail.nodes.map((n) => (
-                      <button
-                        key={n.node_id}
-                        type="button"
-                        onClick={() => setSelectedJobNodeId(n.node_id)}
-                        className={`px-2.5 py-1 rounded-md border text-[11px] inline-flex items-center gap-1.5 ${
-                          activeJobNode?.node_id === n.node_id
-                            ? 'bg-primary text-primary-ink border-primary'
-                            : 'bg-subtle border-line text-ink-secondary hover:border-line-strong'
-                        }`}
-                      >
-                        <span>{n.node_name}</span>
-                        <span className="opacity-75 font-mono">({n.status})</span>
-                      </button>
-                    ))}
+                  <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="作业节点">
+                    {selectedJobDetail.nodes.map((n) => {
+                      const on = activeJobNode?.node_id === n.node_id;
+                      return (
+                        <button
+                          key={n.node_id}
+                          type="button"
+                          role="tab"
+                          aria-selected={on}
+                          onClick={() => setSelectedJobNodeId(n.node_id)}
+                          className={`h-7 px-2.5 rounded-full text-[12px] inline-flex items-center gap-1.5 whitespace-nowrap transition-colors active:scale-[0.97] focus:outline-none focus-visible:ring-[3px] focus-visible:ring-brand/35 ${
+                            on ? 'bg-brand-soft text-brand-fg font-medium' : 'bg-fill-3 text-ink-secondary hover:bg-fill-2 hover:text-ink'
+                          }`}
+                        >
+                          <AppleStatusDot tone={statusMeta(n.status).tone} />
+                          <span>{n.node_name}</span>
+                          <span className="opacity-75 text-[11px]">{statusMeta(n.status).label}</span>
+                        </button>
+                      );
+                    })}
                   </div>
                 )}
 
                 {activeJobNode && (
                   <div className="space-y-2.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap gap-1.5">
+                      <div className="flex flex-wrap gap-1.5 min-w-0">
                         {activeJobNode.steps.map((s) => (
                           <span
                             key={s.key}
-                            className={`px-2 py-0.5 rounded text-[11px] border ${
-                              s.status === 'success'
-                                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
-                                : s.status === 'failed'
-                                  ? 'bg-rose-500/10 border-rose-500/30 text-rose-600 dark:text-rose-300'
-                                  : 'bg-subtle border-line text-ink-muted'
+                            className={`apple-chip max-w-full ${
+                              s.status === 'success' ? 'text-ink' : s.status === 'failed' ? 'bg-danger-soft text-danger' : 'text-ink-muted'
                             }`}
                           >
-                            {s.label}: {s.detail || s.status}
+                            <AppleStatusDot
+                              tone={s.status === 'success' ? 'ok' : s.status === 'failed' ? 'error' : statusMeta(s.status).tone}
+                            />
+                            <span className="truncate">
+                              {s.label}: {s.detail || s.status}
+                            </span>
                           </span>
                         ))}
                       </div>
@@ -496,14 +647,17 @@ export const LogsPage: React.FC<LogsPageProps> = ({ nodes, jobs, onRefreshJobs, 
                     </div>
 
                     {activeJobNode.error && (
-                      <div className="px-3 py-2 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-600 dark:text-rose-300 font-mono">
-                        {activeJobNode.error}
+                      <div className="flex items-start gap-2 px-3 py-2 rounded-[9px] bg-danger-soft text-danger text-[12px] font-mono break-all">
+                        <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-[2px]" />
+                        <span>{activeJobNode.error}</span>
                       </div>
                     )}
 
-                    <pre className="p-3.5 rounded-lg bg-zinc-950 text-zinc-100 font-mono text-[11px] leading-relaxed overflow-auto max-h-[48vh] whitespace-pre-wrap break-all">
-                      {activeJobNode.log_text || '（该节点暂无终端输出）'}
-                    </pre>
+                    <ConsoleView
+                      text={activeJobNode.log_text || '（该节点暂无终端输出）'}
+                      placeholder={!activeJobNode.log_text}
+                      className={embedded ? 'max-h-[260px]' : 'max-h-[48vh]'}
+                    />
                   </div>
                 )}
               </>
@@ -512,12 +666,12 @@ export const LogsPage: React.FC<LogsPageProps> = ({ nodes, jobs, onRefreshJobs, 
         </div>
       )}
 
-      {/* SubTab 3: Container Logs */}
-      {subTab === 'containers' && (
-        <div className="bg-surface border border-line rounded-xl p-4 space-y-4 text-xs">
+      {/* SubTab 3: Container Logs (standalone only) */}
+      {!embedded && subTab === 'containers' && (
+        <div className="apple-card p-4 space-y-4">
           <div className="flex flex-wrap items-end gap-3">
             <div className="w-52">
-              <label className="block text-ink-secondary font-medium mb-1">目标服务器节点</label>
+              <label className="block text-[12px] text-ink-secondary font-medium mb-1">目标服务器节点</label>
               <select
                 value={containerNodeId}
                 onChange={(e) => {
@@ -537,7 +691,7 @@ export const LogsPage: React.FC<LogsPageProps> = ({ nodes, jobs, onRefreshJobs, 
             </div>
 
             <div className="w-40">
-              <label className="block text-ink-secondary font-medium mb-1">Compose 服务</label>
+              <label className="block text-[12px] text-ink-secondary font-medium mb-1">容器服务</label>
               <select
                 value={serviceName}
                 onChange={(e) => setServiceName(e.target.value)}
@@ -545,13 +699,13 @@ export const LogsPage: React.FC<LogsPageProps> = ({ nodes, jobs, onRefreshJobs, 
               >
                 <option value="">全部容器</option>
                 <option value="artex">artex</option>
+                <option value="artex-runner">artex-runner</option>
                 <option value="postgres">postgres</option>
-                <option value="redis">redis</option>
               </select>
             </div>
 
             <div className="w-28">
-              <label className="block text-ink-secondary font-medium mb-1">尾部行数</label>
+              <label className="block text-[12px] text-ink-secondary font-medium mb-1">尾部行数</label>
               <select
                 value={tailLines}
                 onChange={(e) => setTailLines(Number(e.target.value))}
@@ -565,11 +719,11 @@ export const LogsPage: React.FC<LogsPageProps> = ({ nodes, jobs, onRefreshJobs, 
             </div>
 
             <div className="flex-1 min-w-[180px]">
-              <label className="block text-ink-secondary font-medium mb-1">关键词过滤</label>
+              <label className="block text-[12px] text-ink-secondary font-medium mb-1">关键词过滤</label>
               <input
                 value={containerFilter}
                 onChange={(e) => setContainerFilter(e.target.value)}
-                placeholder="本地实时过滤，如 error / target_gate..."
+                placeholder="本地实时过滤，如 error / timeout…"
                 className={INPUT_CLS}
               />
             </div>
@@ -578,16 +732,16 @@ export const LogsPage: React.FC<LogsPageProps> = ({ nodes, jobs, onRefreshJobs, 
               type="button"
               disabled={!containerNodeId || !hasSshCreds || loadingContainer}
               onClick={() => void handlePullContainerLogs()}
-              className={`px-4 h-9 inline-flex items-center gap-1.5 ${BTN_PRIMARY}`}
+              className={`h-9 min-w-[116px] px-4 text-[13px] inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 ${BTN_PRIMARY}`}
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loadingContainer ? 'animate-spin' : ''}`} />
-              {loadingContainer ? '拉取中...' : '拉取容器日志'}
+              <span>{loadingContainer ? '拉取中…' : '拉取容器日志'}</span>
             </button>
           </div>
 
           {selectedNodeObj && !hasSshCreds && (
-            <div className="flex items-center gap-2 px-3 py-2.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-700 dark:text-amber-300">
-              <AlertCircle className="w-4 h-4 shrink-0" />
+            <div className="flex items-start gap-2 px-3 py-2.5 rounded-[9px] bg-warning-soft text-warning text-[12px]">
+              <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-[1px]" />
               <span>
                 节点「{selectedNodeObj.name}」未配置 SSH 凭据，请先在「节点」中补充后再拉取容器日志。
               </span>
@@ -595,21 +749,24 @@ export const LogsPage: React.FC<LogsPageProps> = ({ nodes, jobs, onRefreshJobs, 
           )}
 
           {containerError && (
-            <div className="px-3 py-2 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-600 dark:text-rose-300 font-mono">
-              {containerError}
+            <div className="flex items-start gap-2 px-3 py-2 rounded-[9px] bg-danger-soft text-danger text-[12px] font-mono break-all">
+              <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-[2px]" />
+              <span>{containerError}</span>
             </div>
           )}
 
           <div className="space-y-1.5">
             {containerLogText && (
-              <div className="flex items-center justify-between text-[11px] text-ink-muted">
-                <span>共 {filteredContainerLines.split('\n').length} 行输出</span>
+              <div className="flex items-center justify-between text-[11.5px] text-ink-muted">
+                <span className="tabular-nums">共 {filteredContainerLines.split('\n').length} 行输出</span>
                 <CopyButton text={filteredContainerLines} />
               </div>
             )}
-            <pre className="p-3.5 rounded-lg bg-zinc-950 text-zinc-100 font-mono text-[11px] leading-relaxed overflow-auto max-h-[58vh] whitespace-pre-wrap break-all">
-              {filteredContainerLines || '请选择具备 SSH 凭据的节点并点击「拉取容器日志」'}
-            </pre>
+            <ConsoleView
+              text={filteredContainerLines || '请选择具备 SSH 凭据的节点并点击「拉取容器日志」'}
+              placeholder={!filteredContainerLines}
+              className="max-h-[58vh]"
+            />
           </div>
         </div>
       )}
@@ -618,8 +775,8 @@ export const LogsPage: React.FC<LogsPageProps> = ({ nodes, jobs, onRefreshJobs, 
         open={clearConfirmOpen}
         onClose={() => setClearConfirmOpen(false)}
         onConfirm={() => void handleClearEvents()}
-        title="清空操作日志"
-        message={`确认清空全部 ${eventsTotal} 条操作日志？不会影响节点容器日志或任务数据。`}
+        title="清空操作事件"
+        message={`确认清空全部 ${eventsTotal} 条操作事件？不会影响节点容器日志或任务数据。`}
         confirmLabel="确认清空"
         busy={clearing}
         danger

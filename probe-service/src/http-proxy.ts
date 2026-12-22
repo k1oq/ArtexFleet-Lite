@@ -133,6 +133,11 @@ async function openHttpConnectTunnel(
       req.destroy(new Error('Proxy CONNECT timeout'));
       finish(new Error('Proxy CONNECT timeout'));
     });
+    req.once('close', () => {
+      setImmediate(() => {
+        if (!settled) finish(new Error('Proxy CONNECT closed before tunnel established'));
+      });
+    });
     req.end();
   });
 }
@@ -191,18 +196,19 @@ async function sendPlainHttpViaProxy(
       (res) => {
         const chunks: Buffer[] = [];
         let total = 0;
-        res.on('data', (chunk: Buffer) => {
-          if (total < 131072) {
-            chunks.push(chunk);
-            total += chunk.length;
-          }
-        });
-        res.on('end', () => {
+        const finishFromRes = (destroyEarly = false) => {
           const status = res.statusCode ?? 0;
           const rawCode = res.headers['x-proxy-error-code'];
           const proxyErrCode = (Array.isArray(rawCode) ? String(rawCode[0] || '') : String(rawCode || ''))
             .replace(/[^\w-]/g, '')
             .trim();
+          if (destroyEarly) {
+            try {
+              if (!res.destroyed) res.destroy();
+            } catch {
+              // ignore
+            }
+          }
           if (status === 502 && proxyErrCode) {
             const err = new Error(`Proxy HTTP rejected (${status}: ${proxyErrCode})`) as NodeJS.ErrnoException;
             err.code = proxyErrCode;
@@ -214,8 +220,28 @@ async function sendPlainHttpViaProxy(
             body: Buffer.concat(chunks).toString('utf8'),
             headers: res.headers as Record<string, string | string[] | undefined>,
           });
+        };
+        res.on('data', (chunk: Buffer) => {
+          if (settled) return;
+          if (total < 131072) {
+            const remain = 131072 - total;
+            chunks.push(chunk.length <= remain ? chunk : chunk.subarray(0, remain));
+          }
+          total += chunk.length;
+          if (total >= 131072) {
+            finishFromRes(true);
+          }
         });
+        res.on('end', () => finishFromRes(false));
+        res.on('aborted', () => done(new Error('Proxy HTTP response aborted')));
         res.on('error', (err) => done(err instanceof Error ? err : new Error(String(err))));
+        res.on('close', () => {
+          setImmediate(() => {
+            if (settled) return;
+            if (res.complete) finishFromRes(false);
+            else done(new Error('Proxy HTTP response closed prematurely'));
+          });
+        });
       },
     );
 
@@ -226,6 +252,13 @@ async function sendPlainHttpViaProxy(
     timer.unref();
 
     httpReq.once('error', (err) => done(err instanceof Error ? err : new Error(String(err))));
+    httpReq.once('close', () => {
+      setImmediate(() => {
+        if (!settled && (httpReq.destroyed || Boolean(httpReq.socket?.destroyed))) {
+          done(new Error('Proxy HTTP request closed without response'));
+        }
+      });
+    });
     if (bodyBuf !== undefined) httpReq.write(bodyBuf);
     httpReq.end();
   });
@@ -272,9 +305,9 @@ export function createGuardedHttpRequest(opts: {
       }
     };
 
+    let tlsSock: tls.TLSSocket | null = null;
     try {
       const servername = net.isIP(parsed.hostname) ? undefined : parsed.hostname;
-      let tlsSock: tls.TLSSocket | null = null;
       tunnelSock.on('error', (err) => {
         if (tlsSock && !tlsSock.destroyed) tlsSock.destroy(err);
       });
@@ -285,6 +318,13 @@ export function createGuardedHttpRequest(opts: {
       tlsSock.once('close', destroyTunnel);
       return await sendProbeHttpRequest(req, () => tlsSock!);
     } catch (err) {
+      if (tlsSock && !tlsSock.destroyed) {
+        try {
+          tlsSock.destroy();
+        } catch {
+          // ignore
+        }
+      }
       destroyTunnel();
       throw err;
     }

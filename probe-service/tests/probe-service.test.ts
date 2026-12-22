@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import http from 'node:http';
+import net from 'node:net';
 import test from 'node:test';
 import { createProbeServer, isDirectLoopbackCaller, isLoopbackRemoteAddress } from '../src/server.js';
-import type { ProbeHttpResponse } from '../src/prober.js';
+import { sendProbeHttpRequest, type ProbeHttpResponse } from '../src/prober.js';
 
 function mockResp(status: number, body: unknown, headers: Record<string, string> = {}): ProbeHttpResponse {
   return {
@@ -82,9 +83,9 @@ test('probe-service exposes health, defaults, UI, and probes multi-provider keys
       body: JSON.stringify({
         text: [
           '# comment line ignored',
-          'sk-proj-' + 'RealKey9aB2cD4eF6gH8jK0mN3pQ5rS7tU9vW1xY3zA5bC7dE',
+          'sk-' + 'proj-RealKey9aB2cD4eF6gH8jK0mN3pQ5rS7tU9vW1xY3zA5bC7dE',
           'sk-ant-' + 'api03-RealAnt7mP4qR8sT2uV6wX0yZ3aB5cD9eF1gH4jK6lM8nP',
-          'sk-proj-' + 'example-placeholder-fake-key-1234567890',
+          'sk-' + 'proj-example-placeholder-fake-key-1234567890',
         ].join('\n'),
       }),
     });
@@ -192,7 +193,7 @@ test('probe-service enforces optional token auth, blocks loopback proxy when dis
     const unauth = await fetch(`${sBase}/v1/probe`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ key: 'sk-proj-' + 'RealKey9aB2cD4eF6gH8jK0mN3pQ5rS7tU9vW1xY3zA5bC7dE' }),
+      body: JSON.stringify({ key: 'sk-' + 'proj-RealKey9aB2cD4eF6gH8jK0mN3pQ5rS7tU9vW1xY3zA5bC7dE' }),
     });
     assert.equal(unauth.status, 401);
 
@@ -200,7 +201,7 @@ test('probe-service enforces optional token auth, blocks loopback proxy when dis
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-API-Key': 'secret-tok-1' },
       body: JSON.stringify({
-        key: 'sk-proj-' + 'RealKey9aB2cD4eF6gH8jK0mN3pQ5rS7tU9vW1xY3zA5bC7dE',
+        key: 'sk-' + 'proj-RealKey9aB2cD4eF6gH8jK0mN3pQ5rS7tU9vW1xY3zA5bC7dE',
         proxy_url: `http://127.0.0.1:${proxyAddr.port}`,
       }),
     });
@@ -359,7 +360,7 @@ test('probe-service falls back from Vertex 403 to Google AI Studio (Gemini) for 
     };
     assert.equal(json.ok, true);
     assert.equal(json.results.length, 1);
-    assert.equal(json.results[0].tier, 'paid');
+    assert.equal(json.results[0].tier, 'low_tier');
     assert.equal(json.results[0].sub_provider, 'Gemini');
   } finally {
     await new Promise<void>((r) => svc.server.close(() => r()));
@@ -367,7 +368,7 @@ test('probe-service falls back from Vertex 403 to Google AI Studio (Gemini) for 
 });
 
 test('probe-service probes sk-ant-oat01 OAuth tokens using Bearer + anthropic-beta without x-api-key', async () => {
-  const oatKey = 'sk-ant-oat01-ProbeServiceOAuthTokenK7m9P2q4R6t8V0w2X4y6Z8a1B3c5D7e9F1g3H5j7L9n1';
+  const oatKey = 'sk-ant-' + 'oat01-ProbeServiceOAuthTokenK7m9P2q4R6t8V0w2X4y6Z8a1B3c5D7e9F1g3H5j7L9n1';
   const svc = createProbeServer({
     host: '127.0.0.1',
     port: 0,
@@ -412,7 +413,7 @@ test('probe-service probes sk-ant-oat01 OAuth tokens using Bearer + anthropic-be
 
 test('probe-service UI parses responses safely via res.text() and prioritizes gemini-3.5-flash-lite before 3.8-flash', async () => {
   const postedModels: string[] = [];
-  const gemFastKey = 'AIza' + 'SyD4k8M2p6R0v3X7z9B1c5F8h2J4l6N9q1S3u';
+  const gemFastKey = 'AI' + 'zaSyD4k8M2p6R0v3X7z9B1c5F8h2J4l6N9q1S3u';
   const svc = createProbeServer({
     host: '127.0.0.1',
     port: 0,
@@ -479,7 +480,7 @@ test('probe-service UI parses responses safely via res.text() and prioritizes ge
       results: Array<{ tier: string; summary: string }>;
     };
     assert.equal(json.ok, true);
-    assert.equal(json.results[0].tier, 'paid');
+    assert.equal(json.results[0].tier, 'low_tier');
     assert.match(json.results[0].summary, /gemini-3\.5-flash-lit/);
     assert.deepEqual(postedModels, ['gemini-4-neon', 'gemini-3.5-flash-lite']);
   } finally {
@@ -546,7 +547,7 @@ test('probe-service configures proxy-friendly keep-alive + Content-Length and bl
         'X-Forwarded-For': '203.0.113.9',
       },
       body: JSON.stringify({
-        keys: ['sk-proj-' + 'ProxiedLoopbackCheck9A8b7C6d5E4f3G2h1J0k9L8m7N6p'],
+        keys: ['sk-' + 'proj-ProxiedLoopbackCheck9A8b7C6d5E4f3G2h1J0k9L8m7N6p'],
         proxy_url: 'http://127.0.0.1:18080',
       }),
     });
@@ -696,7 +697,7 @@ test('probe-service classifies Anthropic HTTP 400 disabled org as invalid and pu
         items: [
           { kind: 'anthropic_key', secret: 'sk-ant-' + 'api03-5fzX5bz8zWm-A5uxg9RRdG5B4JRYY3H2FRn6YNxgv37Uc4eRqsPUGvOqSYqVs3ppPpA4WtPZaXFzxGvxtXDV8w-h-NrOwAA' },
           { kind: 'relay_api_key', secret: 'relay|https://refused-relay.net:8443/v1|sk-8Kp3mN9qR2vT5xW7zA1cD4fG6hJ0kL2pQ5sT8uV' },
-          { kind: 'openai_key', secret: 'sk-proj-' + 'RealKey9A8b7C6d5E4f3G2h1J0k9L8m7N6p5Q4r3S2t1U' },
+          { kind: 'openai_key', secret: 'sk-' + 'proj-RealKey9A8b7C6d5E4f3G2h1J0k9L8m7N6p5Q4r3S2t1U' },
         ],
       }),
     });
@@ -710,6 +711,564 @@ test('probe-service classifies Anthropic HTTP 400 disabled org as invalid and pu
     assert.equal(body.results[1].summary, '实测端口拒绝连接(已下线)');
     assert.equal(body.results[2].probed, false);
     assert.equal(body.results[2].tier, 'unverified');
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+});
+
+test('probe-service enforces strict 2155077 flagship gate (step-down -> free, Gemini 4h -> free, OpenRouter 402 early-stop)', async () => {
+  let orChatCalls = 0;
+  const { server } = createProbeServer({
+    host: '127.0.0.1',
+    port: 0,
+    quiet: true,
+    sameOriginJitterRangeMs: [0, 0],
+    httpRequestFactory: () => async (req) => {
+      // 1. OpenAI: gpt-6.3-astra 404, gpt-4.1 200 -> stepped down -> 'free'
+      if (req.url === 'https://api.openai.com/v1/models') {
+        return mockResp(200, { data: [{ id: 'gpt-4.1' }, { id: 'gpt-4o-mini' }] });
+      }
+      if (req.url === 'https://api.openai.com/v1/chat/completions') {
+        const m = String((JSON.parse(req.body || '{}') as { model?: string }).model || '');
+        if (m === 'gpt-4.1' || m === 'gpt-4o-mini') {
+          return mockResp(200, { model: m, choices: [{ message: { content: '1' } }] });
+        }
+        return mockResp(404, { error: { message: 'model_not_found' } });
+      }
+      // 2. Gemini: only gemini-4-hydrogen (free 4h) -> 'free'
+      if (req.url.startsWith('https://generativelanguage.googleapis.com/v1beta/models?')) {
+        return mockResp(200, { models: [{ name: 'models/gemini-4-hydrogen' }, { name: 'models/gemini-3.5-flash' }] });
+      }
+      if (req.url.includes('generativelanguage.googleapis.com/v1beta/models/')) {
+        if (req.url.includes('gemini-4-hydrogen') || req.url.includes('gemini-3.5-flash')) {
+          return mockResp(200, { candidates: [{ content: { parts: [{ text: '1' }] } }] });
+        }
+        return mockResp(404, { error: { code: 404, message: 'not found' } });
+      }
+      // 3. OpenRouter: 402 on first target -> must early-stop after 1 chat call and return 'free'
+      if (req.url.endsWith('/api/v1/auth/key')) {
+        return mockResp(200, { data: { is_free_tier: false, usage: 1 } });
+      }
+      if (req.url.endsWith('/api/v1/credits')) {
+        return mockResp(200, { data: { total_credits: 10, total_usage: 1 } });
+      }
+      if (req.url === 'https://openrouter.ai/api/v1/chat/completions') {
+        orChatCalls += 1;
+        return mockResp(402, { error: { message: 'Insufficient credits' } });
+      }
+      return mockResp(404, { error: `unexpected ${req.url}` });
+    },
+  });
+
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== 'string');
+  const base = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const dRes = await fetch(`${base}/v1/defaults`);
+    const dJson = (await dRes.json()) as { default_target_models: Record<string, string[]> };
+    assert.deepEqual(dJson.default_target_models.aws_bedrock, ['openai.gpt-6.2-astra']);
+    assert.deepEqual(dJson.default_target_models.aws_claude, [
+      'anthropic.claude-opus-5-5',
+      'anthropic.claude-sonnet-5-5',
+      'anthropic.claude-opus-4-8',
+      'anthropic.claude-opus-4-7',
+      'anthropic.claude-opus-4-6',
+      'anthropic.claude-sonnet-4-6',
+      'anthropic.claude-opus-4-5',
+      'anthropic.claude-haiku-5-5',
+    ]);
+    assert.deepEqual(dJson.default_target_models.openrouter, [
+      'openai/gpt-6.3-astra',
+      'google/gemini-4-neon',
+      'anthropic/claude-opus-5-5',
+    ]);
+
+    const res = await fetch(`${base}/v1/probe/batch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        items: [
+          { kind: 'openai_key', secret: 'sk-' + 'proj-StepDownOnly41Key9A8b7C6d5E4f3G2h1J0k9L8m7N6p5Q4r' },
+          { kind: 'gemini_key', secret: 'AI' + 'zaSyStrictGemFreeTier4h9876543210abcd' },
+          { kind: 'openrouter_key', secret: 'sk-or-' + 'v1-9f3c7e2b5a8d1f4c6e9b2a5d8c1f4e7b0a3d6c9f2e5b8a1d4c7f0e3b6a9d2c5f' },
+        ],
+      }),
+    });
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as {
+      counts: Record<string, number>;
+      results: Array<{ tier: string; summary: string }>;
+    };
+    assert.equal(body.results[0].tier, 'low_tier');
+    assert.match(body.results[0].summary, /仅低阶可用/);
+    assert.equal(body.results[1].tier, 'low_tier');
+    assert.equal(body.results[2].tier, 'free');
+    assert.equal(body.counts.low_tier, 2);
+    assert.equal(body.counts.free, 1);
+    assert.equal(orChatCalls, 1, 'OpenRouter 402 must early-stop after 1 chat completion attempt');
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+});
+
+test('probe-service isolates sk-kimi- from poisoned URLs, falls back to moonshot.cn, and emits clean official host labels', async () => {
+  const seenUrls: string[] = [];
+  const kimiCodingKey = 'sk-' + 'kimi-2o4kCCValidCodingKey9A8b7C6d5E4f3G2h1J0k9L8m7N6p5Q4r';
+  const moonshotFallbackKey = 'sk-' + 'kimi-CnFallbackKey9A8b7C6d5E4f3G2h1J0k9L8m7N6p5Q4r3S2t1U';
+  const { server } = createProbeServer({
+    host: '127.0.0.1',
+    port: 0,
+    quiet: true,
+    sameOriginJitterRangeMs: [0, 0],
+    httpRequestFactory: () => async (req) => {
+      seenUrls.push(`${req.method} ${req.url}`);
+      if (req.url === 'https://api.kimi.com/coding/v1/models') {
+        if (req.headers?.Authorization === `Bearer ${kimiCodingKey}`) {
+          return mockResp(200, { data: [{ id: 'kimi-for-coding' }] });
+        }
+        return mockResp(401, { error: { message: 'invalid_api_key' } });
+      }
+      if (req.url === 'https://api.kimi.com/coding/v1/chat/completions') {
+        const body = JSON.parse(req.body || '{}') as { model?: string };
+        assert.equal(body.model, 'kimi-for-coding');
+        return mockResp(200, { choices: [{ message: { content: '1' } }] });
+      }
+      if (req.url === 'https://api.moonshot.cn/v1/models') {
+        return mockResp(200, { data: [{ id: 'kimi-k3.1-pro-highspeed' }] });
+      }
+      if (req.url === 'https://api.moonshot.cn/v1/chat/completions') {
+        return mockResp(200, { choices: [{ message: { content: '1' } }] });
+      }
+      if (
+        req.url === 'https://api.mistral.ai/v1/models' ||
+        req.url === 'https://codestral.mistral.ai/v1/models' ||
+        req.url === 'https://api.minimax.io/v1/models'
+      ) {
+        return mockResp(200, { data: [{ id: 'probe-model-1' }] });
+      }
+      if (
+        req.url === 'https://api.mistral.ai/v1/chat/completions' ||
+        req.url === 'https://codestral.mistral.ai/v1/chat/completions' ||
+        req.url === 'https://api.minimax.io/v1/chat/completions'
+      ) {
+        return mockResp(200, { choices: [{ message: { content: '1' } }] });
+      }
+      return mockResp(404, { error: `unexpected ${req.url}` });
+    },
+  });
+
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== 'string');
+  const base = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const res = await fetch(`${base}/v1/probe/batch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        items: [
+          {
+            kind: 'moonshot_key',
+            provider_group: 'moonshot',
+            secret: kimiCodingKey,
+            existing_base_url: 'https://s3.gra.io.cloud.ovh.net/v1',
+            context_snippet: 'MINIO_ENDPOINT=https://s3.gra.io.cloud.ovh.net/v1',
+          },
+          {
+            secret: moonshotFallbackKey,
+            existing_base_url: 'https://s3.gra.io.cloud.ovh.net/v1',
+          },
+          {
+            kind: 'relay_api_key',
+            secret: 'relay|https://api.mistral.ai/v1|mistral_api_key_9A8b7C6d5E4f3G2h1J0k',
+          },
+          {
+            kind: 'relay_api_key',
+            secret: 'relay|https://codestral.mistral.ai/v1|codestral_key_9A8b7C6d5E4f3G2h1J0k',
+          },
+          {
+            kind: 'relay_api_key',
+            secret: 'relay|https://api.minimax.io/v1|sk-api-minimax9A8b7C6d5E4f3G2h1J0k',
+          },
+        ],
+      }),
+    });
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as {
+      results: Array<{ tier: string; sub_provider: string; base_url: string }>;
+    };
+    assert.equal(body.results[0].tier, 'paid');
+    assert.equal(body.results[0].sub_provider, 'Moonshot');
+    assert.equal(body.results[0].base_url, 'https://api.kimi.com/coding/v1');
+    assert.equal(body.results[1].tier, 'paid');
+    assert.equal(body.results[1].sub_provider, 'Moonshot');
+    assert.equal(body.results[1].base_url, 'https://api.moonshot.cn/v1');
+    assert.equal(body.results[2].sub_provider, 'Mistral');
+    assert.equal(body.results[3].sub_provider, 'Mistral');
+    assert.equal(body.results[4].sub_provider, 'MiniMax');
+    assert.equal(seenUrls.some((u) => u.includes('s3.gra.io.cloud.ovh.net')), false);
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+});
+
+test('probe-service syncs paired AKIA Bedrock probe + ASIA exclusion, cognitiveservices->services.ai Azure Claude fallback, dual companion_azure_claude, and Gemini deep_audit low-tier 3.8/4H', async () => {
+  const azKey = crypto.createHash('md5').update('ps-sync-az-dual').digest('hex');
+  const abskValid = `ABSK${Buffer.from('BedrockAPIKey-sync-user-at-123456789012:' + 'K'.repeat(40), 'utf8').toString('base64')}`;
+  const { server } = createProbeServer({
+    host: '127.0.0.1',
+    port: 0,
+    quiet: true,
+    sameOriginJitterRangeMs: [0, 0],
+    httpRequestFactory: () => async (req) => {
+      // 1. AWS STS + Bedrock (paired AKIA SigV4 & ABSK)
+      if (req.url.includes('sts.amazonaws.com')) {
+        return mockResp(200, '<GetCallerIdentityResponse><Account>123456789012</Account></GetCallerIdentityResponse>');
+      }
+      if (req.url.startsWith('https://bedrock.us-east-1.amazonaws.com/foundation-models')) {
+        return mockResp(200, { modelSummaries: [{ modelId: 'anthropic.claude-opus-5-5-v1:0' }] });
+      }
+      if (req.url.includes('bedrock-runtime.us-east-1.amazonaws.com/model/') && req.url.endsWith('/converse')) {
+        return mockResp(200, { output: { message: { content: [{ text: '1' }] } } });
+      }
+      if (req.url.includes('bedrock-runtime.us-east-1.amazonaws.com/model/') && req.url.endsWith('/count-tokens')) {
+        return mockResp(200, { inputTokens: 1 });
+      }
+      // 2. Dual Foundry key: OpenAI paid + Claude companion on .services.ai.azure.com
+      if (req.url === 'https://dual-ps.openai.azure.com/openai/v1/models') {
+        return mockResp(200, { data: [{ id: 'gpt-6.3-astra' }, { id: 'claude-fable-5-2' }] });
+      }
+      if (req.url === 'https://dual-ps.openai.azure.com/openai/v1/chat/completions') {
+        return mockResp(200, { model: 'gpt-6.3-astra', choices: [{ message: { content: 'ok' } }] });
+      }
+      if (req.url === 'https://dual-ps.services.ai.azure.com/anthropic/v1/messages') {
+        return mockResp(200, { id: 'msg_ps_dual', type: 'message', model: 'claude-fable-5-2', content: [{ type: 'text', text: 'ok' }] });
+      }
+      // 3. Cognitiveservices -> services.ai alias fallback for Azure Claude
+      if (req.url.startsWith('https://alias-ps.cognitiveservices.azure.com/openai/')) {
+        return mockResp(404, { error: { message: 'NotFound' } });
+      }
+      if (req.url === 'https://alias-ps.cognitiveservices.azure.com/anthropic/v1/messages') {
+        return mockResp(404, { error: { message: 'NotFound' } });
+      }
+      if (req.url === 'https://alias-ps.services.ai.azure.com/anthropic/v1/messages') {
+        return mockResp(200, { id: 'msg_ps_alias', type: 'message', model: 'claude-sonnet-5', content: [{ type: 'text', text: 'ok' }] });
+      }
+      // 4. Gemini deep_audit low-tier 3.8-flash + 4H
+      if (req.url.startsWith('https://generativelanguage.googleapis.com/v1beta/models?')) {
+        return mockResp(200, {
+          models: [
+            { name: 'models/gemini-3.5-flash-lite' },
+            { name: 'models/gemini-3.8-flash' },
+            { name: 'models/gemini-4-hydrogen' },
+          ],
+        });
+      }
+      if (req.url.includes('generativelanguage.googleapis.com/v1beta/models/')) {
+        if (req.url.includes('gemini-4-neon')) {
+          return mockResp(404, { error: { message: 'not found' } });
+        }
+        return mockResp(200, { candidates: [{ content: { parts: [{ text: 'ok' }] } }] });
+      }
+      return mockResp(404, { error: `unexpected ${req.url}` });
+    },
+  });
+
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== 'string');
+  const base = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const res = await fetch(`${base}/v1/probe/batch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        deep_audit: true,
+        items: [
+          { secret: 'AK' + 'IAQ7W8E9R0T1Y2U3I4|wJalrX' + 'UtnFEMI/K7MDENG/bPxRfiCYz9RealKey9|us-east-1' },
+          { kind: 'aws_bedrock_key', provider_group: 'aws', secret: `${abskValid}|us-east-1` },
+          { kind: 'azure_openai_key', provider_group: 'azure', secret: `https://dual-ps.openai.azure.com/openai/v1|${azKey}|v1` },
+          { kind: 'azure_openai_key', provider_group: 'azure', secret: `https://alias-ps.cognitiveservices.azure.com|${azKey}|x-api-key` },
+          { secret: 'AI' + 'zaSyDeepAuditGeminiLowTier9876543210abc' },
+          { secret: 'AS' + 'IAQ7W8E9R0T1Y2U3I4|wJalrX' + 'UtnFEMI/K7MDENG/bPxRfiCYz9RealKey9|us-east-1|sessTok' },
+        ],
+      }),
+    });
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as {
+      results: Array<{
+        detected_kind: string;
+        probed: boolean;
+        tier: string;
+        sub_provider: string;
+        base_url: string;
+        summary: string;
+        companion_azure_claude?: { tier: string; base_url: string; summary: string };
+      }>;
+    };
+
+    // Index 0: Paired long-term AKIA|SK probes live via Bedrock SigV4
+    assert.equal(body.results[0].probed, true);
+    assert.equal(body.results[0].tier, 'paid');
+    assert.match(body.results[0].summary, /·含CT/);
+
+    // Index 1: ABSK Bedrock still probes cleanly
+    assert.equal(body.results[1].probed, true);
+    assert.equal(body.results[1].tier, 'paid');
+
+    // Index 2: Dual Foundry OpenAI returns companion_azure_claude
+    assert.equal(body.results[2].tier, 'paid');
+    assert.equal(body.results[2].sub_provider, 'Azure OpenAI');
+    assert.ok(body.results[2].companion_azure_claude);
+    assert.equal(body.results[2].companion_azure_claude.tier, 'paid');
+    assert.equal(
+      body.results[2].companion_azure_claude.base_url,
+      'https://dual-ps.services.ai.azure.com/anthropic/v1/messages',
+    );
+
+    // Index 3: cognitiveservices alias falls back to services.ai.azure.com/anthropic
+    assert.equal(body.results[3].tier, 'paid');
+    assert.equal(body.results[3].sub_provider, 'Azure Claude');
+    assert.equal(body.results[3].base_url, 'https://alias-ps.services.ai.azure.com/anthropic/v1/messages');
+
+    // Index 4: Gemini deep_audit low_tier 3.8+4H parity
+    assert.equal(body.results[4].tier, 'low_tier');
+    assert.match(body.results[4].summary, /3\.8-flash\+4H/);
+
+    // Index 5: Temporary ASIA stays excluded
+    assert.equal(body.results[5].probed, false);
+    assert.equal(body.results[5].tier, 'unverified');
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+});
+
+test('probe-service guards against Azure catalog flood, parallelizes Phase 2 companion, and fails fast', async () => {
+  const azKey = crypto.createHash('md5').update('ps-hardening-az').digest('hex');
+  const floodReqs: Array<{ model: string; hasApiKey: boolean }> = [];
+  let apiNsCalls = 0;
+  const catalogData = [
+    { id: 'gpt-6.3-astra' },
+    ...Array.from({ length: 55 }, (_, i) => ({ id: `claude-catalog-${i}` })),
+  ];
+
+  const { server } = createProbeServer({
+    host: '127.0.0.1',
+    port: 0,
+    quiet: true,
+    sameOriginJitterRangeMs: [0, 0],
+    httpRequestFactory: () => async (req) => {
+      if (req.url === 'https://flood-ps.openai.azure.com/openai/v1/models') {
+        return mockResp(200, { data: catalogData });
+      }
+      if (req.url === 'https://flood-ps.openai.azure.com/openai/v1/chat/completions') {
+        return mockResp(200, { model: 'gpt-6.3-astra', choices: [{ message: { content: 'ok' } }] });
+      }
+      if (req.url === 'https://flood-ps.services.ai.azure.com/anthropic/v1/messages') {
+        const b = JSON.parse(req.body || '{}') as { model?: string };
+        floodReqs.push({ model: b.model || '', hasApiKey: Boolean(req.headers?.['api-key']) });
+        if (b.model === 'claude-sonnet-4-6') {
+          return mockResp(200, {
+            id: 'msg_ps_p2',
+            type: 'message',
+            model: 'claude-sonnet-4-6',
+            content: [{ type: 'text', text: 'ok' }],
+          });
+        }
+        return mockResp(404, {
+          error: { type: 'not_found_error', code: 'DeploymentNotFound', message: 'The API deployment does not exist' },
+        });
+      }
+      if (req.url === 'https://apins-ps.openai.azure.com/openai/v1/models') {
+        return mockResp(200, { data: [{ id: 'gpt-6.3-astra' }] });
+      }
+      if (req.url === 'https://apins-ps.openai.azure.com/openai/v1/chat/completions') {
+        return mockResp(200, { model: 'gpt-6.3-astra', choices: [{ message: { content: 'ok' } }] });
+      }
+      if (req.url === 'https://apins-ps.services.ai.azure.com/anthropic/v1/messages') {
+        apiNsCalls++;
+        return mockResp(404, { error: { code: 'api_not_supported', message: 'Requested API is currently not supported' } });
+      }
+      return mockResp(404, {});
+    },
+  });
+
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== 'string');
+  const base = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const res = await fetch(`${base}/v1/probe/batch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        target_models: {
+          azure_openai: ['gpt-6.3-astra'],
+          azure_claude: ['claude-opus-4-6', 'claude-sonnet-4-6'],
+        },
+        items: [
+          { kind: 'azure_openai_key', provider_group: 'azure', secret: `https://flood-ps.openai.azure.com/openai/v1|${azKey}|v1` },
+          { kind: 'azure_openai_key', provider_group: 'azure', secret: `https://apins-ps.openai.azure.com/openai/v1|${azKey}|v1` },
+        ],
+      }),
+    });
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as {
+      results: Array<{ tier: string; companion_azure_claude?: { tier: string; models_sample?: string[] } }>;
+    };
+    assert.equal(body.results[0].tier, 'paid');
+    assert.equal(body.results[0].companion_azure_claude?.tier, 'paid');
+    assert.ok(body.results[0].companion_azure_claude?.models_sample?.includes('claude-sonnet-4-6'));
+    assert.equal(floodReqs[0]?.model, 'claude-opus-4-6');
+    assert.equal(floodReqs.some((r) => r.model.startsWith('claude-catalog-')), false);
+    assert.equal(floodReqs.some((r) => r.hasApiKey), false);
+    assert.equal(body.results[1].tier, 'paid');
+    assert.equal(body.results[1].companion_azure_claude, undefined);
+    assert.equal(apiNsCalls, 1);
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+});
+
+test('probe-service supports xAI (xai-...) auto-detection, defaults, grok-4.7 chat + grok-imagine-video catalog', async () => {
+  const xaiKey = `xai-${crypto.createHash('sha256').update('probe-service-xai-01').digest('hex').slice(0, 48)}`;
+  const chatModels: string[] = [];
+  const { server } = createProbeServer({
+    host: '127.0.0.1',
+    port: 0,
+    quiet: true,
+    sameOriginJitterRangeMs: [0, 0],
+    httpRequestFactory: () => async (req) => {
+      if (req.url === 'https://api.x.ai/v1/api-key') {
+        return { status: 200, headers: {}, body: JSON.stringify({ api_key_id: 'ak_ps', api_key_blocked: false }) };
+      }
+      if (req.url === 'https://api.x.ai/v1/models') {
+        return {
+          status: 200,
+          headers: {},
+          body: JSON.stringify({ data: [{ id: 'grok-4.7' }, { id: 'grok-4.5' }, { id: 'grok-imagine-video' }] }),
+        };
+      }
+      if (req.url === 'https://api.x.ai/v1/chat/completions') {
+        const body = JSON.parse(req.body || '{}') as { model?: string };
+        chatModels.push(String(body.model || ''));
+        return { status: 200, headers: {}, body: JSON.stringify({ choices: [{ message: { content: 'ok' } }] }) };
+      }
+      return { status: 404, headers: {}, body: '{}' };
+    },
+  });
+
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== 'string');
+  const base = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const defRes = await fetch(`${base}/v1/defaults`);
+    const defJson = (await defRes.json()) as {
+      default_target_models: Record<string, string[]>;
+      supported_providers: string[];
+    };
+    assert.deepEqual(defJson.default_target_models.xai, ['grok-4.7', 'grok-4.5', 'grok-imagine-video']);
+    assert.ok(defJson.supported_providers.includes('xai'));
+
+    const probeRes = await fetch(`${base}/v1/probe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ keys: [xaiKey] }),
+    });
+    assert.equal(probeRes.status, 200);
+    const probeJson = (await probeRes.json()) as {
+      results: Array<{ tier: string; sub_provider: string; summary: string; models_sample?: string[] }>;
+    };
+    assert.equal(probeJson.results[0].tier, 'paid');
+    assert.equal(probeJson.results[0].sub_provider, 'xAI');
+    assert.deepEqual(chatModels, ['grok-4.7']);
+    assert.ok(probeJson.results[0].summary.includes('grok-4.7'));
+    assert.ok(probeJson.results[0].summary.includes('+视频'));
+    assert.ok(probeJson.results[0].models_sample?.includes('grok-imagine-video'));
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+});
+
+test('probe-service sendProbeHttpRequest settles on mid-body TCP drop and batch workers enforce perItemTimeoutMs', async () => {
+  // 1. Mid-body TCP drop after 200 chunked headers must reject immediately
+  const dropSrv = net.createServer((sock) => {
+    sock.once('data', () => {
+      sock.write('HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ntest\r\n');
+      setTimeout(() => sock.destroy(), 20);
+    });
+  });
+  await new Promise<void>((r) => dropSrv.listen(0, '127.0.0.1', r));
+  const dropAddr = dropSrv.address();
+  assert.ok(dropAddr && typeof dropAddr !== 'string');
+
+  try {
+    const t0 = Date.now();
+    await assert.rejects(
+      () =>
+        sendProbeHttpRequest({
+          url: `http://127.0.0.1:${dropAddr.port}/v1/models`,
+          method: 'GET',
+          timeoutMs: 3_000,
+        }),
+      /aborted|closed|reset|ECONNRESET|socket hang up/i,
+    );
+    assert.ok(Date.now() - t0 < 1_500);
+  } finally {
+    await new Promise<void>((r) => dropSrv.close(() => r()));
+  }
+
+  // 2. Never-resolving HTTP probe must NOT deadlock /v1/probe/batch workers or same-origin queue
+  const { server } = createProbeServer({
+    host: '127.0.0.1',
+    port: 0,
+    quiet: true,
+    sameOriginJitterRangeMs: [0, 0],
+    perItemTimeoutMs: 160,
+    httpRequestFactory: () => async (req) => {
+      const auth = String(req.headers?.Authorization || '');
+      if (auth.includes('sk-hung-')) {
+        return await new Promise<ProbeHttpResponse>(() => {});
+      }
+      if (req.url.endsWith('/models')) {
+        return mockResp(200, { data: [{ id: 'gpt-6.3-astra' }] });
+      }
+      return mockResp(200, { choices: [{ message: { content: 'ok' } }] });
+    },
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== 'string');
+
+  try {
+    const t0 = Date.now();
+    const res = await fetch(`http://127.0.0.1:${addr.port}/v1/probe/batch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        concurrency: 2,
+        items: [
+          { secret: 'sk-' + 'proj-sk-hung-a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6' },
+          { secret: 'sk-' + 'proj-sk-hung-b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7' },
+          { secret: 'sk-' + 'proj-livekey-z9Y8x7W6v5U4t3S2r1Q0p9O8n7M6k5J4' },
+        ],
+      }),
+    });
+    assert.equal(res.status, 200);
+    assert.ok(Date.now() - t0 < 2_500, 'batch must complete promptly without hanging');
+    const body = (await res.json()) as { results: Array<{ tier: string; error?: string }> };
+    assert.equal(body.results.length, 3);
+    assert.equal(body.results[0].tier, 'unverified');
+    assert.match(body.results[0].error || '', /timeout/i);
+    assert.equal(body.results[1].tier, 'unverified');
+    assert.equal(body.results[2].tier, 'paid');
   } finally {
     await new Promise<void>((r) => server.close(() => r()));
   }

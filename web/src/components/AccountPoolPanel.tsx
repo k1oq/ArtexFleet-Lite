@@ -52,13 +52,18 @@ interface AccountPoolPanelProps {
 }
 
 const TIER_META: Record<
-  'paid' | 'free' | 'invalid' | 'unverified',
+  'paid' | 'low_tier' | 'free' | 'invalid' | 'unverified',
   { label: string; dot: string; cls: string }
 > = {
   paid: {
     label: '有效',
     dot: 'bg-emerald-500',
     cls: 'bg-emerald-500/12 border-emerald-500/30 text-emerald-700 dark:text-emerald-300',
+  },
+  low_tier: {
+    label: '仅低阶',
+    dot: 'bg-cyan-500',
+    cls: 'bg-cyan-500/12 border-cyan-500/30 text-cyan-700 dark:text-cyan-300',
   },
   free: {
     label: '免费',
@@ -82,6 +87,26 @@ const FORMAT_META: Record<AccountFormatSource, { label: string }> = {
   refresh_token: { label: 'Refresh Token' },
   access_only: { label: 'Access' },
 };
+
+function planBadgeClass(planType: string): string {
+  const low = planType.trim().toLowerCase();
+  if (low === 'ai ultra' || low === 'max 20x' || low === 'pro' || low === 'enterprise') {
+    return 'bg-amber-500/15 border-amber-500/40 text-amber-700 dark:text-amber-300 font-semibold';
+  }
+  if (
+    low === 'ai pro' ||
+    low === 'max 5x' ||
+    low === 'max' ||
+    low === 'plus' ||
+    low === 'team' ||
+    low === 'gcp standard' ||
+    low === 'go' ||
+    low === 'edu'
+  ) {
+    return 'bg-violet-500/12 border-violet-500/30 text-violet-700 dark:text-violet-300 font-medium';
+  }
+  return 'bg-subtle border-line text-ink-muted';
+}
 
 function downloadBlobFile(filename: string, content: string) {
   const blob = new Blob([content], { type: 'application/json;charset=utf-8' });
@@ -111,7 +136,7 @@ export const AccountPoolPanel: React.FC<AccountPoolPanelProps> = ({
   const [vaultMode, setVaultMode] = useState<'active' | 'archived'>('active');
   const [categoryFilter, setCategoryFilter] = useState<'all' | AccountProviderKey>('all');
   const [formatFilter, setFormatFilter] = useState<'all' | AccountFormatSource>('all');
-  const [tierFilter, setTierFilter] = useState<'all' | 'unverified' | 'paid' | 'free' | 'invalid'>('all');
+  const [tierFilter, setTierFilter] = useState<'all' | 'unverified' | 'paid' | 'low_tier' | 'free' | 'invalid'>('all');
   const [nodeFilter, setNodeFilter] = useState('');
   const [search, setSearch] = useState('');
   const [importOpen, setImportOpen] = useState(false);
@@ -167,7 +192,10 @@ export const AccountPoolPanel: React.FC<AccountPoolPanelProps> = ({
         if (categoryFilter !== 'all' && provider !== categoryFilter) return false;
         if (formatFilter !== 'all' && parsed.formatSource !== formatFilter) return false;
         const effectiveTier =
-          item.ai_tag?.tier === 'paid' || item.ai_tag?.tier === 'free' || item.ai_tag?.tier === 'invalid'
+          item.ai_tag?.tier === 'paid' ||
+          item.ai_tag?.tier === 'low_tier' ||
+          item.ai_tag?.tier === 'free' ||
+          item.ai_tag?.tier === 'invalid'
             ? item.ai_tag.tier
             : 'unverified';
         if (tierFilter !== 'all' && effectiveTier !== tierFilter) return false;
@@ -193,7 +221,10 @@ export const AccountPoolPanel: React.FC<AccountPoolPanelProps> = ({
         ({ item, provider }) =>
           provider !== 'other_oauth' &&
           (!item.ai_tag ||
-            (item.ai_tag.tier !== 'paid' && item.ai_tag.tier !== 'free' && item.ai_tag.tier !== 'invalid')),
+            (item.ai_tag.tier !== 'paid' &&
+              item.ai_tag.tier !== 'low_tier' &&
+              item.ai_tag.tier !== 'free' &&
+              item.ai_tag.tier !== 'invalid')),
       ),
     [filteredRows],
   );
@@ -209,10 +240,11 @@ export const AccountPoolPanel: React.FC<AccountPoolPanelProps> = ({
   );
 
   const tierCounts = useMemo(() => {
-    const counts: Record<'all' | 'unverified' | 'paid' | 'free' | 'invalid', number> = {
+    const counts: Record<'all' | 'unverified' | 'paid' | 'low_tier' | 'free' | 'invalid', number> = {
       all: 0,
       unverified: 0,
       paid: 0,
+      low_tier: 0,
       free: 0,
       invalid: 0,
     };
@@ -220,7 +252,10 @@ export const AccountPoolPanel: React.FC<AccountPoolPanelProps> = ({
       if (categoryFilter !== 'all' && provider !== categoryFilter) continue;
       if (formatFilter !== 'all' && parsed.formatSource !== formatFilter) continue;
       const effectiveTier =
-        item.ai_tag?.tier === 'paid' || item.ai_tag?.tier === 'free' || item.ai_tag?.tier === 'invalid'
+        item.ai_tag?.tier === 'paid' ||
+        item.ai_tag?.tier === 'low_tier' ||
+        item.ai_tag?.tier === 'free' ||
+        item.ai_tag?.tier === 'invalid'
           ? item.ai_tag.tier
           : 'unverified';
       counts.all += 1;
@@ -319,7 +354,7 @@ export const AccountPoolPanel: React.FC<AccountPoolPanelProps> = ({
 
   const handleMarkStatus = async (
     item: CredItem,
-    tier: 'paid' | 'free' | 'invalid' | 'unverified',
+    tier: 'paid' | 'low_tier' | 'free' | 'invalid' | 'unverified',
   ) => {
     setMarkingId(item.id);
     try {
@@ -381,6 +416,7 @@ export const AccountPoolPanel: React.FC<AccountPoolPanelProps> = ({
                 [
                   ['all', '全部'],
                   ['paid', '有效'],
+                  ['low_tier', '仅低阶'],
                   ['free', '免费'],
                   ['unverified', '待测'],
                   ['invalid', '失效'],
@@ -741,8 +777,11 @@ export const AccountPoolPanel: React.FC<AccountPoolPanelProps> = ({
 
               <div className="divide-y divide-line/60">
                 {rows.map(({ item, parsed }) => {
-                  const tierKey: 'paid' | 'free' | 'invalid' | 'unverified' =
-                    item.ai_tag?.tier === 'paid' || item.ai_tag?.tier === 'free' || item.ai_tag?.tier === 'invalid'
+                  const tierKey: 'paid' | 'low_tier' | 'free' | 'invalid' | 'unverified' =
+                    item.ai_tag?.tier === 'paid' ||
+                    item.ai_tag?.tier === 'low_tier' ||
+                    item.ai_tag?.tier === 'free' ||
+                    item.ai_tag?.tier === 'invalid'
                       ? item.ai_tag.tier
                       : 'unverified';
                   const tierMeta = TIER_META[tierKey];
@@ -780,7 +819,7 @@ export const AccountPoolPanel: React.FC<AccountPoolPanelProps> = ({
                               className="absolute z-30 left-0 mt-1 w-28 rounded-xl border border-line bg-surface shadow-xl p-1 text-xs text-ink"
                               onClick={(e) => e.currentTarget.closest('details')?.removeAttribute('open')}
                             >
-                              {(['paid', 'free', 'unverified', 'invalid'] as const).map((tVal) => (
+                              {(['paid', 'low_tier', 'free', 'unverified', 'invalid'] as const).map((tVal) => (
                                 <button
                                   key={tVal}
                                   type="button"
@@ -803,7 +842,7 @@ export const AccountPoolPanel: React.FC<AccountPoolPanelProps> = ({
                           </span>
 
                           {parsed.planType && (
-                            <span className="px-1.5 py-0.5 rounded bg-violet-500/12 border border-violet-500/25 text-[10px] font-medium text-violet-700 dark:text-violet-300">
+                            <span className={`px-1.5 py-0.5 rounded border text-[10px] ${planBadgeClass(parsed.planType)}`}>
                               {parsed.planType}
                             </span>
                           )}

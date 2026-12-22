@@ -36,6 +36,8 @@ export interface ProbeServerOptions {
   maxBatchSize?: number;
   maxConcurrency?: number;
   defaultTimeoutMs?: number;
+  /** Optional per-item hard timeout guard (primarily for deterministic testing) */
+  perItemTimeoutMs?: number;
   sameOriginJitterRangeMs?: [number, number];
   allowLoopbackProxy?: boolean;
   allowPrivateTargetsForTest?: boolean;
@@ -47,6 +49,27 @@ export interface ProbeServerOptions {
 
 const SERVICE_VERSION = '1.0.0';
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
+
+function withHardTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  const effectiveMs = Math.max(50, timeoutMs);
+  let timer: NodeJS.Timeout | undefined;
+  return new Promise<T>((resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`${label} (${effectiveMs}ms)`));
+    }, effectiveMs);
+    timer.unref();
+    promise.then(
+      (val) => {
+        if (timer) clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        if (timer) clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
 
 function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
@@ -298,6 +321,7 @@ export function createProbeServer(opts: ProbeServerOptions = {}) {
           'zhipu',
           'moonshot',
           'deepseek',
+          'xai',
           'groq',
           'github',
           'relay_api_key',
@@ -480,18 +504,25 @@ export function createProbeServer(opts: ProbeServerOptions = {}) {
                 allowPrivateTargets: Boolean(opts.allowPrivateTargetsForTest),
               });
 
+          const perItemHardTimeoutMs =
+            opts.perItemTimeoutMs ??
+            (deepAudit ? Math.max(75_000, timeoutMs * 6) : Math.max(45_000, timeoutMs * 4));
           try {
             const pRes = await runWithOriginSlot(originKey, originHost, () =>
-              probeCredentialLive(item, {
-                zeroCostOnly,
-                deepAudit,
-                timeoutMs,
-                existingBaseUrl,
-                batchContext,
-                targetModels,
-                httpRequest,
-                allowPrivateUrlForTest: Boolean(opts.allowPrivateTargetsForTest),
-              }),
+              withHardTimeout(
+                probeCredentialLive(item, {
+                  zeroCostOnly,
+                  deepAudit,
+                  timeoutMs,
+                  existingBaseUrl,
+                  batchContext,
+                  targetModels,
+                  httpRequest,
+                  allowPrivateUrlForTest: Boolean(opts.allowPrivateTargetsForTest),
+                }),
+                perItemHardTimeoutMs,
+                'probe-service item timeout',
+              ),
             );
             results[idx] = {
               index: idx,
@@ -509,6 +540,7 @@ export function createProbeServer(opts: ProbeServerOptions = {}) {
               ...(pRes.rate_limit_tpm !== undefined ? { rate_limit_tpm: pRes.rate_limit_tpm } : {}),
               ...(pRes.rate_limit_rpm !== undefined ? { rate_limit_rpm: pRes.rate_limit_rpm } : {}),
               ...(pRes.credits_bonus_status ? { credits_bonus_status: pRes.credits_bonus_status } : {}),
+              ...(pRes.companion_azure_claude ? { companion_azure_claude: pRes.companion_azure_claude } : {}),
               latency_ms: Date.now() - itemStart,
             };
           } catch (err) {
@@ -534,6 +566,7 @@ export function createProbeServer(opts: ProbeServerOptions = {}) {
 
       const counts: Record<CredentialAiTier, number> = {
         paid: 0,
+        low_tier: 0,
         free: 0,
         invalid: 0,
         mock: 0,
@@ -555,7 +588,7 @@ export function createProbeServer(opts: ProbeServerOptions = {}) {
       if (!opts.quiet) {
         // Strict zero-secret log: only aggregate counts, egress mode, and latency.
         console.log(
-          `[artex-probe-service] ${pathname} count=${results.length} paid=${counts.paid} free=${counts.free} invalid=${counts.invalid} unverified=${counts.unverified} proxy=${parsedProxyUrl ? 'custom' : 'direct'} ${durationMs}ms`,
+          `[artex-probe-service] ${pathname} count=${results.length} paid=${counts.paid} low_tier=${counts.low_tier} free=${counts.free} invalid=${counts.invalid} unverified=${counts.unverified} proxy=${parsedProxyUrl ? 'custom' : 'direct'} ${durationMs}ms`,
         );
       }
 

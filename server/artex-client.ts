@@ -5,6 +5,9 @@ import type {
   DirectProbeResult,
   LLMTemplatePublic,
   NodePublic,
+  SystemDiskGCRequest,
+  SystemDiskGCResponse,
+  SystemDiskResponse,
   TaskLLMRecordItem,
   TaskModelTokenStat,
 } from './types.js';
@@ -341,6 +344,8 @@ export function buildSaveLLMProfilePayload(
 export class ArtexClient {
   private readonly db: FleetDB;
   private readonly tunnels: TunnelManager;
+  private readonly pendingJwt = new Map<string, Promise<string>>();
+  private readonly verifiedJwtCache = new Map<string, { token: string; verifiedAt: number }>();
 
   constructor(db: FleetDB, tunnels: TunnelManager) {
     this.db = db;
@@ -367,13 +372,31 @@ export class ArtexClient {
     }
   }
 
-  private async resolveApiEndpoint(node: NodePublic): Promise<{ base: string; apiBase: string; cookie?: string }> {
+  private async resolveApiEndpoint(
+    node: NodePublic,
+  ): Promise<{ base: string; apiBase: string; cookie?: string; tunnelLocalPort?: number }> {
     const base = await this.resolveBaseUrl(node);
+    let tunnelLocalPort: number | undefined;
+    if (node.access_mode !== 'direct' && typeof this.tunnels.listTunnels === 'function') {
+      const activeInfo = this.tunnels.listTunnels().find((t) => t.nodeId === node.id);
+      if (activeInfo && base === activeInfo.url) {
+        tunnelLocalPort = activeInfo.localPort;
+      }
+    }
     const cached = gateModeByNormalizedUrl.get(base);
     if (cached) {
-      return { base, apiBase: cached.origin, cookie: cached.cookie };
+      return { base, apiBase: cached.origin, cookie: cached.cookie, tunnelLocalPort };
     }
-    return { base, apiBase: base };
+    return { base, apiBase: base, tunnelLocalPort };
+  }
+
+  private invalidateNodeTunnel(nodeId: string, failedLocalPort: number | undefined, reason: string): void {
+    if (failedLocalPort === undefined) return;
+    if (typeof this.tunnels.invalidateTunnel === 'function') {
+      this.tunnels.invalidateTunnel(nodeId, failedLocalPort, reason);
+    } else {
+      this.tunnels.closeTunnel(nodeId);
+    }
   }
 
   private async request<T>(
@@ -382,8 +405,6 @@ export class ArtexClient {
     apiPath: string,
     opts: { token?: string; body?: unknown; timeoutMs?: number } = {},
   ): Promise<{ status: number; data: T }> {
-    const target = await this.resolveApiEndpoint(node);
-    const base = target.base;
     const buildHeaders = (cookie?: string): Record<string, string> => {
       const h: Record<string, string> = {};
       if (opts.token) h.Authorization = `Bearer ${opts.token}`;
@@ -392,40 +413,75 @@ export class ArtexClient {
       return h;
     };
 
-    let res = await fetch(`${target.apiBase}${apiPath}`, {
-      method,
-      headers: buildHeaders(target.cookie),
-      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
-      signal: AbortSignal.timeout(opts.timeoutMs ?? 15000),
-    });
+    const doFetch = async (target: {
+      base: string;
+      apiBase: string;
+      cookie?: string;
+    }): Promise<{ status: number; data: T }> => {
+      let res = await fetch(`${target.apiBase}${apiPath}`, {
+        method,
+        headers: buildHeaders(target.cookie),
+        body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+        signal: AbortSignal.timeout(opts.timeoutMs ?? 15000),
+      });
 
-    if (res.status === 404 && !target.cookie) {
-      const norm = normalizeArtexBaseUrl(base);
-      const gate = norm.ok ? extractSingleSegmentGate(norm) : null;
-      if (gate) {
-        const retryRes = await fetch(`${gate.origin}${apiPath}`, {
-          method,
-          headers: buildHeaders(gate.cookie),
-          body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
-          signal: AbortSignal.timeout(opts.timeoutMs ?? 15000),
-        }).catch(() => null);
-        if (retryRes && retryRes.status !== 404) {
-          gateModeByNormalizedUrl.set(base, gate);
-          res = retryRes;
+      if (res.status === 404 && !target.cookie) {
+        const norm = normalizeArtexBaseUrl(target.base);
+        const gate = norm.ok ? extractSingleSegmentGate(norm) : null;
+        if (gate) {
+          const retryRes = await fetch(`${gate.origin}${apiPath}`, {
+            method,
+            headers: buildHeaders(gate.cookie),
+            body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+            signal: AbortSignal.timeout(opts.timeoutMs ?? 15000),
+          }).catch(() => null);
+          if (retryRes && retryRes.status !== 404) {
+            gateModeByNormalizedUrl.set(target.base, gate);
+            res = retryRes;
+          }
         }
       }
-    }
 
-    const text = await res.text();
-    let data: unknown = {};
-    if (text) {
-      try {
-        data = JSON.parse(text);
-      } catch {
-        data = { raw: text };
+      const text = await res.text();
+      if (res.status === 401 && opts.token) {
+        this.verifiedJwtCache.delete(node.id);
       }
+      let data: unknown = {};
+      if (text) {
+        try {
+          data = JSON.parse(text);
+        } catch {
+          data = { raw: text };
+        }
+      }
+      return { status: res.status, data: data as T };
+    };
+
+    const target = await this.resolveApiEndpoint(node);
+    try {
+      return await doFetch(target);
+    } catch (err) {
+      if (target.tunnelLocalPort !== undefined) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const isTimeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+        const upperMethod = method.toUpperCase();
+        const canRetry =
+          upperMethod === 'GET' ||
+          upperMethod === 'HEAD' ||
+          upperMethod === 'PUT' ||
+          upperMethod === 'DELETE' ||
+          apiPath === '/api/auth/login';
+        if (canRetry) {
+          this.invalidateNodeTunnel(node.id, target.tunnelLocalPort, `${upperMethod} ${apiPath}: ${errMsg}`);
+          const retryTarget = await this.resolveApiEndpoint(node);
+          return await doFetch(retryTarget);
+        }
+        if (!isTimeout) {
+          this.invalidateNodeTunnel(node.id, target.tunnelLocalPort, `${upperMethod} ${apiPath}: ${errMsg}`);
+        }
+      }
+      throw err;
     }
-    return { status: res.status, data: data as T };
   }
 
   async health(node: NodePublic): Promise<boolean> {
@@ -471,6 +527,7 @@ export class ArtexClient {
       artex_password: password,
       artex_jwt: token,
     });
+    this.verifiedJwtCache.set(node.id, { token, verifiedAt: Date.now() });
     return token;
   }
 
@@ -489,6 +546,7 @@ export class ArtexClient {
       artex_password: password,
       artex_jwt: data.token,
     });
+    this.verifiedJwtCache.set(node.id, { token: data.token, verifiedAt: Date.now() });
     return data.token;
   }
 
@@ -496,21 +554,39 @@ export class ArtexClient {
     const secrets = this.db.getNodeSecrets(node.id);
     if (!secrets) throw new Error(`找不到节点凭据: ${node.name}`);
 
-    if (secrets.artex_jwt) {
-      const check = await this.request<Record<string, unknown>>(node, 'GET', '/api/stats', {
-        token: secrets.artex_jwt,
-        timeoutMs: 8000,
-      });
-      if (check.status === 200) {
-        return secrets.artex_jwt;
+    const cached = this.verifiedJwtCache.get(node.id);
+    if (secrets.artex_jwt && cached && cached.token === secrets.artex_jwt && Date.now() - cached.verifiedAt < 45_000) {
+      return secrets.artex_jwt;
+    }
+
+    const inflight = this.pendingJwt.get(node.id);
+    if (inflight) return inflight;
+
+    const promise = (async () => {
+      const latestSecrets = this.db.getNodeSecrets(node.id) ?? secrets;
+      if (latestSecrets.artex_jwt) {
+        const check = await this.request<Record<string, unknown>>(node, 'GET', '/api/stats', {
+          token: latestSecrets.artex_jwt,
+          timeoutMs: 8000,
+        });
+        if (check.status === 200) {
+          this.verifiedJwtCache.set(node.id, { token: latestSecrets.artex_jwt, verifiedAt: Date.now() });
+          return latestSecrets.artex_jwt;
+        }
+        this.verifiedJwtCache.delete(node.id);
       }
-    }
 
-    if (secrets.artex_password) {
-      return await this.authLogin(node, secrets.artex_password);
-    }
+      if (latestSecrets.artex_password) {
+        return await this.authLogin(node, latestSecrets.artex_password);
+      }
 
-    throw new Error(`节点 ${node.name} 未保存 ARTEX 管理员密码或 JWT，请补充密码后重试`);
+      throw new Error(`节点 ${node.name} 未保存 ARTEX 管理员密码或 JWT，请补充密码后重试`);
+    })().finally(() => {
+      this.pendingJwt.delete(node.id);
+    });
+
+    this.pendingJwt.set(node.id, promise);
+    return promise;
   }
 
   async listLLMProfiles(node: NodePublic): Promise<ArtexProfileDTO[]> {
@@ -687,6 +763,60 @@ export class ArtexClient {
       ...(typeof data?.cleanup_warning === 'string' && data.cleanup_warning
         ? { cleanup_warning: data.cleanup_warning }
         : {}),
+    };
+  }
+
+  async getSystemDisk(
+    node: NodePublic,
+    opts?: { detail?: boolean; timeoutMs?: number },
+  ): Promise<SystemDiskResponse | null> {
+    const token = await this.ensureJWT(node);
+    const detail = opts?.detail !== false;
+    const { status, data } = await this.request<Partial<SystemDiskResponse> & { error?: string }>(
+      node,
+      'GET',
+      `/api/system/disk?detail=${detail ? '1' : '0'}`,
+      { token, timeoutMs: opts?.timeoutMs ?? 20000 },
+    );
+    if (status === 404 || status === 405 || status === 501) {
+      return null;
+    }
+    if (status < 200 || status >= 300 || typeof data?.used_pct !== 'number') {
+      throw new Error(`GET /api/system/disk 失败 (${status}): ${String(data?.error || JSON.stringify(data))}`);
+    }
+    return {
+      total_bytes: Number(data.total_bytes || 0),
+      used_bytes: Number(data.used_bytes || 0),
+      avail_bytes: Number(data.avail_bytes || 0),
+      used_pct: Number(data.used_pct || 0),
+      staging_sessions_bytes: Number(data.staging_sessions_bytes || 0),
+      tasks: Array.isArray(data.tasks) ? data.tasks : [],
+    };
+  }
+
+  async runSystemDiskGC(
+    node: NodePublic,
+    req: SystemDiskGCRequest = {},
+    timeoutMs = 90000,
+  ): Promise<SystemDiskGCResponse | null> {
+    const token = await this.ensureJWT(node);
+    const { status, data } = await this.request<Partial<SystemDiskGCResponse> & { error?: string }>(
+      node,
+      'POST',
+      '/api/system/disk/gc',
+      { token, body: req, timeoutMs },
+    );
+    if (status === 404 || status === 405 || status === 501) {
+      return null;
+    }
+    if (status < 200 || status >= 300 || !data?.ok) {
+      throw new Error(`POST /api/system/disk/gc 失败 (${status}): ${String(data?.error || JSON.stringify(data))}`);
+    }
+    return {
+      ok: true,
+      reclaimed_bytes: Number(data.reclaimed_bytes || 0),
+      before_used_pct: Number(data.before_used_pct || 0),
+      after_used_pct: Number(data.after_used_pct || 0),
     };
   }
 
@@ -1523,6 +1653,75 @@ export class ArtexClient {
     };
   }
 
+  async drainCloseTaskNative(
+    node: NodePublic,
+    taskId: string,
+    opts?: { reason?: string; keep_intent_ids?: number[]; timeout_minutes?: number },
+  ): Promise<
+    | { supported: false }
+    | {
+        supported: true;
+        ok: boolean;
+        status: string;
+        draining: boolean;
+        cancelled_intents: number;
+        deleted_open_goals: number;
+        active_intents_remaining: number;
+        timeout_minutes: number;
+        drain_deadline_unix: number;
+        cancel_errors: string[];
+        message: string;
+      }
+  > {
+    const token = await this.ensureJWT(node);
+    const body: Record<string, unknown> = {};
+    if (opts?.reason) body.reason = opts.reason;
+    if (Array.isArray(opts?.keep_intent_ids) && opts.keep_intent_ids.length > 0) {
+      body.keep_intent_ids = opts.keep_intent_ids;
+    }
+    if (typeof opts?.timeout_minutes === 'number' && Number.isFinite(opts.timeout_minutes)) {
+      body.timeout_minutes = Math.max(0, Math.min(120, Math.round(opts.timeout_minutes)));
+    }
+    const { status, data } = await this.request<{
+      ok?: boolean;
+      status?: string;
+      draining?: boolean;
+      cancelled_intents?: number;
+      deleted_open_goals?: number;
+      active_intents_remaining?: number;
+      timeout_minutes?: number;
+      drain_deadline_unix?: number;
+      cancel_errors?: string[];
+      message?: string;
+      error?: string;
+    }>(node, 'POST', `/api/tasks/${encodeURIComponent(taskId)}/drain-close`, {
+      token,
+      body,
+      timeoutMs: 25000,
+    });
+    if (status === 404 || status === 405 || status === 501) {
+      return { supported: false };
+    }
+    if (status < 200 || status >= 300) {
+      throw new Error(
+        `POST /api/tasks/${taskId}/drain-close 失败 (${status}): ${String(data?.error || JSON.stringify(data))}`,
+      );
+    }
+    return {
+      supported: true,
+      ok: Boolean(data?.ok ?? true),
+      status: String(data?.status || 'running'),
+      draining: Boolean(data?.draining),
+      cancelled_intents: Number(data?.cancelled_intents ?? 0),
+      deleted_open_goals: Number(data?.deleted_open_goals ?? 0),
+      active_intents_remaining: Number(data?.active_intents_remaining ?? 0),
+      timeout_minutes: Number(data?.timeout_minutes ?? 15),
+      drain_deadline_unix: Number(data?.drain_deadline_unix ?? 0),
+      cancel_errors: Array.isArray(data?.cancel_errors) ? data.cancel_errors.map(String) : [],
+      message: String(data?.message || ''),
+    };
+  }
+
   async deleteTaskGoal(node: NodePublic, taskId: string, goalId: string | number): Promise<void> {
     const token = await this.ensureJWT(node);
     const { status, data } = await this.request<{ error?: string }>(
@@ -1703,19 +1902,35 @@ export class ArtexClient {
 
   async getTaskReport(node: NodePublic, taskId: string): Promise<string> {
     const token = await this.ensureJWT(node);
+    const doFetch = async (target: { apiBase: string; cookie?: string }): Promise<string> => {
+      const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
+      if (target.cookie) headers.Cookie = target.cookie;
+      const res = await fetch(`${target.apiBase}/api/report?task=${encodeURIComponent(taskId)}`, {
+        method: 'GET',
+        headers,
+        signal: AbortSignal.timeout(30_000),
+      });
+      const text = await res.text();
+      if (!res.ok) {
+        if (res.status === 401) {
+          this.verifiedJwtCache.delete(node.id);
+        }
+        throw new Error(`GET /api/report 失败 (${res.status}): ${text.slice(0, 200)}`);
+      }
+      return text;
+    };
+
     const target = await this.resolveApiEndpoint(node);
-    const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
-    if (target.cookie) headers.Cookie = target.cookie;
-    const res = await fetch(`${target.apiBase}/api/report?task=${encodeURIComponent(taskId)}`, {
-      method: 'GET',
-      headers,
-      signal: AbortSignal.timeout(30_000),
-    });
-    const text = await res.text();
-    if (!res.ok) {
-      throw new Error(`GET /api/report 失败 (${res.status}): ${text.slice(0, 200)}`);
+    try {
+      return await doFetch(target);
+    } catch (err) {
+      if (target.tunnelLocalPort !== undefined && err instanceof Error && !err.message.startsWith('GET /api/report 失败')) {
+        this.invalidateNodeTunnel(node.id, target.tunnelLocalPort, `GET /api/report: ${err.message}`);
+        const retryTarget = await this.resolveApiEndpoint(node);
+        return await doFetch(retryTarget);
+      }
+      throw err;
     }
-    return text;
   }
 
   async fetchClusterSnapshot(node: NodePublic): Promise<{
@@ -1727,9 +1942,13 @@ export class ArtexClient {
     token_usage: Record<string, unknown>;
     llm_pool: Record<string, unknown>;
   }> {
-    const [stats, tasks, findings, finding_stats] = await Promise.all([
+    await this.ensureJWT(node);
+
+    const [stats, tasks] = await Promise.all([
       this.getStats(node),
       this.listTasks(node),
+    ]);
+    const [findings, finding_stats] = await Promise.all([
       this.listFindings(node),
       this.findingStats(node),
     ]);

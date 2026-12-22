@@ -55,6 +55,7 @@ interface FileDispatchPanelProps {
   loadingCategories?: boolean;
   preselectedTemplateId: string | null;
   onClearPreselectedTemplate: () => void;
+  onOpenTemplatesDrawer?: () => void;
   onNavigate: (tab: NavTab) => void;
   onOpenSession: (nodeId: string, taskId?: string) => void;
   onRefresh: () => Promise<void>;
@@ -67,9 +68,11 @@ interface StagedFileItem {
 }
 
 function buildInitialDraft(taskTemplates: TaskTemplateRecord[]): { tplId: string; tplName: string; draft: TaskTemplateDraft } {
-  const xlsxStarter = STARTER_TASK_TEMPLATES.find((s) => s.name.includes('.xlsx')) || STARTER_TASK_TEMPLATES[0];
+  const xlsxStarter = STARTER_TASK_TEMPLATES.find((s) => s.name === '收割LLM凭据' || s.name.includes('.xlsx')) || STARTER_TASK_TEMPLATES[0];
   const preferredTpl =
-    taskTemplates.find((t) => /xlsx|清单/i.test(`${t.name} ${t.category}`)) || null;
+    taskTemplates.find((t) => t.name === '收割LLM凭据') ||
+    taskTemplates.find((t) => /xlsx|清单|凭据收割/i.test(`${t.name} ${t.category}`)) ||
+    null;
   if (preferredTpl) {
     const d = templateToDraft(preferredTpl);
     return {
@@ -106,6 +109,7 @@ export const FileDispatchPanel: React.FC<FileDispatchPanelProps> = ({
   loadingCategories = false,
   preselectedTemplateId,
   onClearPreselectedTemplate,
+  onOpenTemplatesDrawer,
   onNavigate,
   onOpenSession,
   onRefresh,
@@ -577,7 +581,13 @@ export const FileDispatchPanel: React.FC<FileDispatchPanelProps> = ({
               <div className="font-semibold text-sm text-ink">1. 模板与调度策略</div>
               <button
                 type="button"
-                onClick={() => onNavigate('templates')}
+                onClick={() => {
+                  if (onOpenTemplatesDrawer) {
+                    onOpenTemplatesDrawer();
+                  } else {
+                    onNavigate('templates');
+                  }
+                }}
                 className="text-brand-fg hover:underline inline-flex items-center gap-1"
               >
                 <Settings2 className="w-3.5 h-3.5" /> 管理模板库

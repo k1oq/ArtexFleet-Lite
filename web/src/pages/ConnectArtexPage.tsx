@@ -519,7 +519,7 @@ export const ConnectArtexPage: React.FC<ConnectArtexPageProps> = ({
                         rows={5}
                         value={batchUrlsText}
                         onChange={(e) => setBatchUrlsText(e.target.value)}
-                        placeholder={`http://203.0.113.10/node-a/\nhttp://203.0.113.11/node-b/\nhttp://198.51.100.20:8787/`}
+                        placeholder={`http://203.0.113.10/node-a/\nhttp://203.0.113.11/node-b/\nhttp://198.51.100.20/node-c/`}
                         className={`${TEXTAREA_CLS} font-mono text-xs`}
                       />
                     </div>
@@ -641,7 +641,7 @@ export const ConnectArtexPage: React.FC<ConnectArtexPageProps> = ({
                             setProbeResult(null);
                             setProbedSignature('');
                           }}
-                          placeholder="http://203.0.113.10:8787 或 http://203.0.113.10/随机后缀/"
+                          placeholder="http://1.2.3.4:8787 或 http://198.51.100.20/随机后缀/"
                           className={`${INPUT_CLS} font-mono`}
                         />
                       </div>

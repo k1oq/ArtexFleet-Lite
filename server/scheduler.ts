@@ -1,10 +1,20 @@
-import { DEFAULT_KB_SYNC_CONFIG, DEFAULT_TASK_AUTO_COMPLETE_GUARD, normalizeTaskLifecycleStatus, type FleetDB } from './db.js';
+import {
+  DEFAULT_DISK_AUTO_CLEANUP_CONFIG,
+  DEFAULT_KB_SYNC_CONFIG,
+  DEFAULT_TASK_AUTO_COMPLETE_GUARD,
+  normalizeTaskLifecycleStatus,
+  type FleetDB,
+} from './db.js';
+import type { AssetHubSyncService, AssetHubSyncStatus } from './asset-hub-sync.js';
 import type { FleetOrchestrator } from './deployer.js';
 import type { FleetKBSyncService } from './kb-sync.js';
 import { hasNewApiAdminCredentials, listNewApiChannels, type NewApiChannelSummary } from './sub2api.js';
+import type { TaskCleanupManager } from './task-cleanup.js';
 import { taskTiming } from './task-time.js';
 import type {
   AutoSyncScopeConfig,
+  DiskAutoCleanupConfig,
+  DiskAutoCleanupRunSummary,
   InterceptAutoPolicy,
   InterceptAutoPolicySummary,
   InterceptGuardNodeSyncResult,
@@ -24,6 +34,7 @@ const TASK_GUARD_COOLDOWN_MS = 15 * 60 * 1000;
 const TASK_GUARD_CHAT_DEFER_MS = 5 * 60 * 1000;
 const TASK_GUARD_MAX_PER_TICK = 3;
 const ZOMBIE_GOALS_MET_IDLE_MINUTES = 10;
+const EMPTY_QUEUE_IDLE_MAX_MINUTES = 25;
 
 function parseTimestampMs(raw: unknown): number | undefined {
   if (typeof raw !== 'string' && typeof raw !== 'number') return undefined;
@@ -67,21 +78,40 @@ export interface AutoSyncStatus {
     last_pulled: number;
     last_pushed: number;
   };
+  disk_cleanup?: DiskAutoCleanupConfig & {
+    running: boolean;
+    last_run_at: string;
+    last_error: string;
+    last_reclaimed_bytes: number;
+    last_removed_task_dirs: number;
+    last_nodes_cleaned: number;
+  };
+  asset_hub?: AssetHubSyncStatus;
 }
 
 export class AutoSyncScheduler {
   private readonly db: FleetDB;
   private readonly orchestrator: FleetOrchestrator;
   private readonly kbSync?: FleetKBSyncService;
+  private readonly taskCleanup?: TaskCleanupManager;
+  private readonly assetHub?: AssetHubSyncService;
   private timer: NodeJS.Timeout | null = null;
   private fileWatchTimer: NodeJS.Timeout | null = null;
   private interceptTimer: NodeJS.Timeout | null = null;
   private kbSyncTimer: NodeJS.Timeout | null = null;
+  private diskCleanupTimer: NodeJS.Timeout | null = null;
+  private assetHubTimer: NodeJS.Timeout | null = null;
   private running = false;
   private fileWatchRunning = false;
   private interceptRunning = false;
   private pendingScopeRunning = false;
   private kbSyncRunning = false;
+  private diskCleanupRunning = false;
+  private lastDiskCleanupAt = '';
+  private lastDiskCleanupError = '';
+  private lastDiskReclaimedBytes = 0;
+  private lastDiskRemovedTaskDirs = 0;
+  private lastDiskNodesCleaned = 0;
   private lastKbSyncAt = '';
   private lastKbSyncError = '';
   private lastKbPulled = 0;
@@ -108,8 +138,10 @@ export class AutoSyncScheduler {
   private readonly taskGuardCooldown = new Map<string, number>();
   private lastNewApiHealthCheckMs = 0;
   private lastNewApiAlertSignature = '';
+  private lastRotationMaintenanceMs = 0;
   private readonly listNewApiChannelsFn: (secrets: Sub2ApiSecrets) => Promise<NewApiChannelSummary[]>;
   private afterCredentialSyncHook?: (nodeIds?: string[]) => void;
+  private rotationPoolMaintenanceHook?: () => Promise<void>;
 
   constructor(
     db: FleetDB,
@@ -117,16 +149,24 @@ export class AutoSyncScheduler {
     opts?: {
       listNewApiChannels?: (secrets: Sub2ApiSecrets) => Promise<NewApiChannelSummary[]>;
       kbSync?: FleetKBSyncService;
+      taskCleanup?: TaskCleanupManager;
+      assetHub?: AssetHubSyncService;
     },
   ) {
     this.db = db;
     this.orchestrator = orchestrator;
     this.kbSync = opts?.kbSync;
+    this.taskCleanup = opts?.taskCleanup;
+    this.assetHub = opts?.assetHub;
     this.listNewApiChannelsFn = opts?.listNewApiChannels ?? listNewApiChannels;
   }
 
   setAfterCredentialSyncHook(fn: (nodeIds?: string[]) => void): void {
     this.afterCredentialSyncHook = fn;
+  }
+
+  setRotationPoolMaintenanceHook(fn?: () => Promise<void>): void {
+    this.rotationPoolMaintenanceHook = fn;
   }
 
   start(): void {
@@ -137,6 +177,9 @@ export class AutoSyncScheduler {
     }
     if ((settings.pending_scope_auto_policy || 'manual') !== 'manual') {
       void this.tickPendingScopeAutoPolicy();
+    }
+    if (this.assetHub?.isEnabled()) {
+      void this.assetHub.tickSync();
     }
   }
 
@@ -156,6 +199,14 @@ export class AutoSyncScheduler {
     if (this.kbSyncTimer) {
       clearInterval(this.kbSyncTimer);
       this.kbSyncTimer = null;
+    }
+    if (this.diskCleanupTimer) {
+      clearInterval(this.diskCleanupTimer);
+      this.diskCleanupTimer = null;
+    }
+    if (this.assetHubTimer) {
+      clearInterval(this.assetHubTimer);
+      this.assetHubTimer = null;
     }
     this.orchestrator.clearPendingScopeNotifyTimers();
   }
@@ -186,6 +237,14 @@ export class AutoSyncScheduler {
     if (this.kbSyncTimer) {
       clearInterval(this.kbSyncTimer);
       this.kbSyncTimer = null;
+    }
+    if (this.diskCleanupTimer) {
+      clearInterval(this.diskCleanupTimer);
+      this.diskCleanupTimer = null;
+    }
+    if (this.assetHubTimer) {
+      clearInterval(this.assetHubTimer);
+      this.assetHubTimer = null;
     }
     const settings = this.db.getFleetSettings();
     const hasEnabledHooks = this.db.listStatusHookRules().some((r) => r.enabled);
@@ -220,6 +279,21 @@ export class AutoSyncScheduler {
         void this.tickKBSync();
       }, kbIntervalMs);
       this.kbSyncTimer.unref();
+    }
+    const diskCfg = settings.disk_auto_cleanup ?? DEFAULT_DISK_AUTO_CLEANUP_CONFIG;
+    if (this.taskCleanup && diskCfg.enabled) {
+      const diskIntervalMs = Math.max(15, Math.min(1440, diskCfg.check_interval_minutes || 60)) * 60 * 1000;
+      this.diskCleanupTimer = setInterval(() => {
+        void this.tickDiskAutoCleanup();
+      }, diskIntervalMs);
+      this.diskCleanupTimer.unref();
+    }
+    if (this.assetHub?.isEnabled()) {
+      const hubIntervalMs = Math.max(5, this.assetHub.getSyncIntervalSec()) * 1000;
+      this.assetHubTimer = setInterval(() => {
+        void this.assetHub?.tickSync();
+      }, hubIntervalMs);
+      this.assetHubTimer.unref();
     }
   }
 
@@ -262,11 +336,58 @@ export class AutoSyncScheduler {
         last_pulled: this.lastKbPulled,
         last_pushed: this.lastKbPushed,
       },
+      disk_cleanup: {
+        ...(settings.disk_auto_cleanup ?? DEFAULT_DISK_AUTO_CLEANUP_CONFIG),
+        running: this.diskCleanupRunning,
+        last_run_at: this.lastDiskCleanupAt,
+        last_error: this.lastDiskCleanupError,
+        last_reclaimed_bytes: this.lastDiskReclaimedBytes,
+        last_removed_task_dirs: this.lastDiskRemovedTaskDirs,
+        last_nodes_cleaned: this.lastDiskNodesCleaned,
+      },
+      ...(this.assetHub ? { asset_hub: this.assetHub.getStatus() } : {}),
     };
   }
 
   hasKBSyncTimerActive(): boolean {
     return this.kbSyncTimer !== null;
+  }
+
+  hasDiskCleanupTimerActive(): boolean {
+    return this.diskCleanupTimer !== null;
+  }
+
+  async tickDiskAutoCleanup(): Promise<DiskAutoCleanupRunSummary | null> {
+    if (!this.taskCleanup) return null;
+    const diskCfg = this.db.getFleetSettings().disk_auto_cleanup ?? DEFAULT_DISK_AUTO_CLEANUP_CONFIG;
+    if (!diskCfg.enabled) return null;
+    return this.triggerDiskAutoCleanupNow({ trigger: 'scheduler' });
+  }
+
+  async triggerDiskAutoCleanupNow(opts?: {
+    nodeIds?: string[];
+    trigger?: 'scheduler' | 'manual';
+  }): Promise<DiskAutoCleanupRunSummary | null> {
+    if (!this.taskCleanup || this.diskCleanupRunning) return null;
+    this.diskCleanupRunning = true;
+    try {
+      const res = await this.taskCleanup.runAutoDiskCleanup({
+        nodeIds: opts?.nodeIds,
+        trigger: opts?.trigger ?? 'manual',
+      });
+      this.lastDiskCleanupAt = res.ran_at;
+      this.lastDiskReclaimedBytes = res.reclaimed_bytes;
+      this.lastDiskRemovedTaskDirs = res.finished_tasks_removed;
+      this.lastDiskNodesCleaned = res.nodes_cleaned;
+      const errNode = res.results.find((n) => !n.ok && n.error);
+      this.lastDiskCleanupError = errNode?.error || '';
+      return res;
+    } catch (err) {
+      this.lastDiskCleanupError = err instanceof Error ? err.message : String(err);
+      throw err;
+    } finally {
+      this.diskCleanupRunning = false;
+    }
   }
 
   async tickKBSync(): Promise<KBSyncRunSummary | null> {
@@ -561,6 +682,20 @@ export class AutoSyncScheduler {
       }
       await this.checkTaskAutoCompleteGuard(targetNodeIds).catch(() => undefined);
       await this.checkNewApiChannelHealth().catch(() => undefined);
+      if (this.rotationPoolMaintenanceHook) {
+        const intervalMin = Math.max(
+          5,
+          Math.min(720, this.db.getDeepSeekAutoPoolConfig().sync_interval_minutes || 15),
+        );
+        const nowMs = Date.now();
+        if (
+          this.lastRotationMaintenanceMs === 0 ||
+          nowMs - this.lastRotationMaintenanceMs >= intervalMin * 60_000
+        ) {
+          this.lastRotationMaintenanceMs = nowMs;
+          await this.rotationPoolMaintenanceHook().catch(() => undefined);
+        }
+      }
       this.lastRunAt = new Date().toISOString();
       this.lastError = '';
       if (scope.sync_snapshots) {
@@ -646,9 +781,9 @@ export class AutoSyncScheduler {
       return 0;
     }
 
-    const mediumPlusSeverities = new Set(['medium', 'high', 'critical']);
+    const highPlusSeverities = new Set(['high', 'critical']);
     const dismissedFindingStates = new Set(['dismissed', 'false_positive', 'rejected', 'invalid']);
-    const countTaskMediumPlusFindings = (findings: Array<Record<string, unknown>>, tid: string): number => {
+    const countTaskHighPlusFindings = (findings: Array<Record<string, unknown>>, tid: string): number => {
       let count = 0;
       for (const f of findings) {
         if (!f || typeof f !== 'object') continue;
@@ -657,7 +792,7 @@ export class AutoSyncScheduler {
         const st = String(f.state ?? f.status ?? '').trim().toLowerCase();
         if (dismissedFindingStates.has(st)) continue;
         const sev = String(f.severity ?? f.Severity ?? '').trim().toLowerCase();
-        if (mediumPlusSeverities.has(sev)) count++;
+        if (highPlusSeverities.has(sev)) count++;
       }
       return count;
     };
@@ -748,6 +883,21 @@ export class AutoSyncScheduler {
         const cooldownUntil = this.taskGuardCooldown.get(taskKey) ?? 0;
         if (cooldownUntil > nowMs) continue;
 
+        const snapFailoverState = String((t as Record<string, unknown>).llm_failover_state || '').trim().toLowerCase();
+        if (snapFailoverState === 'chain_exhausted') {
+          this.taskGuardCooldown.set(taskKey, nowMs + TASK_GUARD_COOLDOWN_MS);
+          const taskName = String(t.name ?? t.task_name ?? `Task #${taskId}`).trim();
+          this.db.addLog({
+            level: 'warn',
+            category: 'system',
+            node_id: node.id,
+            node_name: node.name,
+            title: `自动守卫跳过断粮任务 ${node.name} #${taskId}`,
+            detail: `任务「${taskName}」当前 llm_failover_state=chain_exhausted（模型链耗尽），跳过自动结单以免白费弹药，请先恢复模型池后重置续跑`,
+          });
+          continue;
+        }
+
         const timing = taskTiming(t as Record<string, unknown>, nowMs);
         const startMs = parseTimestampMs(timing.task_started_at) ?? parseTimestampMs(timing.task_created_at);
         if (!startMs) continue;
@@ -757,39 +907,65 @@ export class AutoSyncScheduler {
         const sessionIdx = this.db.listSessionIndex({ nodeId: node.id, taskId })[0];
         const sessionActMs = parseTimestampMs(sessionIdx?.last_activity_ts);
         const archivedActMs = parseTimestampMs(this.db.getLatestTaskActivityTs(node.id, taskId));
+        const meaningfulActMs = parseTimestampMs(this.db.getLatestMeaningfulTaskActivityTs(node.id, taskId));
         const lastActivityMs = Math.max(startMs, snapActMs ?? 0, sessionActMs ?? 0, archivedActMs ?? 0);
         const idleMinutes = Math.max(0, (nowMs - lastActivityMs) / 60_000);
+        // When archived worker/meaningful activity exists, use it to detect idle tasks whose
+        // timestamps were artificially bumped by 10-minute planner heartbeat rounds.
+        const meaningfulIdleMinutes =
+          meaningfulActMs !== undefined ? Math.max(0, (nowMs - Math.max(startMs, meaningfulActMs)) / 60_000) : idleMinutes;
 
         const hitMaxRuntime = cfg.max_runtime_hours > 0 && runtimeHours >= cfg.max_runtime_hours;
         const snapGoalsTotal = Number(t.goals_total ?? 0) || 0;
         const snapGoalsMet = Number(t.goals_met ?? 0) || 0;
         const snapInFlight = Number(t.in_flight ?? 0) || 0;
+        const emptyQueueThresholdMin = Math.min(cfg.stall_minutes || EMPTY_QUEUE_IDLE_MAX_MINUTES, EMPTY_QUEUE_IDLE_MAX_MINUTES);
         const hitZombieMet =
           cfg.stall_minutes > 0 &&
           runtimeHours >= cfg.stall_min_runtime_hours &&
           snapGoalsTotal > 0 &&
           snapGoalsMet >= snapGoalsTotal &&
           snapInFlight === 0 &&
-          idleMinutes >= ZOMBIE_GOALS_MET_IDLE_MINUTES;
+          Math.max(idleMinutes, meaningfulIdleMinutes) >= ZOMBIE_GOALS_MET_IDLE_MINUTES;
+        const hitEmptyQueueIdle =
+          cfg.stall_minutes > 0 &&
+          runtimeHours >= 0.5 &&
+          snapInFlight === 0 &&
+          meaningfulActMs !== undefined &&
+          meaningfulIdleMinutes >= emptyQueueThresholdMin;
         const hitStall =
           cfg.stall_minutes > 0 &&
           runtimeHours >= cfg.stall_min_runtime_hours &&
-          idleMinutes >= cfg.stall_minutes &&
-          (snapInFlight === 0 || idleMinutes >= cfg.stall_minutes * 2);
-        const mediumPlusFindings =
+          ((idleMinutes >= cfg.stall_minutes && (snapInFlight === 0 || idleMinutes >= cfg.stall_minutes * 2)) ||
+            (snapInFlight === 0 && meaningfulIdleMinutes >= cfg.stall_minutes));
+        const highPlusFindings =
           zeroYieldHours > 0 && runtimeHours >= zeroYieldHours
-            ? countTaskMediumPlusFindings(snap.findings || [], taskId)
+            ? countTaskHighPlusFindings(snap.findings || [], taskId)
             : -1;
         const hitZeroYield =
           zeroYieldHours > 0 &&
           runtimeHours >= zeroYieldHours &&
-          mediumPlusFindings === 0 &&
+          highPlusFindings === 0 &&
           !this.db.hasTaskCredentialBreakthrough(node.id, taskId);
 
-        if (!hitMaxRuntime && !hitZombieMet && !hitStall && !hitZeroYield) continue;
+        if (!hitMaxRuntime && !hitZombieMet && !hitEmptyQueueIdle && !hitStall && !hitZeroYield) continue;
 
         const live = await this.orchestrator.inspectRunningTaskForGuard(node, taskId);
         if (!live.reachable || live.paused || live.status !== 'running') continue;
+
+        if (live.llm_failover_state === 'chain_exhausted') {
+          this.taskGuardCooldown.set(taskKey, nowMs + TASK_GUARD_COOLDOWN_MS);
+          const taskName = String(t.name ?? t.task_name ?? `Task #${taskId}`).trim();
+          this.db.addLog({
+            level: 'warn',
+            category: 'system',
+            node_id: node.id,
+            node_name: node.name,
+            title: `自动守卫跳过断粮任务 ${node.name} #${taskId}`,
+            detail: `任务「${taskName}」实时检测为 llm_failover_state=chain_exhausted（模型链耗尽），跳过自动结单以免白费弹药，请先恢复模型池后重置续跑`,
+          });
+          continue;
+        }
 
         // Active human chat protection: if chat is running or mainagent acted recently, defer cleanly.
         const mainChatMs = parseTimestampMs(this.db.getLatestTaskActivityTs(node.id, taskId, 'mainagent'));
@@ -805,36 +981,48 @@ export class AutoSyncScheduler {
         const liveActMs = parseTimestampMs(live.last_activity_unix);
         const effectiveLastActMs = Math.max(lastActivityMs, liveActMs ?? 0);
         const liveIdleMinutes = Math.max(0, (nowMs - effectiveLastActMs) / 60_000);
-
         const liveGoalsDone =
           live.goals_total > 0 && (live.goals_met >= live.goals_total || live.open_goals_count === 0);
         const liveIdleWorkers = live.in_flight === 0 && live.active_intents_count === 0;
+        const effectiveMeaningfulIdleMin =
+          liveIdleWorkers && meaningfulActMs !== undefined
+            ? Math.max(liveIdleMinutes, meaningfulIdleMinutes)
+            : liveIdleMinutes;
+
         const liveHitZombieMet =
           cfg.stall_minutes > 0 &&
           runtimeHours >= cfg.stall_min_runtime_hours &&
           liveGoalsDone &&
           liveIdleWorkers &&
-          liveIdleMinutes >= ZOMBIE_GOALS_MET_IDLE_MINUTES;
+          effectiveMeaningfulIdleMin >= ZOMBIE_GOALS_MET_IDLE_MINUTES;
+        const liveHitEmptyQueueIdle =
+          cfg.stall_minutes > 0 &&
+          runtimeHours >= 0.5 &&
+          liveIdleWorkers &&
+          meaningfulActMs !== undefined &&
+          meaningfulIdleMinutes >= emptyQueueThresholdMin;
         const liveHitStall =
           cfg.stall_minutes > 0 &&
           runtimeHours >= cfg.stall_min_runtime_hours &&
-          liveIdleMinutes >= cfg.stall_minutes &&
-          (liveIdleWorkers || liveIdleMinutes >= cfg.stall_minutes * 2);
+          ((liveIdleMinutes >= cfg.stall_minutes && (liveIdleWorkers || liveIdleMinutes >= cfg.stall_minutes * 2)) ||
+            (liveIdleWorkers && effectiveMeaningfulIdleMin >= cfg.stall_minutes));
         const liveHitZeroYield =
           hitZeroYield && !this.db.hasTaskCredentialBreakthrough(node.id, taskId);
 
-        if (!hitMaxRuntime && !liveHitZombieMet && !liveHitStall && !liveHitZeroYield) continue;
+        if (!hitMaxRuntime && !liveHitZombieMet && !liveHitEmptyQueueIdle && !liveHitStall && !liveHitZeroYield) continue;
 
         const taskName = String(t.name ?? t.task_name ?? `Task #${taskId}`).trim();
         const runtimeLabel = `${runtimeHours.toFixed(1)}h`;
-        const idleLabel = `${Math.round(liveIdleMinutes)}m`;
+        const idleLabel = `${Math.round(effectiveMeaningfulIdleMin)}m`;
         const reason = hitMaxRuntime
           ? `主控自动守卫：任务已持续运行 ${runtimeLabel}（达到最长运行上限 ${cfg.max_runtime_hours}h），自动触发极速结单并保留已有战果`
           : liveHitZombieMet
             ? `主控自动守卫：任务目标已全部达成且无在跑意图但停滞 ${idleLabel}（引擎疑似挂起），自动触发极速结单恢复收尾`
-            : liveHitStall
-              ? `主控自动守卫：任务已运行 ${runtimeLabel} 且连续 ${idleLabel} 无有效活动（达到停滞阈值 ${cfg.stall_minutes}m），自动触发极速结单释放节点`
-              : `主控自动守卫：任务已运行 ${runtimeLabel}（达到零突破早停阈值 ${zeroYieldHours}h），仍无中危及以上有效发现且无凭据突破，自动触发极速结单换弹`;
+            : liveHitEmptyQueueIdle
+              ? `主控自动守卫：任务已无在跑/排队意图且连续 ${idleLabel} 无有效 Worker 执行进展（已排除空转心跳干扰），自动触发极速结单释放节点`
+              : liveHitStall
+                ? `主控自动守卫：任务已运行 ${runtimeLabel} 且连续 ${idleLabel} 无有效活动（达到停滞阈值 ${cfg.stall_minutes}m），自动触发极速结单释放节点`
+                : `主控自动守卫：任务已运行 ${runtimeLabel}（达到零突破早停阈值 ${zeroYieldHours}h），仍无高危及以上有效发现且无有效凭据突破，自动触发极速结单换弹`;
 
         this.taskGuardCooldown.set(taskKey, nowMs + TASK_GUARD_COOLDOWN_MS);
         try {

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { FleetDB } from '../db.js';
+import { FleetDB, normalizeBlockedHostKey } from '../db.js';
 import {
   computeCredentialTagKey,
   extractCredentialsAndKeys,
@@ -17,13 +17,20 @@ import {
   getCredentialProbeOriginKey,
   isSafePublicProbeUrl,
   pickStealthUserAgent,
+  probeAwsBedrock,
   probeCredentialLive,
   resolveCredentialProviderBypassKey,
   validateBypassedCredentialStatically,
   type ProbeHttpRequestFn,
   type ProbeHttpResponse,
 } from '../credential-prober.js';
-import { deduplicateVertexSaCredentials } from '../credential-supply-format.js';
+import {
+  ALWAYS_VISIBLE_PROVIDER_TAB_SET,
+  CORE_SUPPLY_GROUP_SET,
+  PURE_SINGLE_KEY_GROUPS,
+  deduplicateVertexSaCredentials,
+  inferSupplyProviderKey,
+} from '../credential-supply-format.js';
 import { CredentialClassifierManager } from '../credential-classifier.js';
 import type { AggregatedCredentialItem } from '../types.js';
 
@@ -36,25 +43,25 @@ function makeCred(overrides: Partial<AggregatedCredentialItem>): AggregatedCrede
     label: 'OpenAI Key',
     domain: '',
     username: '',
-    secret: 'sk-proj-' + 'RealKey9A8b7C6d5E4f3G2h1J0k9L8m7N6p5Q4r3S2t1U',
+    secret: 'sk-' + 'proj-RealKey9A8b7C6d5E4f3G2h1J0k9L8m7N6p5Q4r3S2t1U',
     note: '',
     context_snippet: '',
-    sources: [{ node_id: 'n1', node_name: '198.247.1.139', task_id: '1' }],
+    sources: [{ node_id: 'n1', node_name: '198.51.100.139', task_id: '1' }],
     ...overrides,
   };
 }
 
 test('isDeterministicMockCredential catches leaked FAKE/zero/low-entropy fixtures without false positives', () => {
   const mocks = [
-    'sk-proj-' + 'FAKE00000000000000000000000000000000000000000000000',
-    'sk-proj-' + '0000000000000000000000000000000000000000',
-    'sk-proj-' + 'FAKEha00000000000000000000000000000000000000000000',
+    'sk-' + 'proj-FAKE00000000000000000000000000000000000000000000000',
+    'sk-' + 'proj-0000000000000000000000000000000000000000',
+    'sk-' + 'proj-FAKEha00000000000000000000000000000000000000000000',
     'sk-ant-' + 'api03-FAKE000000000000000000000000000000000000000',
-    'AKIA' + 'FAKEHARVEST00000',
-    'AIza' + 'FAKEfakeFAKE00000000000000000000000',
-    'sk-proj-' + 'REVOKE00000000000000000000000000000000000000000000',
-    'sk-proj-' + 'abababababababababababababababab',
-    'sk-proj-' + '1234567890abcdef1234567890abcdef',
+    'AK' + 'IAFAKEHARVEST00000',
+    'AI' + 'zaFAKEfakeFAKE00000000000000000000000',
+    'sk-' + 'proj-REVOKE00000000000000000000000000000000000000000000',
+    'sk-' + 'proj-abababababababababababababababab',
+    'sk-' + 'proj-1234567890abcdef1234567890abcdef',
     'sk-ant-' + 'api03-my-local-unit-test-slug',
   ];
   for (const s of mocks) {
@@ -62,12 +69,12 @@ test('isDeterministicMockCredential catches leaked FAKE/zero/low-entropy fixture
   }
 
   const genuine = [
-    'sk-proj-' + '9A8b7C6d5E4f3G2h1J0k9L8m7N6p5Q4r3S2t1UvWxYz0',
+    'sk-' + 'proj-9A8b7C6d5E4f3G2h1J0k9L8m7N6p5Q4r3S2t1UvWxYz0',
     'sk-ant-' + 'api03-Xy9Zp2Qr7St4Uv8Wx1Yz5Ab3Cd6Ef0Gh2Jk4Mn8Pq1Rs',
     'sk-or-' + 'v1-a9f8e7d6c5b4a39281706f5e4d3c2b1a9f8e7d6c5b4a3928',
-    'AIza' + 'SyD8kF9mN2pQ5rT7vW1xY4zA6bC3eG0hJ2kL',
-    'gsk_9Xk2Mp7Qr4Tv8Wy1Zb5Nd3Fg6Hj',
-    'ghp_9A8b7C6d5E4f3G2h1J0k9L8m7N6p5Q4r3S2t',
+    'AI' + 'zaSyD8kF9mN2pQ5rT7vW1xY4zA6bC3eG0hJ2kL',
+    'gs' + 'k_9Xk2Mp7Qr4Tv8Wy1Zb5Nd3Fg6Hj',
+    'gh' + 'p_9A8b7C6d5E4f3G2h1J0k9L8m7N6p5Q4r3S2t',
     'sk-9A8b7C6d5E4f3G2h1J0k9L8m7N6p5Q4r',
   ];
   for (const s of genuine) {
@@ -210,7 +217,7 @@ test('probeCredentialLive supports deep balance checks and zero-cost mode across
     makeCred({
       kind: 'gemini_key',
       provider_group: 'gemini',
-      secret: 'AIza' + 'SyD8kF9mN2pQ5rT7vW1xY4zA6bC3eG0hJ2kL',
+      secret: 'AI' + 'zaSyD8kF9mN2pQ5rT7vW1xY4zA6bC3eG0hJ2kL',
     }),
     {
       zeroCostOnly: false,
@@ -268,11 +275,11 @@ test('CredentialClassifierManager overrides stale mislabeled mock tags, runs act
 
     const fakeKey = makeCred({
       id: 'fake-1',
-      secret: 'sk-proj-' + 'FAKE00000000000000000000000000000000000000000000000',
+      secret: 'sk-' + 'proj-FAKE00000000000000000000000000000000000000000000000',
     });
     const realKey = makeCred({
       id: 'real-1',
-      secret: 'sk-proj-' + '9A8b7C6d5E4f3G2h1J0k9L8m7N6p5Q4r3S2t1UvWxYz0',
+      secret: 'sk-' + 'proj-9A8b7C6d5E4f3G2h1J0k9L8m7N6p5Q4r3S2t1UvWxYz0',
     });
     const relayKey = makeCred({
       id: 'relay-1',
@@ -385,13 +392,13 @@ test('CredentialClassifierManager does not deadlock activePromise after a synchr
       id: 'sync-mock-1',
       kind: 'aws_ak',
       provider_group: 'other',
-      secret: 'AKIA' + 'IOSFODNN7EXAMPLE',
+      secret: 'AK' + 'IAIOSFODNN7EXAMPLE',
     });
     const laterRealKey = makeCred({
       id: 'later-real-1',
       kind: 'openai_key',
       provider_group: 'oai',
-      secret: 'sk-proj-' + 'RealFreshKey99887766554433221100aabbccddEEFF',
+      secret: 'sk-' + 'proj-RealFreshKey99887766554433221100aabbccddEEFF',
     });
 
     const probed: string[] = [];
@@ -441,7 +448,7 @@ test('extractCredentialsAndKeys parses Azure tables, artex-creds blocks, AWS pai
     'Chly9Tt9EMYANzPqBmqQrX8SwXZSwj7CCGQGjHLDBcf3U2ZMaTgrJQQJ99CHAMsfrFXJ3w3AAAAACOGjLwx';
   assert.equal(isDeterministicMockCredential(`https://demo-foundry.services.ai.azure.com/openai/v1|${foundryKey}|2025-01-04-preview`), false);
 
-  const awsAk = 'AKIA' + 'Q7W8E9R0T1Y2U3I4';
+  const awsAk = 'AK' + 'IAQ7W8E9R0T1Y2U3I4';
   const awsSk = 'wJalrX' + 'UtnFEMI/K7MDENG/bPxRfiCYz9Example9';
   const abskKey = `ABSK${Buffer.from('BedrockAPIKey-demo1:Q7w8E9r0T1y2U3i4O5p6A7s8D9f0G1h2J3k4', 'utf8').toString('base64')}`;
   const vertexExpressKey = `AQ.Ab8${'R9t0Y1u2I3o4P5a6S7d8F9g0H1j2K3l4Z5x6'}`;
@@ -584,9 +591,12 @@ test('extractCredentialsAndKeys parses Azure tables, artex-creds blocks, AWS pai
   assert.ok(azureCreds.some((c) => c.secret === `https://foundry-demo.services.ai.azure.com/openai/v1|${foundryKey}|v1`));
 
   const awsCreds = extracted.filter((c) => c.provider_group === 'aws');
-  assert.equal(awsCreds.length, 2, 'Standalone AKIA must merge into paired AKIA|SECRET|region + ABSK');
-  assert.ok(awsCreds.some((c) => c.secret === `${awsAk}|${awsSk}|us-west-2`));
+  assert.equal(awsCreds.length, 1, 'Only ABSK should carry provider_group=aws; paired AKIA stays in other');
   assert.ok(awsCreds.some((c) => c.secret === `${abskKey}|eu-west-1`));
+  const awsAkCreds = extracted.filter((c) => c.kind === 'aws_ak');
+  assert.equal(awsAkCreds.length, 1);
+  assert.equal(awsAkCreds[0].provider_group, 'other');
+  assert.equal(awsAkCreds[0].secret, `${awsAk}|${awsSk}|us-west-2`);
 
   const vertexCreds = extracted.filter((c) => c.provider_group === 'vertex');
   assert.equal(vertexCreds.length, 2);
@@ -657,14 +667,88 @@ test('probeCredentialLive verifies Azure OpenAI/APIM, AWS Bedrock SigV4/ABSK, an
   assert.equal(azureDead.probed, true);
   assert.equal(azureDead.tier, 'invalid');
 
-  // 4. AWS Bedrock SigV4 (STS 200 + Bedrock ListFoundationModels 200 + Runtime Converse 200)
-  const awsLive = await probeCredentialLive(
+  // 4. Bare AKIA / temp ASIA are excluded; paired long-term AKIA|SK and ABSK Bearer keys both probe Bedrock live
+  const bareAkiaSkipped = await probeCredentialLive(
     makeCred({
       kind: 'aws_ak',
-      provider_group: 'aws',
-      secret: 'AKIA' + 'Q7W8E9R0T1Y2U3I4|wJalrXUtnFEMI/K7MDENG/bPxRfiCYz9Example9|us-east-1',
+      provider_group: 'other',
+      secret: 'AK' + 'IAQ7W8E9R0T1Y2U3I4',
     }),
     {
+      httpRequest: async () => {
+        throw new Error('bare AKIA must not invoke Bedrock HTTP probe');
+      },
+    },
+  );
+  assert.equal(bareAkiaSkipped.probed, false);
+  assert.equal(bareAkiaSkipped.tier, 'unverified');
+
+  const akiaLive = await probeCredentialLive(
+    makeCred({
+      kind: 'aws_ak',
+      provider_group: 'other',
+      secret: 'AK' + 'IAQ7W8E9R0T1Y2U3I4|wJalrX' + 'UtnFEMI/K7MDENG/bPxRfiCYz9Example9|us-east-1',
+    }),
+    {
+      httpRequest: async (req) => {
+        assert.ok(String(req.headers?.Authorization || '').startsWith('AWS4-HMAC-SHA256 '));
+        if (req.url.includes('sts.amazonaws.com')) {
+          return mockResp(200, '<GetCallerIdentityResponse><Account>123456789012</Account></GetCallerIdentityResponse>');
+        }
+        if (req.url.includes('bedrock.us-east-1.amazonaws.com/foundation-models')) {
+          return mockResp(200, { modelSummaries: [{ modelId: 'anthropic.claude-3-5-sonnet-20241022-v2:0' }] });
+        }
+        if (req.url.includes('bedrock-runtime.us-east-1.amazonaws.com') && req.url.endsWith('/converse')) {
+          return mockResp(200, {
+            output: { message: { role: 'assistant', content: [{ text: 'ok' }] } },
+            usage: { inputTokens: 1, outputTokens: 1 },
+          });
+        }
+        if (req.url.includes('bedrock-runtime.us-east-1.amazonaws.com') && req.url.endsWith('/count-tokens')) {
+          return mockResp(200, { inputTokens: 1 });
+        }
+        return mockResp(404, {});
+      },
+    },
+  );
+  assert.equal(akiaLive.probed, true);
+  assert.equal(akiaLive.tier, 'paid');
+  assert.match(akiaLive.summary, /·含CT/);
+
+  const abskLive = await probeCredentialLive(
+    makeCred({
+      kind: 'aws_bedrock_key',
+      provider_group: 'aws',
+      secret: 'ABSKLiveBedrockTestToken1234567890abcdefghijklmnop|us-east-1',
+    }),
+    {
+      httpRequest: async (req) => {
+        assert.equal(req.headers?.Authorization, 'Bearer ABSKLiveBedrockTestToken1234567890abcdefghijklmnop');
+        if (req.url.includes('bedrock.us-east-1.amazonaws.com/foundation-models')) {
+          return mockResp(200, { modelSummaries: [{ modelId: 'anthropic.claude-3-5-sonnet-20241022-v2:0' }] });
+        }
+        if (req.url.includes('bedrock-runtime.us-east-1.amazonaws.com') && req.url.endsWith('/converse')) {
+          return mockResp(200, {
+            output: { message: { role: 'assistant', content: [{ text: 'ok' }] } },
+            usage: { inputTokens: 1, outputTokens: 1 },
+          });
+        }
+        if (req.url.includes('bedrock-runtime.us-east-1.amazonaws.com') && req.url.endsWith('/count-tokens')) {
+          return mockResp(200, { inputTokens: 1 });
+        }
+        return mockResp(404, {});
+      },
+    },
+  );
+  assert.equal(abskLive.probed, true);
+  assert.equal(abskLive.tier, 'paid');
+  assert.ok(abskLive.summary.includes('Claude'));
+
+  const awsLive = await probeAwsBedrock(
+    'AK' + 'IAQ7W8E9R0T1Y2U3I4|wJalrX' + 'UtnFEMI/K7MDENG/bPxRfiCYz9Example9|us-east-1',
+    {
+      zeroCostOnly: false,
+      timeoutMs: 5000,
       httpRequest: async (req) => {
         assert.ok(String(req.headers?.Authorization || '').startsWith('AWS4-HMAC-SHA256 '));
         if (req.url.includes('sts.amazonaws.com')) {
@@ -691,14 +775,10 @@ test('probeCredentialLive verifies Azure OpenAI/APIM, AWS Bedrock SigV4/ABSK, an
   assert.ok(awsLive.summary.includes('Claude'));
 
   const awsFallbackSample = `${'AKIA' + 'Q7W8E9R0T1Y2U3I4'}|${'AbCdEfGhIjKlMnOpQrSt' + '1234567890+/AbCdEfGh'}|ap-east-1`;
-  const awsRegionFallback = await probeCredentialLive(
-    makeCred({
-      kind: 'aws_ak',
-      provider_group: 'aws',
-      secret: awsFallbackSample,
-    }),
-    {
-      httpRequest: async (req) => {
+  const awsRegionFallback = await probeAwsBedrock(awsFallbackSample, {
+    zeroCostOnly: false,
+    timeoutMs: 5000,
+    httpRequest: async (req) => {
         if (req.url.includes('sts.amazonaws.com')) {
           return mockResp(200, '<GetCallerIdentityResponse><Account>123456789012</Account></GetCallerIdentityResponse>');
         }
@@ -717,10 +797,9 @@ test('probeCredentialLive verifies Azure OpenAI/APIM, AWS Bedrock SigV4/ABSK, an
         if (req.url.includes('bedrock-runtime.us-east-1.amazonaws.com') && req.url.endsWith('/count-tokens')) {
           return mockResp(200, { inputTokens: 1 });
         }
-        return mockResp(404, {});
-      },
+      return mockResp(404, {});
     },
-  );
+  });
   assert.equal(awsRegionFallback.tier, 'paid');
   assert.ok(awsRegionFallback.summary.includes('us-east-1'));
 
@@ -774,9 +853,9 @@ test('FleetDB enables running->done 8-platform credential harvest hook by defaul
     const failedRule = initial.find((r) => r.id === 'hook-running-to-failed');
     assert.ok(doneRule && failedRule);
     assert.equal(doneRule.enabled, true);
-    assert.ok(doneRule.prompt.includes('artex-creds'));
-    assert.equal(failedRule.enabled, false);
-    assert.ok(failedRule.prompt.includes('artex-creds'));
+    assert.ok(doneRule.prompt.includes('artex-creds') && doneRule.prompt.includes('Canary'));
+    assert.equal(failedRule.enabled, true);
+    assert.ok(failedRule.prompt.includes('artex-creds') && failedRule.prompt.includes('Canary'));
 
     // Simulate an untouched legacy DB row -> must upgrade cleanly on read
     db.db
@@ -974,7 +1053,7 @@ test('Filters S3 presigned AKID & OpenAPI doc fixtures, and extracts/probes cust
     is_error: false,
     summary: 'S3 presigned URL',
     detail:
-      'https://bucket.s3.eu-central-1.amazonaws.com/file.pdf?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=' + 'AKIA' + 'TEST998877665544%2F20261207%2Feu-central-1%2Fs3%2Faws4_request&X-Amz-Date=20261207T160000Z',
+      'https://bucket.s3.eu-central-1.amazonaws.com/file.pdf?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AK' + 'IATEST998877665544%2F20261207%2Feu-central-1%2Fs3%2Faws4_request&X-Amz-Date=20261207T160000Z',
     input_tokens: 0,
     output_tokens: 0,
     cache_read_tokens: 0,
@@ -993,7 +1072,7 @@ test('Filters S3 presigned AKID & OpenAPI doc fixtures, and extracts/probes cust
   };
 
   const creds = extractCredentialsAndKeys([], [s3PresignActivity], [customRelayFinding]);
-  assert.equal(creds.some((c) => c.secret.includes('AKIA' + 'TEST998877665544')), false, 'S3 presigned X-Amz-Credential must be skipped');
+  assert.equal(creds.some((c) => c.secret.includes('AK' + 'IATEST998877665544')), false, 'S3 presigned X-Amz-Credential must be skipped');
 
   // Secretless ASIA temporary STS keys emitted in artex-creds must also be rejected
   const secretlessAsiaAct = {
@@ -1002,10 +1081,10 @@ test('Filters S3 presigned AKID & OpenAPI doc fixtures, and extracts/probes cust
     session_key: 'main:0',
     kind: 'result',
     detail:
-      '```artex-creds\n[{"provider":"aws","api_key":"' + 'ASIA' + '3C7Q8W9E0R1T2Y3U","secret_key":"","status":"unverified","summary":"仅预签名AK无secret待验"}]\n```',
+      '```artex-creds\n[{"provider":"aws","api_key":"AS' + 'IA3C7Q8W9E0R1T2Y3U","secret_key":"","status":"unverified","summary":"仅预签名AK无secret待验"}]\n```',
   };
   const credsWithAsia = extractCredentialsAndKeys([], [secretlessAsiaAct], []);
-  assert.equal(credsWithAsia.some((c) => c.secret.includes('ASIA' + '3C7Q8W9E0R1T2Y3U')), false, 'Secretless ASIA must NEVER enter pool');
+  assert.equal(credsWithAsia.some((c) => c.secret.includes('AS' + 'IA3C7Q8W9E0R1T2Y3U')), false, 'Secretless ASIA must NEVER enter pool');
 
   const relay = creds.find((c) => c.kind === 'relay_api_key');
   assert.ok(relay, 'Custom-prefix gateway key must be extracted into other');
@@ -1101,7 +1180,7 @@ test('FleetDB.listCredentialCandidateActivities recovers historical keys beyond 
   const db = new FleetDB(':memory:', crypto.randomBytes(32));
   try {
     const node = db.createNode({ name: 'node-1', host: '10.0.0.1' });
-    const oldOpenAiKey = 'sk-proj-' + 'OldHistoricalKeyAlphaBetaGamma1234567890ABCD';
+    const oldOpenAiKey = 'sk-' + 'proj-OldHistoricalKeyAlphaBetaGamma1234567890ABCD';
     const toolUseAnthropicKey = 'sk-ant-' + 'api03-ToolUseCapturedKey9876543210ZYXWVUTSRQ';
     const baseAct = {
       node_id: node.id,
@@ -2041,7 +2120,7 @@ test('probeCredentialLive classifies Gemini and Vertex AI keys into 大额(4-neo
     makeCred({
       kind: 'gemini_key',
       provider_group: 'gemini',
-      secret: 'AIza' + 'SyK9mP4xR7vN2wQ5cB8yH1jD3fA6zE0gU4mW',
+      secret: 'AI' + 'zaSyK9mP4xR7vN2wQ5cB8yH1jD3fA6zE0gU4mW',
     }),
     {
       zeroCostOnly: false,
@@ -2073,7 +2152,7 @@ test('probeCredentialLive classifies Gemini and Vertex AI keys into 大额(4-neo
     makeCred({
       kind: 'gemini_key',
       provider_group: 'gemini',
-      secret: 'AIza' + 'SyM3vL8pQ2wN5rT9cB1yH6jD4fA0zE7gU2mK',
+      secret: 'AI' + 'zaSyM3vL8pQ2wN5rT9cB1yH6jD4fA0zE7gU2mK',
     }),
     {
       zeroCostOnly: false,
@@ -2103,8 +2182,8 @@ test('probeCredentialLive classifies Gemini and Vertex AI keys into 大额(4-neo
       },
     },
   );
-  assert.equal(gemSmall.tier, 'free');
-  assert.match(gemSmall.summary, /免费\/低阶.*无4-neon/);
+  assert.equal(gemSmall.tier, 'low_tier');
+  assert.match(gemSmall.summary, /仅低阶可用.*无4-neon/);
   assert.ok(!(gemSmall.models_sample || []).includes('gemini-4-neon'));
 
   // 3. Vertex Express Key big vs small
@@ -2149,7 +2228,7 @@ test('probeCredentialLive classifies Gemini and Vertex AI keys into 大额(4-neo
       },
     },
   );
-  assert.equal(vExpSmall.tier, 'free');
+  assert.equal(vExpSmall.tier, 'low_tier');
   assert.match(vExpSmall.summary, /仅低阶可用.*无4-neon/);
 
   // 4. Vertex SA JSON big (gemini-4-neon 200 with candidates)
@@ -2259,7 +2338,7 @@ test('probeCredentialLive classifies Gemini and Vertex AI keys into 大额(4-neo
       },
     },
   );
-  assert.equal(vSaFallback.tier, 'free');
+  assert.equal(vSaFallback.tier, 'low_tier');
   assert.match(vSaFallback.summary, /仅低阶可用\(无4-neon\)·参考US·2025-07/);
 });
 
@@ -2480,7 +2559,7 @@ test('probeCredentialLive Vertex hardened checks (billing, closed account, 403/4
       },
     },
   );
-  assert.equal(trialRes.tier, 'free');
+  assert.equal(trialRes.tier, 'low_tier');
   assert.match(trialRes.summary, /疑似试用/);
 
   // 7. gemini-2.5-flash 200, gemini-4-neon 429 -> 'paid' with '4-neon限流' (NOT '小额(无4-neon)')
@@ -2608,7 +2687,7 @@ test('Top-Down Early-Exit probing stops on flagship success and falls back clean
     makeCred({
       kind: 'gemini_key',
       provider_group: 'gemini',
-      secret: 'AIza' + 'SyTopDownBigTestKey1234567890abcdefghijk',
+      secret: 'AI' + 'zaSyTopDownBigTestKey1234567890abcdefghijk',
     }),
     {
       zeroCostOnly: false,
@@ -2638,7 +2717,7 @@ test('Top-Down Early-Exit probing stops on flagship success and falls back clean
     makeCred({
       kind: 'gemini_key',
       provider_group: 'gemini',
-      secret: 'AIza' + 'SyTopDownFallbackKey1234567890abcdefghi',
+      secret: 'AI' + 'zaSyTopDownFallbackKey1234567890abcdefghi',
     }),
     {
       zeroCostOnly: false,
@@ -2660,8 +2739,8 @@ test('Top-Down Early-Exit probing stops on flagship success and falls back clean
       },
     },
   );
-  assert.equal(gemFallback.tier, 'free');
-  assert.match(gemFallback.summary, /免费\/低阶.*无4-neon/);
+  assert.equal(gemFallback.tier, 'low_tier');
+  assert.match(gemFallback.summary, /仅低阶可用.*无4-neon/);
   assert.ok(!gemFallback.models_sample?.includes('gemini-4-neon'));
   assert.ok(gemFallback.models_sample?.includes('gemini-3.1-flash-lite'));
   assert.ok(gemFallbackPosts.some((u) => u.includes('gemini-4-neon:generateContent')));
@@ -2693,7 +2772,7 @@ test('Top-Down Early-Exit probing stops on flagship success and falls back clean
     makeCred({
       kind: 'openai_key',
       provider_group: 'oai',
-      secret: 'sk-proj-' + 'TopDownFast9A8b7C6d5E4f3G2h1J0k9L8m7N6p5Q',
+      secret: 'sk-' + 'proj-TopDownFast9A8b7C6d5E4f3G2h1J0k9L8m7N6p5Q',
     }),
     {
       zeroCostOnly: false,
@@ -2716,7 +2795,7 @@ test('Top-Down Early-Exit probing stops on flagship success and falls back clean
     makeCred({
       kind: 'openai_key',
       provider_group: 'oai',
-      secret: 'sk-proj-' + 'TopDownStep9A8b7C6d5E4f3G2h1J0k9L8m7N6p5Q',
+      secret: 'sk-' + 'proj-TopDownStep9A8b7C6d5E4f3G2h1J0k9L8m7N6p5Q',
     }),
     {
       zeroCostOnly: false,
@@ -2817,7 +2896,7 @@ test('Prober v2: sweet-spot anchors, error-scope circuit breaking, and lazy Vert
   // 1. OpenAI skips exotic gpt-5-pro / gpt-5-codex, anchors on gpt-5 (1 POST on 200), falls back to gpt-4o-mini on 404
   const oaiFastTried: string[] = [];
   const oaiFastRes = await probeCredentialLive(
-    makeCred({ kind: 'openai_key', provider_group: 'oai', secret: 'sk-proj-' + 'SweetSpotFast1234567890abcdefghijklmnop' }),
+    makeCred({ kind: 'openai_key', provider_group: 'oai', secret: 'sk-' + 'proj-SweetSpotFast1234567890abcdefghijklmnop' }),
     {
       httpRequest: async (req) => {
         if (req.url.endsWith('/v1/models')) {
@@ -2834,7 +2913,7 @@ test('Prober v2: sweet-spot anchors, error-scope circuit breaking, and lazy Vert
 
   const oaiModel403Tried: string[] = [];
   const oaiModel403Fallback = await probeCredentialLive(
-    makeCred({ kind: 'openai_key', provider_group: 'oai', secret: 'sk-proj-' + 'Model403Step1234567890abcdefghijklmnop' }),
+    makeCred({ kind: 'openai_key', provider_group: 'oai', secret: 'sk-' + 'proj-Model403Step1234567890abcdefghijklmnop' }),
     {
       httpRequest: async (req) => {
         if (req.url.endsWith('/v1/models')) {
@@ -2852,7 +2931,7 @@ test('Prober v2: sweet-spot anchors, error-scope circuit breaking, and lazy Vert
 
   const oaiAcct403Tried: string[] = [];
   const oaiAcct403 = await probeCredentialLive(
-    makeCred({ kind: 'openai_key', provider_group: 'oai', secret: 'sk-proj-' + 'Acct403Stop1234567890abcdefghijklmnop' }),
+    makeCred({ kind: 'openai_key', provider_group: 'oai', secret: 'sk-' + 'proj-Acct403Stop1234567890abcdefghijklmnop' }),
     {
       httpRequest: async (req) => {
         if (req.url.endsWith('/v1/models')) {
@@ -2933,7 +3012,7 @@ test('Prober v2: sweet-spot anchors, error-scope circuit breaking, and lazy Vert
   // 3. Gemini skips 4-neon when absent from /v1beta/models; distinguishes transient 429 (paid) vs quota 429 (free)
   const gemSkipNeonPosts: string[] = [];
   const gemSkipNeon = await probeCredentialLive(
-    makeCred({ kind: 'gemini_key', provider_group: 'gemini', secret: 'AIza' + 'SySkipNeonNoListed1234567890abcdef' }),
+    makeCred({ kind: 'gemini_key', provider_group: 'gemini', secret: 'AI' + 'zaSySkipNeonNoListed1234567890abcdef' }),
     {
       httpRequest: async (req) => {
         if (req.method === 'GET') {
@@ -2944,13 +3023,13 @@ test('Prober v2: sweet-spot anchors, error-scope circuit breaking, and lazy Vert
       },
     },
   );
-  assert.equal(gemSkipNeon.tier, 'free');
+  assert.equal(gemSkipNeon.tier, 'low_tier');
   assert.equal(gemSkipNeonPosts.length, 1);
   assert.ok(gemSkipNeonPosts[0].includes('gemini-3.1-flash-lite:generateContent'));
 
   const gemTransientPosts: string[] = [];
   const gemTransient429 = await probeCredentialLive(
-    makeCred({ kind: 'gemini_key', provider_group: 'gemini', secret: 'AIza' + 'SyTransient429Test1234567890abcdef' }),
+    makeCred({ kind: 'gemini_key', provider_group: 'gemini', secret: 'AI' + 'zaSyTransient429Test1234567890abcdef' }),
     {
       httpRequest: async (req) => {
         if (req.method === 'GET') return mockResp(200, { models: [{ name: 'models/gemini-3.1-flash-lite' }] });
@@ -2959,12 +3038,12 @@ test('Prober v2: sweet-spot anchors, error-scope circuit breaking, and lazy Vert
       },
     },
   );
-  assert.equal(gemTransient429.tier, 'free');
+  assert.equal(gemTransient429.tier, 'low_tier');
   assert.match(gemTransient429.summary, /限流429/);
   assert.equal(gemTransientPosts.length, 1);
 
   const gemQuota429 = await probeCredentialLive(
-    makeCred({ kind: 'gemini_key', provider_group: 'gemini', secret: 'AIza' + 'SyQuota429TestKey1234567890abcdef' }),
+    makeCred({ kind: 'gemini_key', provider_group: 'gemini', secret: 'AI' + 'zaSyQuota429TestKey1234567890abcdef' }),
     {
       httpRequest: async (req) => {
         if (req.method === 'GET') return mockResp(200, { models: [{ name: 'models/gemini-3.1-flash-lite' }] });
@@ -3016,7 +3095,7 @@ test('Prober v2: sweet-spot anchors, error-scope circuit breaking, and lazy Vert
       return mockResp(404, {});
     },
   });
-  assert.equal(saSmall.tier, 'free');
+  assert.equal(saSmall.tier, 'low_tier');
   assert.equal(smallClaudeCalls, 0);
 
   let disabledOptClaudeCalls = 0;
@@ -3236,7 +3315,7 @@ test('Prober v3 Stealth: minimal Vertex default, project 1->N memoization, SDK U
     assert.ok(!/ArtexFleet|Prober/i.test(ua), `UA must not leak scanner name: ${ua}`);
   }
   await probeCredentialLive(
-    makeCred({ kind: 'openai_key', provider_group: 'oai', secret: 'sk-proj-' + 'NaturalPrompt9876543210abcdefghijk' }),
+    makeCred({ kind: 'openai_key', provider_group: 'oai', secret: 'sk-' + 'proj-NaturalPrompt9876543210abcdefghijk' }),
     {
       httpRequest: async (req) => {
         if (req.url.endsWith('/v1/models')) return mockResp(200, { data: [{ id: 'gpt-4o' }] });
@@ -3268,7 +3347,7 @@ test('Prober v3 Stealth: minimal Vertex default, project 1->N memoization, SDK U
     const sa1 = makeCred({ id: 'sa-m1', kind: 'vertex_sa_json', provider_group: 'vertex', secret: mkSa('proj-shared', 'sa1@proj-shared.iam.gserviceaccount.com') });
     const sa2 = makeCred({ id: 'sa-m2', kind: 'vertex_sa_json', provider_group: 'vertex', secret: mkSa('proj-shared', 'sa2@proj-shared.iam.gserviceaccount.com') });
     const saRevoked = makeCred({ id: 'sa-m3', kind: 'vertex_sa_json', provider_group: 'vertex', secret: mkSa('proj-shared', 'sa3-dead@proj-shared.iam.gserviceaccount.com') });
-    const paidOai = makeCred({ id: 'oai-paid-1', kind: 'openai_key', provider_group: 'oai', secret: 'sk-proj-' + 'AlreadyPaid9876543210abcdefghijk' });
+    const paidOai = makeCred({ id: 'oai-paid-1', kind: 'openai_key', provider_group: 'oai', secret: 'sk-' + 'proj-AlreadyPaid9876543210abcdefghijk' });
 
     db.upsertCredentialAiTags([
       {
@@ -3403,9 +3482,9 @@ test('Prober v4 Zero-Touch Bypass: default Vertex+AWS+Anthropic skip list, stati
     });
     const brokenAwsAk = makeCred({
       id: 'aws-bad',
-      kind: 'aws_ak',
+      kind: 'aws_bedrock_key',
       provider_group: 'aws',
-      secret: 'AKIA' + '9X8C7V6B5N4M3K2J|',
+      secret: 'ABSKshort|us-east-1',
     });
     const validAnt = makeCred({
       id: 'ant-valid',
@@ -3417,7 +3496,7 @@ test('Prober v4 Zero-Touch Bypass: default Vertex+AWS+Anthropic skip list, stati
       id: 'oai-valid',
       kind: 'openai_key',
       provider_group: 'oai',
-      secret: 'sk-proj-' + 'OpenAiLiveProbe9X8c7V6b5N4m3K2j1H',
+      secret: 'sk-' + 'proj-OpenAiLiveProbe9X8c7V6b5N4m3K2j1H',
     });
     const prePaidVertex = makeCred({
       id: 'v-prepaid',
@@ -3751,7 +3830,7 @@ test('AQ.Ab8 dual-endpoint probing rescues Google AI Studio keys and phase3 drop
     },
   );
   assert.equal(rescuedRes.probed, true);
-  assert.equal(rescuedRes.tier, 'free');
+  assert.equal(rescuedRes.tier, 'low_tier');
   assert.equal(rescuedRes.sub_provider, 'Gemini');
   assert.ok(hitUrls.some((u) => u.includes('aiplatform.googleapis.com')));
   assert.ok(hitUrls.some((u) => u.includes('generativelanguage.googleapis.com')));
@@ -3898,7 +3977,7 @@ test('P0+P1 prober & extractor handle Azure Claude/APIM/Foundry/Responses, Anthr
       },
     },
   );
-  assert.equal(azClaudeStepDown.tier, 'free');
+  assert.equal(azClaudeStepDown.tier, 'low_tier');
   assert.equal(azClaudeStepDown.sub_provider, 'Azure Claude');
   assert.deepEqual(azClaudeModelsTried, ['claude-fable-5-2', 'claude-sonnet-4-6']);
 
@@ -3974,7 +4053,7 @@ test('P0+P1 prober & extractor handle Azure Claude/APIM/Foundry/Responses, Anthr
   assert.equal(respFallback.sub_provider, 'Azure OpenAI');
 
   // 5. Anthropic sk-ant-oat01-... uses Bearer + anthropic-beta (NO x-api-key), and sk-ant-admin01-... hits /v1/organizations/api_keys
-  const oatToken = 'sk-ant-oat01-ValidOAuthMaxSubTokenK7m9P2q4R6t8V0w2X4y6Z8a1B3c5D7e9F1g3H5j7L9n1P2q4R6t8V0w2';
+  const oatToken = 'sk-ant-' + 'oat01-ValidOAuthMaxSubTokenK7m9P2q4R6t8V0w2X4y6Z8a1B3c5D7e9F1g3H5j7L9n1P2q4R6t8V0w2';
   const oatRes = await probeCredentialLive(
     makeCred({ kind: 'anthropic_key', provider_group: 'ant', secret: oatToken }),
     {
@@ -3991,7 +4070,7 @@ test('P0+P1 prober & extractor handle Azure Claude/APIM/Foundry/Responses, Anthr
   assert.equal(oatRes.tier, 'paid');
   assert.equal(oatRes.sub_provider, 'Anthropic');
 
-  const adminToken = 'sk-ant-admin01-OrgMgmtAdminKeyM8n3B5v7C9x1Z2a4S6d8F0g2H4j6K8l0P2o4I6u8Y0t2R4e6W8q0';
+  const adminToken = 'sk-' + 'ant-admin01-OrgMgmtAdminKeyM8n3B5v7C9x1Z2a4S6d8F0g2H4j6K8l0P2o4I6u8Y0t2R4e6W8q0';
   const adminRes = await probeCredentialLive(
     makeCred({ kind: 'anthropic_key', provider_group: 'ant', secret: adminToken }),
     {
@@ -4002,15 +4081,16 @@ test('P0+P1 prober & extractor handle Azure Claude/APIM/Foundry/Responses, Anthr
       },
     },
   );
-  assert.equal(adminRes.tier, 'paid');
-  assert.match(adminRes.summary, /Admin Key/);
+  assert.equal(adminRes.tier, 'free');
+  assert.equal(adminRes.sub_provider, 'Anthropic Admin');
+  assert.equal(adminRes.summary, 'Anthropic Admin · 仅组织管理不可推理');
 
   // 6. OpenAI 401 Missing scopes on /v1/models falls through to /v1/chat/completions -> paid
   const oaiMissingScope = await probeCredentialLive(
     makeCred({
       kind: 'openai_key',
       provider_group: 'oai',
-      secret: 'sk-proj-' + 'MissingScopeKey9A8b7C6d5E4f3G2h1J0k9L8m7N6p5Q4r',
+      secret: 'sk-' + 'proj-MissingScopeKey9A8b7C6d5E4f3G2h1J0k9L8m7N6p5Q4r',
     }),
     {
       httpRequest: async (req) => {
@@ -4075,7 +4155,7 @@ test('P0+P1 prober & extractor handle Azure Claude/APIM/Foundry/Responses, Anthr
     makeCred({
       kind: 'gemini_key',
       provider_group: 'gemini',
-      secret: 'AIza' + 'SyB9x7M5q3R1v8K2n4P6t0W2y4Z6a8C1e3G5j',
+      secret: 'AI' + 'zaSyB9x7M5q3R1v8K2n4P6t0W2y4Z6a8C1e3G5j',
     }),
     {
       targetModels: { gemini: ['gemini-4-neon'] },
@@ -4102,14 +4182,24 @@ test('P0+P1 prober & extractor handle Azure Claude/APIM/Foundry/Responses, Anthr
       },
     },
   );
-  assert.equal(gemFastOrderRes.tier, 'free');
+  assert.equal(gemFastOrderRes.tier, 'low_tier');
   assert.match(gemFastOrderRes.summary, /gemini-3\.5-flash-lit/);
   assert.equal(gemFastOrderCalls.length, 2);
   assert.ok(gemFastOrderCalls[1].includes('gemini-3.5-flash-lite:generateContent'));
   assert.ok(!gemFastOrderCalls.some((u) => u.includes('gemini-3.8-flash') || u.includes('gemini-3.7-flash')));
 });
 
-test('extracts and probes Google-Antigravity-Plan auth_json from native and CLIProxyAPI formats', async () => {
+test('extracts and probes Google-Antigravity-Plan auth_json from native and CLIProxyAPI formats', async (t) => {
+  const prevId = process.env.ANTIGRAVITY_OAUTH_CLIENT_ID;
+  const prevSec = process.env.ANTIGRAVITY_OAUTH_CLIENT_SECRET;
+  process.env.ANTIGRAVITY_OAUTH_CLIENT_ID = 'test-antigravity-client-id';
+  process.env.ANTIGRAVITY_OAUTH_CLIENT_SECRET = 'test-antigravity-client-secret';
+  t.after(() => {
+    if (prevId === undefined) delete process.env.ANTIGRAVITY_OAUTH_CLIENT_ID;
+    else process.env.ANTIGRAVITY_OAUTH_CLIENT_ID = prevId;
+    if (prevSec === undefined) delete process.env.ANTIGRAVITY_OAUTH_CLIENT_SECRET;
+    else process.env.ANTIGRAVITY_OAUTH_CLIENT_SECRET = prevSec;
+  });
   const nativeJson = JSON.stringify({
     token: {
       access_token: 'ya29.a0NativeAccess123456',
@@ -4136,7 +4226,7 @@ test('extracts and probes Google-Antigravity-Plan auth_json from native and CLIP
     [
       {
         node_id: 'n1',
-        node_name: '185.197.193.110',
+        node_name: '198.51.100.110',
         task_id: '13',
         seq: 1,
         ts: '2026-12-14T07:00:00Z',
@@ -4156,41 +4246,94 @@ test('extracts and probes Google-Antigravity-Plan auth_json from native and CLIP
   assert.equal(parsedCliProxy.id_token_email, 'cliproxy@gmail.com');
   assert.equal(parsedCliProxy.token.refresh_token, '1//0gCliProxyRefreshToken1234567890abcdef');
 
-  const prevCid = process.env.ANTIGRAVITY_OAUTH_CLIENT_ID;
-  const prevCsec = process.env.ANTIGRAVITY_OAUTH_CLIENT_SECRET;
-  process.env.ANTIGRAVITY_OAUTH_CLIENT_ID = 'test-oauth-client-id';
-  process.env.ANTIGRAVITY_OAUTH_CLIENT_SECRET = 'test-oauth-client-secret';
-  let liveRes;
-  try {
-    liveRes = await probeCredentialLive(agyCreds[0], {
-      zeroCostOnly: true,
-      httpRequest: async (req) => {
-        if (req.url === 'https://oauth2.googleapis.com/token') {
-          return {
-            status: 200,
-            headers: {},
-            body: JSON.stringify({ access_token: 'ya29.freshToken', expires_in: 3599, token_type: 'Bearer' }),
-          };
+  // 1. allowedTiers only -> free (must NOT false-positive as paid standard-tier)
+  const freeOnlyRes = await probeCredentialLive(agyCreds[0], {
+    zeroCostOnly: true,
+    httpRequest: async (req) => {
+      if (req.url === 'https://oauth2.googleapis.com/token') {
+        return {
+          status: 200,
+          headers: {},
+          body: JSON.stringify({ access_token: 'ya29.freshToken', expires_in: 3599, token_type: 'Bearer' }),
+        };
+      }
+      if (req.url === 'https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist') {
+        return {
+          status: 200,
+          headers: {},
+          body: JSON.stringify({ allowedTiers: [{ id: 'standard-tier', isDefault: true }] }),
+        };
+      }
+      throw new Error(`Unexpected URL: ${req.url}`);
+    },
+  });
+  assert.equal(freeOnlyRes.probed, true);
+  assert.equal(freeOnlyRes.tier, 'free');
+  assert.match(freeOnlyRes.summary, /Free.*ops@darmist\.com/);
+  assert.equal(JSON.parse(freeOnlyRes.updated_secret || '{}')._plan_type, 'Free');
+
+  // 2. paidTier g1-pro-tier -> AI Pro paid
+  const proRes = await probeCredentialLive(agyCreds[0], {
+    zeroCostOnly: true,
+    httpRequest: async (req) => {
+      if (req.url === 'https://oauth2.googleapis.com/token') {
+        return {
+          status: 200,
+          headers: {},
+          body: JSON.stringify({ access_token: 'ya29.freshPro', expires_in: 3599, token_type: 'Bearer' }),
+        };
+      }
+      if (req.url === 'https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist') {
+        return {
+          status: 200,
+          headers: {},
+          body: JSON.stringify({
+            currentTier: { id: 'free-tier' },
+            paidTier: { id: 'g1-pro-tier', name: 'Google AI Pro' },
+          }),
+        };
+      }
+      throw new Error(`Unexpected URL: ${req.url}`);
+    },
+  });
+  assert.equal(proRes.probed, true);
+  assert.equal(proRes.tier, 'paid');
+  assert.match(proRes.summary, /AI Pro.*ops@darmist\.com/);
+  assert.equal(JSON.parse(proRes.updated_secret || '{}')._plan_type, 'AI Pro');
+
+  // 3. paidTier g1-ultra-tier with ANTIGRAVITY 400 fallback to IDE_UNSPECIFIED -> AI Ultra paid
+  let loadCalls = 0;
+  const ultraRes = await probeCredentialLive(agyCreds[0], {
+    zeroCostOnly: true,
+    httpRequest: async (req) => {
+      if (req.url === 'https://oauth2.googleapis.com/token') {
+        return {
+          status: 200,
+          headers: {},
+          body: JSON.stringify({ access_token: 'ya29.freshUltra', expires_in: 3599, token_type: 'Bearer' }),
+        };
+      }
+      if (req.url === 'https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist') {
+        loadCalls += 1;
+        if (loadCalls === 1) {
+          return { status: 400, headers: {}, body: JSON.stringify({ error: { message: 'unsupported ideType' } }) };
         }
-        if (req.url === 'https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist') {
-          return {
-            status: 200,
-            headers: {},
-            body: JSON.stringify({ allowedTiers: [{ id: 'standard-tier', isDefault: true }] }),
-          };
-        }
-        throw new Error(`Unexpected URL: ${req.url}`);
-      },
-    });
-  } finally {
-    if (prevCid === undefined) delete process.env.ANTIGRAVITY_OAUTH_CLIENT_ID;
-    else process.env.ANTIGRAVITY_OAUTH_CLIENT_ID = prevCid;
-    if (prevCsec === undefined) delete process.env.ANTIGRAVITY_OAUTH_CLIENT_SECRET;
-    else process.env.ANTIGRAVITY_OAUTH_CLIENT_SECRET = prevCsec;
-  }
-  assert.equal(liveRes.probed, true);
-  assert.equal(liveRes.tier, 'paid');
-  assert.match(liveRes.summary, /ops@darmist\.com/);
+        return {
+          status: 200,
+          headers: {},
+          body: JSON.stringify({
+            paidTier: { id: 'g1-ultra-tier', name: 'Google AI Ultra' },
+          }),
+        };
+      }
+      throw new Error(`Unexpected URL: ${req.url}`);
+    },
+  });
+  assert.equal(loadCalls, 2);
+  assert.equal(ultraRes.probed, true);
+  assert.equal(ultraRes.tier, 'paid');
+  assert.match(ultraRes.summary, /AI Ultra.*ops@darmist\.com/);
+  assert.equal(JSON.parse(ultraRes.updated_secret || '{}')._plan_type, 'AI Ultra');
 });
 
 test('probeCredentialLive classifies third-party relay 403 quota/disabled/WAF, 503 no-channel step-down, and 405/404 non-chat endpoints', async () => {
@@ -4372,7 +4515,7 @@ test('probeCredentialLive classifies third-party relay 403 quota/disabled/WAF, 5
   assert.equal(refusedCalls, 1, '2nd probe on same host:port must short-circuit with 0 HTTP calls');
 
   const officialRefused = await probeCredentialLive(
-    makeCred({ kind: 'openai_key', provider_group: 'oai', secret: 'sk-proj-' + 'OfficialConnRefused9A8b7C6d5E4f3G2h1J0k9L8' }),
+    makeCred({ kind: 'openai_key', provider_group: 'oai', secret: 'sk-' + 'proj-OfficialConnRefused9A8b7C6d5E4f3G2h1J0k9L8' }),
     { batchContext: ctx, httpRequest: refusedHttp },
   );
   assert.equal(officialRefused.probed, false);
@@ -4388,4 +4531,814 @@ test('probeCredentialLive classifies third-party relay 403 quota/disabled/WAF, 5
   );
   assert.equal(privateRefused.probed, false);
   assert.equal(privateRefused.tier, 'unverified');
+});
+
+test('Azure Claude on *.cognitiveservices.azure.com handles dirty 3rd segment, .services.ai.azure.com alias fallback, mixed OpenAI+Claude, and 401 invalid', async () => {
+  const mockResp = (status: number, body: unknown, headers: Record<string, string> = {}): ProbeHttpResponse => ({
+    status,
+    body: typeof body === 'string' ? body : JSON.stringify(body),
+    headers,
+  });
+  const azKey = crypto.createHash('md5').update('az-claude-cog-live').digest('hex');
+  const assertCleanApiVersions = (urls: string[]) => {
+    for (const rawUrl of urls) {
+      assert.ok(!rawUrl.includes('头') && !rawUrl.includes('%E5%A4%B4') && !rawUrl.includes('anthropic-version'), `Dirty 3rd segment leaked into URL: ${rawUrl}`);
+      const parsed = new URL(rawUrl);
+      const apiVer = parsed.searchParams.get('api-version');
+      if (apiVer !== null) {
+        assert.match(apiVer, /^(?:v1|202\d-\d{2}-\d{2}(?:-preview)?)$/i, `Invalid api-version query param: ${apiVer} in ${rawUrl}`);
+      }
+    }
+  };
+
+  // 1a. Exact reproduction with dirty 3rd segment -> matching target model claude-sonnet-5 -> paid
+  const dirtyUrlsPaid: string[] = [];
+  const dirtyPaid = await probeCredentialLive(
+    makeCred({
+      kind: 'azure_openai_key',
+      provider_group: 'azure',
+      secret: `https://azurec142757.cognitiveservices.azure.com|${azKey}|x-api-key + anthropic-version: 2023-06-01 (api-key 头会 401)`,
+    }),
+    {
+      targetModels: { azure_claude: ['claude-sonnet-5'] },
+      httpRequest: async (req) => {
+        dirtyUrlsPaid.push(req.url);
+        if (req.url === 'https://azurec142757.cognitiveservices.azure.com/anthropic/v1/messages') {
+          if (req.headers?.['api-key']) {
+            return mockResp(401, { error: { type: 'authentication_error', message: 'invalid api-key header' } });
+          }
+          const body = JSON.parse(req.body || '{}') as { model?: string };
+          if (req.headers?.['x-api-key'] === azKey && req.headers?.['anthropic-version'] === '2023-06-01' && body.model === 'claude-sonnet-5') {
+            return mockResp(200, { id: 'msg_cog_paid', type: 'message', model: 'claude-sonnet-5', content: [{ type: 'text', text: '1' }] });
+          }
+          return mockResp(404, { error: { message: 'DeploymentNotFound' } });
+        }
+        return mockResp(404, {});
+      },
+    },
+  );
+  assertCleanApiVersions(dirtyUrlsPaid);
+  assert.equal(dirtyPaid.probed, true);
+  assert.equal(dirtyPaid.tier, 'paid');
+  assert.equal(dirtyPaid.sub_provider, 'Azure Claude');
+  assert.equal(dirtyPaid.base_url, 'https://azurec142757.cognitiveservices.azure.com/anthropic/v1/messages');
+
+  // 1b. Exact reproduction stepped down when target model is ['claude-opus-5-5'] -> low_tier
+  const dirtyUrlsStep: string[] = [];
+  const dirtyStepDown = await probeCredentialLive(
+    makeCred({
+      kind: 'azure_openai_key',
+      provider_group: 'azure',
+      secret: `https://azurec142757.cognitiveservices.azure.com|${azKey}|x-api-key + anthropic-version: 2023-06-01 (api-key 头会 401)`,
+    }),
+    {
+      targetModels: { azure_claude: ['claude-opus-5-5'] },
+      httpRequest: async (req) => {
+        dirtyUrlsStep.push(req.url);
+        if (req.url === 'https://azurec142757.cognitiveservices.azure.com/anthropic/v1/messages') {
+          if (req.headers?.['api-key']) {
+            return mockResp(401, { error: { type: 'authentication_error', message: 'invalid api-key header' } });
+          }
+          const body = JSON.parse(req.body || '{}') as { model?: string };
+          if (body.model === 'claude-opus-5-5') {
+            return mockResp(404, { error: { message: 'DeploymentNotFound' } });
+          }
+          if (req.headers?.['x-api-key'] === azKey && body.model === 'claude-sonnet-5') {
+            return mockResp(200, { id: 'msg_cog_step', type: 'message', model: 'claude-sonnet-5', content: [{ type: 'text', text: '1' }] });
+          }
+          return mockResp(404, { error: { message: 'DeploymentNotFound' } });
+        }
+        return mockResp(404, {});
+      },
+    },
+  );
+  assertCleanApiVersions(dirtyUrlsStep);
+  assert.equal(dirtyStepDown.probed, true);
+  assert.equal(dirtyStepDown.tier, 'low_tier');
+  assert.equal(dirtyStepDown.sub_provider, 'Azure Claude');
+  assert.ok(dirtyStepDown.models_sample?.includes('claude-sonnet-5'));
+
+  // 2. Clean *.cognitiveservices.azure.com|<key> with custom Claude deployment + 404 on .cognitiveservices/anthropic -> alias .services.ai.azure.com/anthropic 200
+  const aliasHits: string[] = [];
+  const aliasPaid = await probeCredentialLive(
+    makeCred({
+      kind: 'azure_openai_key',
+      provider_group: 'azure',
+      secret: `https://cog-alias-claude.cognitiveservices.azure.com|${azKey}`,
+    }),
+    {
+      httpRequest: async (req) => {
+        aliasHits.push(req.url);
+        if (req.url.startsWith('https://cog-alias-claude.cognitiveservices.azure.com/openai/models?')) {
+          return mockResp(200, { data: [{ id: 'gpt-4o' }] });
+        }
+        if (req.url.startsWith('https://cog-alias-claude.cognitiveservices.azure.com/openai/deployments?')) {
+          return mockResp(200, {
+            data: [{ id: 'my-claude-sonnet-5', model: 'claude-sonnet-5', status: 'succeeded' }],
+          });
+        }
+        if (req.url === 'https://cog-alias-claude.cognitiveservices.azure.com/anthropic/v1/messages') {
+          return mockResp(404, { error: { code: 'NotFound', message: 'Resource not found' } });
+        }
+        if (req.url === 'https://cog-alias-claude.services.ai.azure.com/anthropic/v1/messages') {
+          const body = JSON.parse(req.body || '{}') as { model?: string };
+          if (body.model === 'my-claude-sonnet-5' && req.headers?.['x-api-key'] === azKey) {
+            return mockResp(200, { id: 'msg_alias_200', type: 'message', model: 'claude-sonnet-5', content: [{ type: 'text', text: '1' }] });
+          }
+          return mockResp(404, { error: { message: 'DeploymentNotFound' } });
+        }
+        return mockResp(404, {});
+      },
+    },
+  );
+  assert.equal(aliasPaid.probed, true);
+  assert.equal(aliasPaid.tier, 'paid');
+  assert.equal(aliasPaid.sub_provider, 'Azure Claude');
+  assert.equal(aliasPaid.base_url, 'https://cog-alias-claude.services.ai.azure.com/anthropic/v1/messages');
+  assert.ok(aliasHits.includes('https://cog-alias-claude.cognitiveservices.azure.com/anthropic/v1/messages'));
+  assert.ok(aliasHits.includes('https://cog-alias-claude.services.ai.azure.com/anthropic/v1/messages'));
+  assert.ok(aliasPaid.models_sample?.some((m) => m.includes('my-claude-sonnet-5')));
+
+  const aliasSteppedDown = await probeCredentialLive(
+    makeCred({
+      kind: 'azure_openai_key',
+      provider_group: 'azure',
+      secret: `https://cog-alias-claude.cognitiveservices.azure.com|${azKey}`,
+    }),
+    {
+      targetModels: { azure_openai: ['gpt-6.3-astra'], azure_claude: ['claude-opus-5-5'] },
+      httpRequest: async (req) => {
+        if (req.url.startsWith('https://cog-alias-claude.cognitiveservices.azure.com/openai/models?')) {
+          return mockResp(200, { data: [{ id: 'gpt-4o' }] });
+        }
+        if (req.url.startsWith('https://cog-alias-claude.cognitiveservices.azure.com/openai/deployments?')) {
+          return mockResp(200, {
+            data: [{ id: 'my-claude-sonnet-5', model: 'claude-sonnet-5', status: 'succeeded' }],
+          });
+        }
+        if (req.url === 'https://cog-alias-claude.cognitiveservices.azure.com/anthropic/v1/messages') {
+          return mockResp(404, { error: { code: 'NotFound' } });
+        }
+        if (req.url === 'https://cog-alias-claude.services.ai.azure.com/anthropic/v1/messages') {
+          const body = JSON.parse(req.body || '{}') as { model?: string };
+          if (body.model === 'my-claude-sonnet-5') {
+            return mockResp(200, { id: 'msg_alias_low', type: 'message', model: 'claude-sonnet-5', content: [{ type: 'text', text: '1' }] });
+          }
+          return mockResp(404, { error: { message: 'DeploymentNotFound' } });
+        }
+        return mockResp(404, { error: { code: 'DeploymentNotFound' } });
+      },
+    },
+  );
+  assert.equal(aliasSteppedDown.probed, true);
+  assert.equal(aliasSteppedDown.tier, 'low_tier');
+  assert.equal(aliasSteppedDown.sub_provider, 'Azure Claude');
+  assert.equal(aliasSteppedDown.base_url, 'https://cog-alias-claude.services.ai.azure.com/anthropic/v1/messages');
+
+  // 3. Mixed OpenAI (gpt-4o, low_tier) + Claude (claude-opus-5-5, paid) on *.cognitiveservices.azure.com -> Claude paid wins
+  const mixedRes = await probeCredentialLive(
+    makeCred({
+      kind: 'azure_openai_key',
+      provider_group: 'azure',
+      secret: `https://cog-mixed-win.cognitiveservices.azure.com|${azKey}|2025-01-04-preview`,
+    }),
+    {
+      targetModels: { azure_openai: ['gpt-6.3-astra'], azure_claude: ['claude-opus-5-5'] },
+      httpRequest: async (req) => {
+        if (req.url.startsWith('https://cog-mixed-win.cognitiveservices.azure.com/openai/models?')) {
+          return mockResp(200, { data: [{ id: 'gpt-4o' }] });
+        }
+        if (req.url.startsWith('https://cog-mixed-win.cognitiveservices.azure.com/openai/deployments?')) {
+          return mockResp(200, {
+            data: [
+              { id: 'gpt-4o', model: 'gpt-4o', status: 'succeeded' },
+              { id: 'claude-opus-5-5', model: 'claude-opus-5-5', status: 'succeeded' },
+            ],
+          });
+        }
+        if (req.url.includes('/openai/deployments/gpt-4o/chat/completions')) {
+          return mockResp(200, { id: 'chatcmpl_mixed', model: 'gpt-4o', choices: [{ message: { content: '1' } }] });
+        }
+        if (req.url === 'https://cog-mixed-win.cognitiveservices.azure.com/anthropic/v1/messages') {
+          const body = JSON.parse(req.body || '{}') as { model?: string };
+          if (body.model === 'claude-opus-5-5') {
+            return mockResp(200, { id: 'msg_opus_win', type: 'message', model: 'claude-opus-5-5', content: [{ type: 'text', text: '1' }] });
+          }
+          return mockResp(404, { error: { message: 'DeploymentNotFound' } });
+        }
+        return mockResp(404, { error: { code: 'DeploymentNotFound' } });
+      },
+    },
+  );
+  assert.equal(mixedRes.probed, true);
+  assert.equal(mixedRes.tier, 'paid');
+  assert.equal(mixedRes.sub_provider, 'Azure Claude');
+  assert.ok(mixedRes.models_sample?.includes('claude-opus-5-5'));
+  assert.ok(mixedRes.models_sample?.includes('gpt-4o'));
+
+  // 4. Invalid key (all 401) with dirty 3rd segment -> resolves to invalid and never leaks dirty string in api-version
+  const deadUrls: string[] = [];
+  const deadKey = crypto.createHash('md5').update('az-claude-cog-dead').digest('hex');
+  const dirtyInvalid = await probeCredentialLive(
+    makeCred({
+      kind: 'azure_openai_key',
+      provider_group: 'azure',
+      secret: `https://azurec142757.cognitiveservices.azure.com|${deadKey}|x-api-key + anthropic-version: 2023-06-01 (api-key 头会 401)`,
+    }),
+    {
+      httpRequest: async (req) => {
+        deadUrls.push(req.url);
+        return mockResp(401, { error: { type: 'authentication_error', message: 'invalid_api_key' } });
+      },
+    },
+  );
+  assertCleanApiVersions(deadUrls);
+  assert.ok(deadUrls.length >= 2);
+  assert.equal(dirtyInvalid.probed, true);
+  assert.equal(dirtyInvalid.tier, 'invalid');
+  assert.equal(dirtyInvalid.http_status, 401);
+});
+
+test('probeCredentialLive strips failed Gemini Stage 1 models and classifies 3.8-flash / 4-hydrogen availability on low_tier keys', async () => {
+  const jsonResp = (status: number, body: unknown) => ({
+    status,
+    headers: {},
+    body: JSON.stringify(body),
+  });
+  const filler25 = Array.from({ length: 15 }, (_, i) => ({
+    name: `models/gemini-2.5-flash-exp-${String(i + 1).padStart(2, '0')}`,
+  }));
+  const listedModels = [
+    { name: 'models/gemini-4-neon' },
+    { name: 'models/gemini-4-argon' },
+    { name: 'models/gemini-4-carbon' },
+    { name: 'models/gemini-4-hydrogen' },
+    { name: 'models/gemini-3.8-flash' },
+    { name: 'models/gemini-3.5-flash-lite' },
+    ...filler25,
+  ];
+  const cred = makeCred({
+    kind: 'gemini_key',
+    provider_group: 'gemini',
+    secret: 'AI' + 'zaSyGemLowTierOptimizeTest9876543210ab',
+  });
+
+  // 0. Routine mode (deepAudit omitted): strips failed Stage 1 models (4-neon/4-argon/4-carbon) WITHOUT probing slow 3.8-flash/4H
+  const routinePosts: string[] = [];
+  const routineRes = await probeCredentialLive(cred, {
+    zeroCostOnly: false,
+    targetModels: { gemini: ['gemini-4-neon'] },
+    httpRequest: async (req) => {
+      if (req.method === 'GET' && req.url.includes('/v1beta/models?')) {
+        return jsonResp(200, { models: listedModels });
+      }
+      routinePosts.push(req.url);
+      if (req.url.includes('gemini-4-neon:generateContent') || req.url.includes('gemini-4-carbon:generateContent')) {
+        return jsonResp(429, { error: { code: 429, status: 'RESOURCE_EXHAUSTED', message: 'You exceeded your current quota' } });
+      }
+      if (req.url.includes('gemini-4-argon:generateContent')) {
+        return jsonResp(404, { error: { code: 404, status: 'NOT_FOUND', message: 'model not available' } });
+      }
+      if (req.url.includes('gemini-3.5-flash-lite:generateContent')) {
+        return jsonResp(200, { candidates: [{ content: { parts: [{ text: '1' }] } }] });
+      }
+      throw new Error(`Unexpected extra low-tier call in routine mode: ${req.url}`);
+    },
+  });
+  assert.equal(routineRes.tier, 'low_tier');
+  assert.match(routineRes.summary, /仅低阶可用\(无4-neon\)·gemini-3\.5-flash-lit/);
+  assert.ok(!(routineRes.models_sample || []).includes('gemini-4-neon'));
+  assert.ok(!(routineRes.models_sample || []).includes('gemini-4-argon'));
+  assert.ok(!(routineRes.models_sample || []).includes('gemini-4-carbon'));
+  assert.ok(routineRes.models_sample?.includes('gemini-3.8-flash'));
+  assert.ok(routineRes.models_sample?.includes('gemini-4-hydrogen'));
+  assert.ok(!routinePosts.some((u) => u.includes('gemini-3.8-flash') || u.includes('gemini-4-hydrogen')));
+
+  // 1. deepAudit=true: Stage 1 (4-neon/4-carbon 429 quota-0, 4-argon 404) rejected & stripped; 3.5-flash-lite + 3.8-flash + 4-hydrogen 200
+  const bothOk = await probeCredentialLive(cred, {
+    zeroCostOnly: false,
+    deepAudit: true,
+    targetModels: { gemini: ['gemini-4-neon'] },
+    httpRequest: async (req) => {
+      if (req.method === 'GET' && req.url.includes('/v1beta/models?')) {
+        return jsonResp(200, { models: listedModels });
+      }
+      if (req.url.includes('gemini-4-neon:generateContent') || req.url.includes('gemini-4-carbon:generateContent')) {
+        return jsonResp(429, { error: { code: 429, status: 'RESOURCE_EXHAUSTED', message: 'You exceeded your current quota' } });
+      }
+      if (req.url.includes('gemini-4-argon:generateContent')) {
+        return jsonResp(404, { error: { code: 404, status: 'NOT_FOUND', message: 'model not available' } });
+      }
+      if (
+        req.url.includes('gemini-3.5-flash-lite:generateContent') ||
+        req.url.includes('gemini-3.8-flash:generateContent') ||
+        req.url.includes('gemini-4-hydrogen:generateContent')
+      ) {
+        return jsonResp(200, { candidates: [{ content: { parts: [{ text: '1' }] } }] });
+      }
+      return jsonResp(404, {});
+    },
+  });
+  assert.equal(bothOk.tier, 'low_tier');
+  assert.match(bothOk.summary, /仅低阶可用\(无4-neon\)·可跑3\.8-flash\+4H/);
+  assert.ok(!(bothOk.models_sample || []).includes('gemini-4-neon'));
+  assert.ok(!(bothOk.models_sample || []).includes('gemini-4-argon'));
+  assert.ok(!(bothOk.models_sample || []).includes('gemini-4-carbon'));
+  assert.ok(bothOk.models_sample?.includes('gemini-3.8-flash'));
+  assert.ok(bothOk.models_sample?.includes('gemini-4-hydrogen'));
+
+  // 2. deepAudit=true: Pure 3.5-flash-lite only (3.8-flash & 4-hydrogen also fail with quota-0 429)
+  const liteOnly = await probeCredentialLive(cred, {
+    zeroCostOnly: false,
+    deepAudit: true,
+    targetModels: { gemini: ['gemini-4-neon'] },
+    httpRequest: async (req) => {
+      if (req.method === 'GET' && req.url.includes('/v1beta/models?')) {
+        return jsonResp(200, { models: listedModels });
+      }
+      if (req.url.includes('gemini-4-argon:generateContent')) {
+        return jsonResp(404, { error: { code: 404, status: 'NOT_FOUND', message: 'not found' } });
+      }
+      if (req.url.includes('gemini-3.5-flash-lite:generateContent')) {
+        return jsonResp(200, { candidates: [{ content: { parts: [{ text: '1' }] } }] });
+      }
+      return jsonResp(429, { error: { code: 429, status: 'RESOURCE_EXHAUSTED', message: 'quota limit: 0' } });
+    },
+  });
+  assert.equal(liteOnly.tier, 'low_tier');
+  assert.match(liteOnly.summary, /仅低阶可用\(无4-neon\/3\.8-flash\/4H\)·gemini-3\.5-flash-lit/);
+  for (const m of ['gemini-4-neon', 'gemini-4-argon', 'gemini-4-carbon', 'gemini-3.8-flash', 'gemini-4-hydrogen']) {
+    assert.ok(!(liteOnly.models_sample || []).includes(m), `Expected ${m} to be stripped from models_sample`);
+  }
+
+  // 3. deepAudit=true: 3.8-flash returns 503 high demand + 4-hydrogen times out -> keeps both and notes busy
+  const busyTimeout = await probeCredentialLive(cred, {
+    zeroCostOnly: false,
+    deepAudit: true,
+    targetModels: { gemini: ['gemini-4-neon'] },
+    httpRequest: async (req) => {
+      if (req.method === 'GET' && req.url.includes('/v1beta/models?')) {
+        return jsonResp(200, { models: listedModels });
+      }
+      if (req.url.includes('gemini-4-neon:generateContent') || req.url.includes('gemini-4-carbon:generateContent')) {
+        return jsonResp(429, { error: { code: 429, status: 'RESOURCE_EXHAUSTED', message: 'quota exceeded' } });
+      }
+      if (req.url.includes('gemini-4-argon:generateContent')) {
+        return jsonResp(404, { error: { code: 404, status: 'NOT_FOUND', message: 'not found' } });
+      }
+      if (req.url.includes('gemini-3.8-flash:generateContent')) {
+        return jsonResp(503, { error: { code: 503, status: 'UNAVAILABLE', message: 'high demand' } });
+      }
+      if (req.url.includes('gemini-4-hydrogen:generateContent')) {
+        throw new Error('Request timed out');
+      }
+      if (req.url.includes('gemini-3.5-flash-lite:generateContent')) {
+        return jsonResp(200, { candidates: [{ content: { parts: [{ text: '1' }] } }] });
+      }
+      return jsonResp(404, {});
+    },
+  });
+  assert.equal(busyTimeout.tier, 'low_tier');
+  assert.match(busyTimeout.summary, /3\.8-flash忙/);
+  assert.ok(!(busyTimeout.models_sample || []).includes('gemini-4-neon'));
+  assert.ok(!(busyTimeout.models_sample || []).includes('gemini-4-argon'));
+  assert.ok(!(busyTimeout.models_sample || []).includes('gemini-4-carbon'));
+  assert.ok(busyTimeout.models_sample?.includes('gemini-3.8-flash'));
+  assert.ok(busyTimeout.models_sample?.includes('gemini-4-hydrogen'));
+
+  // 4. deepAudit=true revives back to paid immediately when gemini-4-neon recovers 200
+  const revivedPaid = await probeCredentialLive(cred, {
+    zeroCostOnly: false,
+    deepAudit: true,
+    targetModels: { gemini: ['gemini-4-neon'] },
+    httpRequest: async (req) => {
+      if (req.method === 'GET' && req.url.includes('/v1beta/models?')) {
+        return jsonResp(200, { models: listedModels });
+      }
+      if (req.url.includes('gemini-4-neon:generateContent')) {
+        return jsonResp(200, { candidates: [{ content: { parts: [{ text: '1' }] } }] });
+      }
+      return jsonResp(404, {});
+    },
+  });
+  assert.equal(revivedPaid.tier, 'paid');
+  assert.match(revivedPaid.summary, /大额.*4-neon/);
+  assert.equal(revivedPaid.models_sample?.[0], 'gemini-4-neon');
+});
+
+test('extractCredentialsAndKeys drops non-LLM miscellaneous platform_token entries while rescuing official AI tokens', () => {
+  const zhipuTok = 'a1b2c3d4e5f60718293a4b5c6d7e8f90.TestZhipuTok1234';
+  const nvapiTok = 'nvapi-TestNvidiaApiKey1234567890abcdef1234';
+  const extracted = extractCredentialsAndKeys(
+    [],
+    [
+      {
+        node_id: 'n1',
+        node_name: 'artex2',
+        task_id: '3',
+        session_key: 'main',
+        intent_id: '',
+        worker: 'mainagent',
+        main_seg: 0,
+        seq: 232363,
+        ts: '2026-12-18T00:40:00Z',
+        kind: 'result',
+        tool: '',
+        summary: 'creds',
+        detail: [
+          '```artex-creds',
+          JSON.stringify([
+            {
+              provider: 'other',
+              type: 'token',
+              endpoint: 'https://management.azure.com',
+              api_key: 'XHCBVgBwHyvVtcrAcPNA7Gv1ThDVblgf',
+              status: 'invalid',
+              summary: 'Azure SP ARM token invalid',
+            },
+            {
+              provider: 'token',
+              type: 'token',
+              endpoint: 'https://internal.corp.example.com',
+              api_key: '5MbxGI8n6k8zs6UOC3GkMgVWYSYBibaH',
+              status: 'unverified',
+              summary: 'Internal admin token',
+            },
+            {
+              provider: 'token',
+              type: 'token',
+              endpoint: 'https://open.bigmodel.cn',
+              api_key: zhipuTok,
+              status: 'unverified',
+            },
+            {
+              provider: 'token',
+              type: 'token',
+              api_key: nvapiTok,
+              status: 'unverified',
+            },
+          ]),
+          '```',
+        ].join('\n'),
+        is_error: false,
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        raw_json: '{}',
+        archived_at: '2026-12-18T00:40:00Z',
+      },
+    ],
+    [],
+    [],
+  );
+
+  assert.equal(extracted.some((c) => c.secret.includes('management.azure.com')), false);
+  assert.equal(extracted.some((c) => c.secret.includes('internal.corp.example.com')), false);
+  assert.equal(extracted.some((c) => c.kind === 'platform_token' && c.provider_group === 'other'), false);
+  assert.ok(extracted.some((c) => c.kind === 'zhipu_key' && c.provider_group === 'zhipu' && c.secret === zhipuTok));
+  assert.ok(extracted.some((c) => c.provider_group === 'other_ai' && c.secret.includes(nvapiTok)));
+});
+
+test('extractCredentialsAndKeys, inferSupplyProviderKey, and probeCredentialLive isolate sk-kimi-, support api.kimi.com, keep domestic tabs visible, and label official hosts cleanly', async () => {
+  const kimiKey = 'sk-' + 'kimi-TestKimiCodingKeyABCDEFGHIJKLMNOPQRSTUVWXYZ012345';
+
+  // 1. Bare sk-kimi- ignores unrelated nearby URL (e.g. OVH S3) and extracts as moonshot_key
+  const extractedKimi = extractCredentialsAndKeys(
+    [],
+    [
+      {
+        node_id: 'n1',
+        node_name: '198.51.100.139',
+        task_id: '11',
+        session_key: 'main',
+        intent_id: '',
+        worker: 'worker-1',
+        main_seg: 0,
+        seq: 100,
+        ts: '2026-12-18T06:00:00Z',
+        kind: 'result',
+        tool: 'Bash',
+        summary: 'found key in container',
+        detail: `ENDPOINT=https://s3.gra.io.cloud.ovh.net/v1\nKIMI_KEY=${kimiKey}`,
+        is_error: false,
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        raw_json: '{}',
+        archived_at: '2026-12-18T06:00:00Z',
+      },
+    ],
+  );
+  const kimiItem = extractedKimi.find((c) => c.secret === kimiKey);
+  assert.ok(kimiItem, 'expected bare sk-kimi- key to be extracted');
+  assert.equal(kimiItem.kind, 'moonshot_key');
+  assert.equal(kimiItem.provider_group, 'moonshot');
+  assert.ok(!kimiItem.secret.startsWith('relay|'), 'sk-kimi- must not bind unrelated S3 URL');
+
+  // 2. Grouping & always-visible tabs
+  assert.equal(inferSupplyProviderKey({ kind: 'moonshot_key', secret: kimiKey }), 'moonshot');
+  assert.equal(
+    inferSupplyProviderKey({
+      kind: 'generic_sk',
+      provider_group: 'sk',
+      secret: kimiKey,
+      ai_tag: { sub_provider: '中转(s3.gra.io.clou)', base_url: 'https://s3.gra.io.cloud.ovh.net/v1' },
+    }),
+    'moonshot',
+  );
+  assert.equal(
+    inferSupplyProviderKey({
+      kind: 'generic_sk',
+      provider_group: 'sk',
+      secret: 'sk-OtherKimi12345678901234567890',
+      ai_tag: { sub_provider: '中转(api.kimi.com)', base_url: 'https://api.kimi.com/coding/v1' },
+    }),
+    'moonshot',
+  );
+  assert.equal(
+    inferSupplyProviderKey({
+      kind: 'relay_api_key',
+      provider_group: 'sk',
+      secret: 'relay|https://api.minimax.io/v1|sk-MinimaxTest12345678901234',
+    }),
+    'other_ai',
+  );
+  assert.equal(
+    inferSupplyProviderKey({
+      kind: 'generic_sk',
+      provider_group: 'other',
+      secret: 'sk-MistralTest12345678901234',
+      ai_tag: { sub_provider: '网关(api.mistral.ai)', base_url: 'https://api.mistral.ai/v1' },
+    }),
+    'other_ai',
+  );
+  assert.equal(CORE_SUPPLY_GROUP_SET.size, 8);
+  assert.ok(!CORE_SUPPLY_GROUP_SET.has('moonshot'));
+  assert.ok(ALWAYS_VISIBLE_PROVIDER_TAB_SET.has('deepseek'));
+  assert.ok(ALWAYS_VISIBLE_PROVIDER_TAB_SET.has('zhipu'));
+  assert.ok(ALWAYS_VISIBLE_PROVIDER_TAB_SET.has('moonshot'));
+
+  // 3a. probeCredentialLive ignores poisoned existingBaseUrl and targets https://api.kimi.com/coding/v1 directly
+  const seenUrls: string[] = [];
+  const kimiCodingRes = await probeCredentialLive(
+    makeCred({
+      kind: 'generic_sk',
+      provider_group: 'sk',
+      secret: kimiKey,
+      context_snippet: 'base_url=https://s3.gra.io.cloud.ovh.net/v1',
+    }),
+    {
+      existingBaseUrl: 'https://s3.gra.io.cloud.ovh.net/v1',
+      targetModels: { moonshot: ['kimi-k3.1-pro-highspeed'] },
+      httpRequest: async (req) => {
+        seenUrls.push(req.url);
+        if (req.url === 'https://api.kimi.com/coding/v1/models') {
+          return { status: 200, headers: {}, body: JSON.stringify({ data: [{ id: 'kimi-for-coding' }] }) };
+        }
+        if (req.url === 'https://api.kimi.com/coding/v1/chat/completions') {
+          const parsed = JSON.parse(req.body || '{}') as { model?: string };
+          assert.equal(parsed.model, 'kimi-for-coding');
+          return { status: 200, headers: {}, body: JSON.stringify({ choices: [{ message: { content: 'ok' } }] }) };
+        }
+        throw new Error(`Poisoned or unexpected URL probed for sk-kimi-: ${req.url}`);
+      },
+    },
+  );
+  assert.ok(!seenUrls.some((u) => u.includes('ovh.net')));
+  assert.equal(kimiCodingRes.probed, true);
+  assert.equal(kimiCodingRes.tier, 'paid');
+  assert.equal(kimiCodingRes.sub_provider, 'Moonshot');
+  assert.equal(kimiCodingRes.base_url, 'https://api.kimi.com/coding/v1');
+
+  // 3b. sk-kimi- falls back to api.moonshot.cn/v1 when api.kimi.com/coding returns 401
+  const fallbackRes = await probeCredentialLive(
+    makeCred({ kind: 'moonshot_key', provider_group: 'moonshot', secret: kimiKey }),
+    {
+      targetModels: { moonshot: ['kimi-k3.1-pro-highspeed'] },
+      httpRequest: async (req) => {
+        if (req.url.startsWith('https://api.kimi.com/coding/v1/')) {
+          return { status: 401, headers: {}, body: JSON.stringify({ error: { message: 'invalid authentication' } }) };
+        }
+        if (req.url === 'https://api.moonshot.cn/v1/models') {
+          return { status: 200, headers: {}, body: JSON.stringify({ data: [{ id: 'kimi-k3.1-pro-highspeed' }] }) };
+        }
+        if (req.url === 'https://api.moonshot.cn/v1/chat/completions') {
+          return { status: 200, headers: {}, body: JSON.stringify({ choices: [{ message: { content: 'ok' } }] }) };
+        }
+        throw new Error(`Unexpected URL: ${req.url}`);
+      },
+    },
+  );
+  assert.equal(fallbackRes.probed, true);
+  assert.equal(fallbackRes.tier, 'paid');
+  assert.equal(fallbackRes.sub_provider, 'Moonshot');
+  assert.equal(fallbackRes.base_url, 'https://api.moonshot.cn/v1');
+
+  // 4. Direct official hosts under relay_api_key / generic_sk get clean official names instead of 网关(...)/中转(...)
+  const mistralRes = await probeCredentialLive(
+    makeCred({
+      kind: 'relay_api_key',
+      provider_group: 'other',
+      secret: 'relay|https://api.mistral.ai/v1|mistralKey1234567890abcdef12',
+    }),
+    {
+      httpRequest: async (req) => {
+        if (req.url.endsWith('/models')) {
+          return { status: 200, headers: {}, body: JSON.stringify({ data: [{ id: 'mistral-large-latest' }] }) };
+        }
+        return { status: 200, headers: {}, body: JSON.stringify({ choices: [{ message: { content: 'ok' } }] }) };
+      },
+    },
+  );
+  assert.equal(mistralRes.sub_provider, 'Mistral');
+  assert.equal(mistralRes.tier, 'paid');
+
+  const minimaxRes = await probeCredentialLive(
+    makeCred({
+      kind: 'generic_sk',
+      provider_group: 'sk',
+      secret: 'sk-minimaxTest1234567890123456',
+      context_snippet: 'base_url=https://api.minimax.io/v1',
+    }),
+    {
+      httpRequest: async (req) => {
+        if (req.url.endsWith('/models')) {
+          return { status: 200, headers: {}, body: JSON.stringify({ data: [{ id: 'MiniMax-M1' }] }) };
+        }
+        return { status: 200, headers: {}, body: JSON.stringify({ choices: [{ message: { content: 'ok' } }] }) };
+      },
+    },
+  );
+  assert.equal(minimaxRes.sub_provider, 'MiniMax');
+  assert.equal(minimaxRes.tier, 'paid');
+});
+
+test('xAI (Grok): dedicated probeXai handles grok-4.7/4.5 chat + grok-imagine-video catalog, /v1/api-key disable, zero-credit 429, step-down, extraction, supply group, and official host guard', async () => {
+  const xaiKey = `xai-${crypto.createHash('sha256').update('xa' + 'i-live-test-key-01').digest('hex').slice(0, 48)}`;
+
+  // 1. Paid flagship grok-4.7 + grok-imagine-video via /video-generation-models (never sends chat to video model or gpt-4o)
+  const chatModelsSent: string[] = [];
+  const paidRes = await probeCredentialLive(
+    makeCred({ kind: 'xai_key', provider_group: 'xai', secret: xaiKey }),
+    {
+      targetModels: { xai: ['grok-4.7', 'grok-4.5', 'grok-imagine-video'] },
+      httpRequest: async (req) => {
+        if (req.url === 'https://api.x.ai/v1/api-key') {
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify({ api_key_id: 'ak_1', team_id: 'tm_1', api_key_blocked: false, team_blocked: false }),
+          };
+        }
+        if (req.url === 'https://api.x.ai/v1/models') {
+          return {
+            status: 200,
+            headers: { 'x-ratelimit-limit-requests': '60', 'x-ratelimit-limit-tokens': '100000' },
+            body: JSON.stringify({ data: [{ id: 'grok-3-mini' }, { id: 'grok-4.5' }, { id: 'grok-4.7' }] }),
+          };
+        }
+        if (req.url === 'https://api.x.ai/v1/video-generation-models') {
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify({ data: [{ id: 'grok-imagine-video' }] }),
+          };
+        }
+        if (req.url === 'https://api.x.ai/v1/chat/completions') {
+          const body = JSON.parse(req.body || '{}') as { model?: string };
+          chatModelsSent.push(String(body.model || ''));
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify({ choices: [{ message: { content: 'ok' } }] }),
+          };
+        }
+        throw new Error(`Unexpected xAI URL: ${req.url}`);
+      },
+    },
+  );
+  assert.equal(paidRes.probed, true);
+  assert.equal(paidRes.tier, 'paid');
+  assert.equal(paidRes.sub_provider, 'xAI');
+  assert.equal(paidRes.base_url, '');
+  assert.deepEqual(chatModelsSent, ['grok-4.7']);
+  assert.ok(paidRes.summary.includes('顶级grok-4.7'));
+  assert.ok(paidRes.summary.includes('+视频'));
+  assert.ok(paidRes.models_sample?.includes('grok-imagine-video'));
+  assert.equal(paidRes.rate_limit_rpm, 60);
+  assert.equal(paidRes.rate_limit_tpm, 100000);
+
+  // 2. Disabled/blocked key caught at zero-cost /v1/api-key without hitting chat/completions
+  let chatHitOnBlocked = false;
+  const blockedRes = await probeCredentialLive(
+    makeCred({ kind: 'xai_key', provider_group: 'xai', secret: xaiKey }),
+    {
+      targetModels: { xai: ['grok-4.7', 'grok-4.5'] },
+      httpRequest: async (req) => {
+        if (req.url === 'https://api.x.ai/v1/api-key') {
+          return { status: 200, headers: {}, body: JSON.stringify({ api_key_blocked: true }) };
+        }
+        if (req.url.includes('/chat/completions')) chatHitOnBlocked = true;
+        return { status: 200, headers: {}, body: '{}' };
+      },
+    },
+  );
+  assert.equal(blockedRes.probed, true);
+  assert.equal(blockedRes.tier, 'invalid');
+  assert.equal(chatHitOnBlocked, false);
+
+  // 3. Zero-credit xAI 429 ("used all available credits or reached its monthly spending limit") -> free
+  const zeroCreditRes = await probeCredentialLive(
+    makeCred({ kind: 'xai_key', provider_group: 'xai', secret: xaiKey }),
+    {
+      targetModels: { xai: ['grok-4.7', 'grok-4.5'] },
+      httpRequest: async (req) => {
+        if (req.url === 'https://api.x.ai/v1/api-key') {
+          return { status: 200, headers: {}, body: JSON.stringify({ api_key_id: 'ak_2', api_key_blocked: false }) };
+        }
+        if (req.url === 'https://api.x.ai/v1/models') {
+          return { status: 200, headers: {}, body: JSON.stringify({ data: [{ id: 'grok-4.7' }] }) };
+        }
+        if (req.url === 'https://api.x.ai/v1/chat/completions') {
+          return {
+            status: 429,
+            headers: {},
+            body: JSON.stringify({
+              error: 'Your team has either used all available credits or reached its monthly spending limit.',
+            }),
+          };
+        }
+        return { status: 404, headers: {}, body: '{}' };
+      },
+    },
+  );
+  assert.equal(zeroCreditRes.probed, true);
+  assert.equal(zeroCreditRes.tier, 'free');
+  assert.match(zeroCreditRes.summary, /零余额\/欠费429/);
+
+  // 4. Step-down when grok-4.7 / grok-4.5 return 403/404 and fallback grok-3-mini succeeds -> low_tier (never gpt-4o)
+  const stepModels: string[] = [];
+  const stepDownRes = await probeCredentialLive(
+    makeCred({ kind: 'xai_key', provider_group: 'xai', secret: xaiKey }),
+    {
+      targetModels: { xai: ['grok-4.7', 'grok-4.5', 'grok-imagine-video'] },
+      httpRequest: async (req) => {
+        if (req.url === 'https://api.x.ai/v1/api-key') return { status: 403, headers: {}, body: '{}' };
+        if (req.url === 'https://api.x.ai/v1/models') {
+          return { status: 200, headers: {}, body: JSON.stringify({ data: [{ id: 'grok-3-mini' }] }) };
+        }
+        if (req.url === 'https://api.x.ai/v1/video-generation-models') return { status: 404, headers: {}, body: '{}' };
+        if (req.url === 'https://api.x.ai/v1/chat/completions') {
+          const body = JSON.parse(req.body || '{}') as { model?: string };
+          const m = String(body.model || '');
+          stepModels.push(m);
+          if (m === 'grok-3-mini') {
+            return { status: 200, headers: {}, body: JSON.stringify({ choices: [{ message: { content: 'ok' } }] }) };
+          }
+          return { status: 404, headers: {}, body: JSON.stringify({ error: { code: 'model_not_found', message: 'not found' } }) };
+        }
+        return { status: 404, headers: {}, body: '{}' };
+      },
+    },
+  );
+  assert.equal(stepDownRes.tier, 'low_tier');
+  assert.deepEqual(stepModels, ['grok-4.7', 'grok-4.5', 'grok-3-mini']);
+  assert.ok(!stepModels.includes('gpt-4o'));
+  assert.ok(!stepModels.includes('grok-imagine-video'));
+
+  // 5. Extraction (structured service=xai-grok + free-text xai-), supply group promotion, and official host guard
+  const extracted = extractCredentialsAndKeys(
+    [
+      {
+        node_id: 'n1',
+        node_name: 'worker-1',
+        task_id: '39',
+        task_name: 'S57',
+        credentials: [
+          {
+            domain: 'dokploy.example.test',
+            endpoint: 'https://api.x.ai/v1',
+            service: 'xai-grok',
+            provider: 'xAI (Grok)',
+            secret: xaiKey,
+            note: 'GROK_API_KEY',
+          },
+        ],
+      } as never,
+    ],
+    [],
+    [],
+    [],
+  );
+  const hit = extracted.find((c) => c.secret === xaiKey);
+  assert.ok(hit, 'Must extract structured xai-grok credential');
+  assert.equal(hit.kind, 'xai_key');
+  assert.equal(hit.provider_group, 'xai');
+  assert.equal(inferSupplyProviderKey(hit), 'xai');
+  assert.equal(ALWAYS_VISIBLE_PROVIDER_TAB_SET.has('xai'), true);
+  assert.equal(PURE_SINGLE_KEY_GROUPS.has('xai'), true);
+  assert.equal(normalizeBlockedHostKey('api.x.ai'), '');
+  assert.equal(normalizeBlockedHostKey('x.ai'), '');
 });

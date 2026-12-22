@@ -227,10 +227,10 @@ export class ProbeEgressRouter {
       }
     };
 
+    let tlsSock: tls.TLSSocket | null = null;
     try {
       if (isHttps) {
         const channelSock = ensureSocketShim(channel);
-        let tlsSock: tls.TLSSocket | null = null;
         channel.on('error', (err) => {
           if (tlsSock && !tlsSock.destroyed) tlsSock.destroy(err);
         });
@@ -247,6 +247,13 @@ export class ProbeEgressRouter {
       rawSock.once('close', destroyChannel);
       return await sendProbeHttpRequest(req, () => rawSock);
     } catch (err) {
+      if (tlsSock && !tlsSock.destroyed) {
+        try {
+          tlsSock.destroy();
+        } catch {
+          // ignore
+        }
+      }
       destroyChannel();
       throw err;
     }

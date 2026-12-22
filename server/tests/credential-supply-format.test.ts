@@ -10,6 +10,7 @@ import {
   formatCompactRateLimit,
   formatSupplyLine,
   inferSupplyProviderKey,
+  isNonAiMiscCredential,
   parseAwsCredential,
   parseAzureCredential,
   parseVertexCredential,
@@ -32,11 +33,13 @@ function makeItem(overrides: Partial<SupplyCredentialLike> & { secret: string })
   };
 }
 
-test('inferSupplyProviderKey maps all 12 provider groups matching downstream supply form', () => {
+test('inferSupplyProviderKey maps all 15 provider groups matching supply form & Option A pool visibility', () => {
   const oaiKey = ['sk-proj-', 'SupplyTestOpenAi1234567890'].join('');
   const legacyOai = ['sk-', 'LegacyOpenAiToken1234567890'].join('');
   const relaySk = ['sk-', 'ThirdPartyRelay1234567890'].join('');
+  const deepseekSk = ['sk-', 'DeepSeekLiveToken1234567890'].join('');
   const moonshotSk = ['sk-', 'MoonshotLiveToken1234567890'].join('');
+  const xaiKey = ['xai-', 'XaiGrokSupplyTestKey1234567890abcd'].join('');
   const antKey = ['sk-ant-api03-', 'AnthropicSupply1234567890'].join('');
   const orKey = ['sk-or-v1-', mkHex('openrouter-1'), mkHex('openrouter-2')].join('');
   const geminiKey = ['AIza', 'SyDemoSupplyTestKey123456789012345'].join('');
@@ -47,18 +50,36 @@ test('inferSupplyProviderKey maps all 12 provider groups matching downstream sup
 
   assert.deepEqual(
     [...SUPPLY_PROVIDER_ORDER],
-    ['aws', 'ant', 'oai', 'azure_oai', 'azure_claude', 'gemini', 'vertex', 'or', 'zhipu', 'moonshot', 'sk', 'other'],
+    [
+      'aws',
+      'ant',
+      'oai',
+      'azure_oai',
+      'azure_claude',
+      'gemini',
+      'vertex',
+      'or',
+      'deepseek',
+      'zhipu',
+      'moonshot',
+      'xai',
+      'other_ai',
+      'sk',
+      'other',
+    ],
   );
   assert.equal(CORE_SUPPLY_GROUP_SET.size, 8);
   for (const core of ['aws', 'ant', 'oai', 'azure_oai', 'azure_claude', 'gemini', 'vertex', 'or'] as const) {
     assert.equal(CORE_SUPPLY_GROUP_SET.has(core), true);
   }
-  for (const secondary of ['zhipu', 'moonshot', 'sk', 'other'] as const) {
+  for (const secondary of ['deepseek', 'zhipu', 'moonshot', 'xai', 'other_ai', 'sk', 'other'] as const) {
     assert.equal(CORE_SUPPLY_GROUP_SET.has(secondary), false);
   }
-  assert.equal(SUPPLY_ONLY_GROUP_SET.size, 10);
+  assert.equal(SUPPLY_ONLY_GROUP_SET.size, 12);
+  assert.equal(SUPPLY_ONLY_GROUP_SET.has('deepseek'), true);
   assert.equal(SUPPLY_ONLY_GROUP_SET.has('zhipu'), true);
   assert.equal(SUPPLY_ONLY_GROUP_SET.has('moonshot'), true);
+  assert.equal(SUPPLY_ONLY_GROUP_SET.has('xai'), true);
 
   assert.equal(inferSupplyProviderKey(makeItem({ kind: 'openai_key', provider_group: 'oai', secret: oaiKey })), 'oai');
   assert.equal(
@@ -75,6 +96,17 @@ test('inferSupplyProviderKey maps all 12 provider groups matching downstream sup
   assert.equal(inferSupplyProviderKey(makeItem({ kind: 'gemini_key', provider_group: 'gemini', secret: geminiKey })), 'gemini');
   assert.equal(inferSupplyProviderKey(makeItem({ kind: 'anthropic_key', provider_group: 'ant', secret: antKey })), 'ant');
   assert.equal(inferSupplyProviderKey(makeItem({ kind: 'openrouter_key', provider_group: 'or', secret: orKey })), 'or');
+  assert.equal(
+    inferSupplyProviderKey(
+      makeItem({
+        kind: 'generic_sk',
+        provider_group: 'sk',
+        secret: deepseekSk,
+        ai_tag: { tier: 'paid', sub_provider: 'DeepSeek', base_url: 'https://api.deepseek.com/v1', summary: '实测DeepSeek可用' },
+      }),
+    ),
+    'deepseek',
+  );
   assert.equal(inferSupplyProviderKey(makeItem({ kind: 'zhipu_key', provider_group: 'zhipu', secret: zhipuKey })), 'zhipu');
   assert.equal(
     inferSupplyProviderKey(
@@ -86,6 +118,11 @@ test('inferSupplyProviderKey maps all 12 provider groups matching downstream sup
       }),
     ),
     'moonshot',
+  );
+  assert.equal(inferSupplyProviderKey(makeItem({ kind: 'xai_key', provider_group: 'xai', secret: xaiKey })), 'xai');
+  assert.equal(
+    inferSupplyProviderKey(makeItem({ source: 'task_credentials', kind: 'account', provider_group: 'other', secret: xaiKey })),
+    'xai',
   );
   assert.equal(
     inferSupplyProviderKey(
@@ -129,10 +166,110 @@ test('inferSupplyProviderKey maps all 12 provider groups matching downstream sup
   );
   assert.equal(
     inferSupplyProviderKey(
+      makeItem({
+        kind: 'relay_api_key',
+        provider_group: 'other',
+        secret: `relay|https://relay.example.org/v1|${relaySk}`,
+        ai_tag: { tier: 'paid', sub_provider: '中转(relay.example.org)', base_url: 'https://relay.example.org/v1' },
+      }),
+    ),
+    'sk',
+  );
+  assert.equal(
+    inferSupplyProviderKey(
       makeItem({ kind: 'groq_key', provider_group: 'other', secret: ['gsk_', 'GroqTestKey12345678901234'].join('') }),
     ),
-    'other',
+    'other_ai',
   );
+});
+
+test('Option A: rescues official AI platform_token/task_credentials, keeps Key+URL relays & paid gateways visible, and folds weak gateways + URL-less orphan sk', () => {
+  const zhipuKey = `${mkHex('zhipu-tok')}.${mkHex('zhipu-tok-s').slice(0, 16)}`;
+  const zhipuPlatformTok = makeItem({
+    kind: 'platform_token',
+    provider_group: 'other',
+    secret: `token|https://open.bigmodel.cn|${zhipuKey}`,
+  });
+  assert.equal(inferSupplyProviderKey(zhipuPlatformTok), 'zhipu');
+  assert.equal(isNonAiMiscCredential(zhipuPlatformTok), false);
+  assert.equal(formatSupplyLine(zhipuPlatformTok, { strictSupply: true }), zhipuKey);
+
+  const zaiPlatformTok = makeItem({
+    kind: 'platform_token',
+    provider_group: 'other',
+    secret: `token|https://api.z.ai|${mkHex('zai-key')}`,
+  });
+  assert.equal(inferSupplyProviderKey(zaiPlatformTok), 'zhipu');
+  assert.equal(isNonAiMiscCredential(zaiPlatformTok), false);
+
+  const nvapiFromTaskCreds = makeItem({
+    source: 'task_credentials',
+    kind: 'account',
+    domain: 'n8n.example.com',
+    secret: ['nvapi-', 'TestNvidiaNimKey1234567890abcdef1234567890'].join(''),
+  });
+  assert.equal(inferSupplyProviderKey(nvapiFromTaskCreds), 'other_ai');
+  assert.equal(isNonAiMiscCredential(nvapiFromTaskCreds), false);
+
+  const mistralKey = makeItem({
+    kind: 'generic_sk',
+    secret: ['ms-', 'MistralTestKey1234567890abcdef'].join(''),
+    ai_tag: { tier: 'paid', sub_provider: 'Mistral', base_url: 'https://api.mistral.ai/v1' },
+  });
+  assert.equal(inferSupplyProviderKey(mistralKey), 'other_ai');
+  assert.equal(isNonAiMiscCredential(mistralKey), false);
+
+  const paidGateway = makeItem({
+    kind: 'llm_gateway',
+    provider_group: 'other',
+    secret: 'gateway|http://203.0.113.10:8080/v1|no-auth',
+    ai_tag: { tier: 'paid', sub_provider: '免密网关', base_url: 'http://203.0.113.10:8080/v1', summary: 'gpt-6.3-astra可用' },
+  });
+  assert.equal(inferSupplyProviderKey(paidGateway), 'sk');
+  assert.equal(isNonAiMiscCredential(paidGateway), false);
+
+  const freeGateway = makeItem({
+    kind: 'llm_gateway',
+    provider_group: 'other',
+    secret: 'gateway|http://203.0.113.11:11434/v1|no-auth',
+    ai_tag: { tier: 'free', sub_provider: '免密网关', base_url: 'http://203.0.113.11:11434/v1', summary: '仅开源小模型' },
+  });
+  assert.equal(inferSupplyProviderKey(freeGateway), 'other');
+  assert.equal(isNonAiMiscCredential(freeGateway), true);
+
+  const urlLessOrphanSk = makeItem({
+    kind: 'generic_sk',
+    provider_group: 'sk',
+    secret: ['sk-', 'OrphanNoUrlKey1234567890abcdef'].join(''),
+    ai_tag: { tier: 'unverified', sub_provider: '通用/中转', base_url: '' },
+  });
+  assert.equal(inferSupplyProviderKey(urlLessOrphanSk), 'sk');
+  assert.equal(isNonAiMiscCredential(urlLessOrphanSk), true);
+
+  const urlPairedSk = makeItem({
+    kind: 'generic_sk',
+    provider_group: 'sk',
+    secret: ['sk-', 'PairedRelayKey1234567890abcdef'].join(''),
+    ai_tag: { tier: 'unverified', sub_provider: '中转', base_url: 'https://relay.example.net/v1' },
+  });
+  assert.equal(inferSupplyProviderKey(urlPairedSk), 'sk');
+  assert.equal(isNonAiMiscCredential(urlPairedSk), false);
+
+  const siteLoginAcct = makeItem({
+    source: 'task_credentials',
+    kind: 'account',
+    domain: 'https://api.deepseek.com',
+    secret: 'admin:secretpass123',
+  });
+  assert.equal(inferSupplyProviderKey(siteLoginAcct), 'other');
+  assert.equal(isNonAiMiscCredential(siteLoginAcct), true);
+
+  const nonAiPlatformTok = makeItem({
+    kind: 'platform_token',
+    secret: 'token|https://whatcrm.example.com|tok_nonai1234567890abcdef',
+  });
+  assert.equal(inferSupplyProviderKey(nonAiPlatformTok), 'other');
+  assert.equal(isNonAiMiscCredential(nonAiPlatformTok), true);
 });
 
 test('buildSupplyBatchPayload outputs pure deduplicated keys with zero headers/remarks/domains', () => {
@@ -307,7 +444,25 @@ test('parseAwsCredential and parseVertexCredential separate ABSK, AKIA, unsuppor
   assert.equal(akiaParsed.accessKey, akiaVal);
   assert.equal(akiaParsed.secretKey, awsSk);
   assert.equal(akiaParsed.formSupported, true);
+  assert.equal(inferSupplyProviderKey(akiaItem), 'other');
+  assert.equal(isNonAiMiscCredential(akiaItem), true);
   assert.equal(formatSupplyLine(akiaItem, { strictSupply: true }), null);
+
+  const paidAkiaItem = makeItem({
+    kind: 'aws_ak',
+    provider_group: 'other',
+    secret: `${akiaVal}|${awsSk}|us-east-1`,
+    ai_tag: {
+      tier: 'paid',
+      sub_provider: 'AWS Bedrock',
+      summary: '实测Bedrock可用·顶级claude-opus-4-6(global/us-west-2)·含CT',
+    },
+  });
+  assert.equal(inferSupplyProviderKey(paidAkiaItem), 'aws');
+  assert.equal(isNonAiMiscCredential(paidAkiaItem), false);
+  assert.equal(parseAwsCredential(paidAkiaItem).region, 'us-west-2');
+  assert.equal(formatSupplyLine(paidAkiaItem, { strictSupply: true }), null);
+  assert.equal(formatSupplyLine(paidAkiaItem, { strictSupply: false }), `${akiaVal}|${awsSk}|us-west-2`);
 
   const asiaItem = makeItem({
     kind: 'aws_ak',
@@ -371,4 +526,19 @@ test('parseAwsCredential and parseVertexCredential separate ABSK, AKIA, unsuppor
     ),
     'vertex',
   );
+
+  const antAdminSecret = 'sk-' + 'ant-admin01-OrgAdminTestKeyOnly1234567890abcdefghijkl';
+  const antAdminItem = makeItem({
+    kind: 'anthropic_key',
+    provider_group: 'ant',
+    secret: antAdminSecret,
+    ai_tag: {
+      tier: 'free',
+      sub_provider: 'Anthropic Admin',
+      base_url: '',
+      summary: 'Anthropic Admin · 仅组织管理不可推理',
+    },
+  });
+  assert.equal(formatSupplyLine(antAdminItem, { strictSupply: true }), null);
+  assert.equal(formatSupplyLine(antAdminItem, { strictSupply: false }), antAdminSecret);
 });

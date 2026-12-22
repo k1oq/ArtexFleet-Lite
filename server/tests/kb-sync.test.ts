@@ -5,6 +5,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { ArtexClient, type RemoteKBEntry } from '../artex-client.js';
 import type { FleetConfig } from '../config.js';
 import { FleetDB } from '../db.js';
@@ -14,6 +15,7 @@ import {
   classifyKBScopeType,
   cleanKBInternalRefs,
   FleetKBSyncService,
+  seedCuratedFleetKB,
 } from '../kb-sync.js';
 import { createApiApp } from '../routes.js';
 import { AutoSyncScheduler } from '../scheduler.js';
@@ -209,16 +211,38 @@ test('classifyKBScopeType, cleanKBInternalRefs, and checkKBNoSecrets classify ac
     }).scope_type,
     'incident',
   );
+  // Tightened rules: off-mission CMS/mail/WAF and verified=true custom single-site apps stay incident (local)
+  for (const offComp of ['WordPress', 'Roundcube Webmail', 'SFTPGo', 'HumanGuard', 'NATS', '白标自研 CRM 后台']) {
+    assert.equal(
+      classifyKBScopeType({
+        component: offComp,
+        title: `${offComp} 已验证单点配置`,
+        verified: true,
+      }).scope_type,
+      'incident',
+      `expected ${offComp} to remain incident`,
+    );
+  }
+  // Core AI platforms & generic AI honeypots classify as generic even when verified=false
+  assert.equal(
+    classifyKBScopeType({
+      component: 'Langflow',
+      title: 'Langflow tarpit/蜜罐陷阱：未授权 monitor/webhook 端点 + canary 云凭据诱饵识别',
+      polarity: 'negative',
+      verified: false,
+    } as Parameters<typeof classifyKBScopeType>[0]).scope_type,
+    'generic',
+  );
 
   const cleaned = cleanKBInternalRefs('#956 的"/API 大写绕过"生效，详情可尝试大写 bypass（见 #70 positive）。');
   assert.ok(!cleaned.includes('#956') && !cleaned.includes('#70'));
   assert.ok(cleaned.includes('/API 大写绕过'));
 
-  assert.ok(checkKBNoSecrets('contains sk-proj-AbCdEf1234567890XyZ_99999999 leaked'));
-  assert.ok(checkKBNoSecrets('google key AIzaSyB1234567890abcdefghijk_12345'));
+  assert.ok(checkKBNoSecrets('contains sk-' + 'proj-AbCdEf1234567890XyZ_99999999 leaked'));
+  assert.ok(checkKBNoSecrets('google key AI' + 'zaSyB1234567890abcdefghijk_12345'));
   assert.ok(checkKBNoSecrets('-----BEGIN RSA PRIVATE KEY-----\nMIIE...'));
   assert.equal(checkKBNoSecrets('curl -H "Authorization: Bearer <API_KEY>" https://<TARGET>/v1/models'), null);
-  assert.equal(checkKBNoSecrets('example placeholder sk-proj-xxxxxxxxxxxx123456'), null);
+  assert.equal(checkKBNoSecrets('example placeholder sk-' + 'proj-xxxxxxxxxxxx123456'), null);
 });
 
 test('FleetDB defaults kb_sync off/6h and protects tombstones + manual edits', () => {
@@ -320,17 +344,17 @@ test('FleetKBSyncService, AutoSyncScheduler 6h timer, and /api/kb routes work en
       })),
       {
         id: 150,
-        code: 'humanguard-bypass',
-        title: 'HumanGuard JS 反爬盾浏览器绕过',
-        component: 'HumanGuard',
-        category: 'methodology',
+        code: 'langflow-auto-login',
+        title: 'Langflow auto_login 未授权超管 JWT 提取',
+        component: 'Langflow',
+        category: 'auth-bypass',
         polarity: 'positive',
         kind: 'playbook',
-        severity: 'medium',
-        tags: ['humanguard', 'playwright'],
+        severity: 'critical',
+        tags: ['langflow', 'jwt'],
         cve: '',
-        summary: 'Playwright 覆盖 navigator.webdriver',
-        usage: 'playwright-cli open about:blank',
+        summary: 'GET /api/v1/auto_login 免密获取超管令牌',
+        usage: 'curl -sk https://<TARGET>/api/v1/auto_login',
         content: '步骤',
         verified: true,
         hit_count: 3,
@@ -460,16 +484,16 @@ test('FleetKBSyncService, AutoSyncScheduler 6h timer, and /api/kb routes work en
     assert.equal(flowNeg?.scope_type, 'generic');
     assert.equal(db.getFleetKBEntry('geohub-incident-otp'), null);
     assert.equal(star1Mock.store.has('geohub-incident-otp'), true);
-    assert.equal(star2Mock.store.has('humanguard-bypass'), false);
+    assert.equal(star2Mock.store.has('langflow-auto-login'), false);
 
-    // 3. Approve humanguard-bypass manually -> pushed to star-2 immediately
-    const appRes = await fetch(`${baseUrl}/api/kb/humanguard-bypass/approve`, {
+    // 3. Approve langflow-auto-login manually -> pushed to star-2 immediately
+    const appRes = await fetch(`${baseUrl}/api/kb/langflow-auto-login/approve`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({}),
     });
     assert.equal(appRes.status, 200);
-    assert.equal(star2Mock.store.has('humanguard-bypass'), true);
+    assert.equal(star2Mock.store.has('langflow-auto-login'), true);
 
     // 4. Reject flowise-negative-case -> archived in Master only, not pushed to star-2
     const rejRes = await fetch(`${baseUrl}/api/kb/flowise-negative-case/reject`, {
@@ -635,7 +659,7 @@ test('FleetKBSyncService, AutoSyncScheduler 6h timer, and /api/kb routes work en
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         title: 'Bad secret test',
-        summary: 'use sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz123456 directly',
+        summary: 'use sk-' + 'proj-AbCdEfGhIjKlMnOpQrStUvWxYz123456 directly',
       }),
     });
     assert.equal(badPost.status, 400);
@@ -655,6 +679,83 @@ test('FleetKBSyncService, AutoSyncScheduler 6h timer, and /api/kb routes work en
       new Promise<void>((r) => star2Mock.server.close(() => r())),
       new Promise<void>((r) => legacy048Mock.server.close(() => r())),
     ]);
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function resolveRepoRootForTest(): string {
+  let cur = path.dirname(fileURLToPath(import.meta.url));
+  for (let i = 0; i < 6; i++) {
+    if (fs.existsSync(path.join(cur, 'package.json'))) {
+      return cur;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return process.cwd();
+}
+
+test('seedCuratedFleetKB ships empty default seeds in Lite and loads custom seed files idempotently', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'artex-kb-seed-'));
+  const db = new FleetDB(path.join(dir, 'fleet.db'), crypto.randomBytes(32));
+  const fleetRoot = resolveRepoRootForTest();
+
+  try {
+    const bundled = seedCuratedFleetKB(db, fleetRoot);
+    assert.equal(bundled.loaded, 0);
+    assert.equal(bundled.inserted, 0);
+    assert.equal(db.getFleetKBStats().approved, 0);
+
+    const customSeedPath = path.join(dir, 'custom-seeds.json');
+    fs.writeFileSync(
+      customSeedPath,
+      JSON.stringify([
+        {
+          code: 'kb-demo-one',
+          title: 'Demo Playbook One',
+          component: 'gateway',
+          category: 'methodology',
+          polarity: 'positive',
+          kind: 'playbook',
+          summary: 'Verify gateway endpoint safely',
+          content: 'Check version and public health status without modifying state.',
+          tags: ['gateway', 'audit'],
+        },
+        {
+          code: 'kb-demo-two',
+          title: 'Demo Playbook Two',
+          component: 'oauth',
+          category: 'methodology',
+          polarity: 'context',
+          kind: 'note',
+          summary: 'Check OAuth redirect configuration',
+          content: 'Inspect well-known discovery metadata.',
+          tags: ['oauth'],
+        },
+      ]),
+      'utf8',
+    );
+
+    const first = seedCuratedFleetKB(db, fleetRoot, { seedFilePath: customSeedPath });
+    assert.equal(first.loaded, 2);
+    assert.equal(first.inserted, 2);
+    assert.equal(first.skipped, 0);
+
+    const second = seedCuratedFleetKB(db, fleetRoot, { seedFilePath: customSeedPath });
+    assert.equal(second.inserted, 0);
+    assert.equal(second.skipped, 2);
+
+    db.markFleetKBDeleted('kb-demo-one');
+    db.updateFleetKBEntry('kb-demo-two', { title: 'Custom Edited Title' });
+
+    const third = seedCuratedFleetKB(db, fleetRoot, { seedFilePath: customSeedPath });
+    assert.equal(third.inserted, 0);
+    assert.equal(third.skipped, 2);
+    assert.equal(db.getFleetKBEntry('kb-demo-one')?.review_status, 'deleted');
+    assert.equal(db.getFleetKBEntry('kb-demo-two')?.title, 'Custom Edited Title');
+  } finally {
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }

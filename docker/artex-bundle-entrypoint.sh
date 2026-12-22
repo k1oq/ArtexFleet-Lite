@@ -62,9 +62,22 @@ if [ -d /app/data/tools ]; then
   fi
 fi
 
-if [ -f /app/skills/api-recon/wordlists/api.txt ]; then
+if [ -f /app/skills/ai-platform-fast-audit/wordlists/api.txt ]; then
+  mkdir -p /opt/wordlists
+  ln -sfn /app/skills/ai-platform-fast-audit/wordlists/api.txt /opt/wordlists/api.txt 2>/dev/null || true
+elif [ -f /app/skills/api-security/wordlists/api.txt ]; then
+  mkdir -p /opt/wordlists
+  ln -sfn /app/skills/api-security/wordlists/api.txt /opt/wordlists/api.txt 2>/dev/null || true
+elif [ -f /app/skills/api-recon/wordlists/api.txt ]; then
   mkdir -p /opt/wordlists
   ln -sfn /app/skills/api-recon/wordlists/api.txt /opt/wordlists/api.txt 2>/dev/null || true
+fi
+if [ -f /app/skills/ai-platform-fast-audit/scripts/artex-ai-fastcheck.py ]; then
+  mkdir -p /app/data/tools
+  sed -i 's/\r$//' /app/skills/ai-platform-fast-audit/scripts/artex-ai-fastcheck.py 2>/dev/null || true
+  chmod +x /app/skills/ai-platform-fast-audit/scripts/artex-ai-fastcheck.py 2>/dev/null || true
+  ln -sfn /app/skills/ai-platform-fast-audit/scripts/artex-ai-fastcheck.py /app/data/tools/artex-ai-fastcheck 2>/dev/null || true
+  ln -sfn /app/data/tools/artex-ai-fastcheck /usr/local/bin/artex-ai-fastcheck 2>/dev/null || true
 fi
 
 # Ensure root-friendly Chromium launch options for @playwright/mcp inside container

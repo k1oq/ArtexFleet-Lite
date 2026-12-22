@@ -1,21 +1,44 @@
 import net from 'node:net';
+import type { Duplex } from 'node:stream';
 import type { FleetDB } from './db.js';
 import { SSHConnection } from './ssh.js';
-import type { TunnelInfo } from './types.js';
+import type { NodePublic, NodeSecrets, TunnelInfo } from './types.js';
+
+export type TunnelForwardChannel = Duplex & { close?: () => void };
+
+export interface TunnelSSHConnection {
+  isClosed(): boolean;
+  onClose(fn: () => void): () => void;
+  close(): void;
+  forwardOut(
+    srcIP: string,
+    srcPort: number,
+    dstIP: string,
+    dstPort: number,
+    timeoutMs?: number,
+  ): Promise<TunnelForwardChannel>;
+}
 
 interface ActiveTunnel {
   info: TunnelInfo;
   server: net.Server;
-  conn: SSHConnection;
+  conn: TunnelSSHConnection;
+  consecutiveForwardFailures: number;
 }
 
 export class TunnelManager {
   private readonly db: FleetDB;
+  private readonly connectFn: (node: NodePublic, secrets: NodeSecrets) => Promise<TunnelSSHConnection>;
   private readonly active = new Map<string, ActiveTunnel>();
   private readonly pending = new Map<string, Promise<TunnelInfo>>();
+  private readonly lastReconnectLogAt = new Map<string, number>();
 
-  constructor(db: FleetDB) {
+  constructor(
+    db: FleetDB,
+    connectFn?: (node: NodePublic, secrets: NodeSecrets) => Promise<TunnelSSHConnection>,
+  ) {
     this.db = db;
+    this.connectFn = connectFn ?? ((node, secrets) => SSHConnection.connect(node, secrets));
   }
 
   listTunnels(): TunnelInfo[] {
@@ -25,7 +48,9 @@ export class TunnelManager {
   getActiveConnection(nodeId: string): SSHConnection | null {
     const existing = this.active.get(nodeId);
     if (existing && !existing.conn.isClosed()) {
-      return existing.conn;
+      return existing.conn instanceof SSHConnection
+        ? existing.conn
+        : (existing.conn as unknown as SSHConnection);
     }
     return null;
   }
@@ -49,6 +74,36 @@ export class TunnelManager {
     return promise;
   }
 
+  /**
+   * Race-safely tear down a stale or half-dead tunnel when a request fails.
+   * Only closes if the currently registered localPort matches `failedLocalPort`
+   * so concurrent callers never destroy a newly rebuilt tunnel.
+   */
+  invalidateTunnel(nodeId: string, failedLocalPort?: number, reason?: string): boolean {
+    const entry = this.active.get(nodeId);
+    if (!entry) return false;
+    if (failedLocalPort !== undefined && entry.info.localPort !== failedLocalPort) {
+      return false;
+    }
+    const closed = this.closeTunnel(nodeId);
+    if (closed && reason) {
+      const now = Date.now();
+      const prevAt = this.lastReconnectLogAt.get(nodeId) ?? 0;
+      if (now - prevAt >= 60_000) {
+        this.lastReconnectLogAt.set(nodeId, now);
+        this.db.addLog({
+          level: 'warn',
+          category: 'node',
+          node_id: entry.info.nodeId,
+          node_name: entry.info.nodeName,
+          title: `SSH 隧道异常，已自动断开准备重连 (旧端口 ${entry.info.localPort})`,
+          detail: reason,
+        });
+      }
+    }
+    return closed;
+  }
+
   private async createTunnel(nodeId: string): Promise<TunnelInfo> {
     const node = this.db.getNode(nodeId);
     const secrets = this.db.getNodeSecrets(nodeId);
@@ -56,19 +111,46 @@ export class TunnelManager {
       throw new Error(`节点不存在: ${nodeId}`);
     }
 
-    const conn = await SSHConnection.connect(node, secrets);
+    const conn = await this.connectFn(node, secrets);
+    let entryRef: ActiveTunnel | null = null;
 
     const server = net.createServer((socket) => {
+      socket.setNoDelay(true);
+      socket.setTimeout(120_000, () => {
+        if (!socket.destroyed) socket.destroy();
+      });
+
       conn
-        .forwardOut('127.0.0.1', socket.remotePort || 0, '127.0.0.1', node.artex_port)
+        .forwardOut('127.0.0.1', socket.remotePort || 0, '127.0.0.1', node.artex_port, 10_000)
         .then((channel) => {
+          if (entryRef) {
+            entryRef.consecutiveForwardFailures = 0;
+          }
+          if (socket.destroyed) {
+            try {
+              channel.close?.();
+              channel.destroy();
+            } catch {
+              // ignore
+            }
+            return;
+          }
+
           socket.pipe(channel);
           channel.pipe(socket);
 
+          let cleaned = false;
           const cleanup = () => {
+            if (cleaned) return;
+            cleaned = true;
             if (!socket.destroyed) socket.destroy();
             try {
-              channel.close();
+              channel.close?.();
+            } catch {
+              // ignore
+            }
+            try {
+              channel.destroy();
             } catch {
               // ignore
             }
@@ -79,8 +161,15 @@ export class TunnelManager {
           socket.on('close', cleanup);
           channel.on('close', cleanup);
         })
-        .catch(() => {
+        .catch((err) => {
           if (!socket.destroyed) socket.destroy();
+          if (entryRef) {
+            entryRef.consecutiveForwardFailures += 1;
+            if (conn.isClosed() || entryRef.consecutiveForwardFailures >= 3) {
+              const reason = err instanceof Error ? err.message : String(err);
+              this.invalidateTunnel(node.id, entryRef.info.localPort, reason);
+            }
+          }
         });
     });
 
@@ -109,7 +198,8 @@ export class TunnelManager {
       createdAt: new Date().toISOString(),
     };
 
-    const entry: ActiveTunnel = { info, server, conn };
+    const entry: ActiveTunnel = { info, server, conn, consecutiveForwardFailures: 0 };
+    entryRef = entry;
     this.active.set(nodeId, entry);
 
     const teardown = () => {

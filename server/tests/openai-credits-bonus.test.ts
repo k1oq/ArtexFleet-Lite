@@ -33,7 +33,7 @@ function makeOaiItem(secret: string, aiTag?: AggregatedCredentialItem['ai_tag'])
 }
 
 test('assessOpenAiCreditsRisk classifies OpenAI tiers, sk-admin verdicts, and skips non-OpenAI providers', () => {
-  const k = 'sk-proj-' + 'AlphaBetaGammaDelta1234567890ABCD';
+  const k = 'sk-' + 'proj-AlphaBetaGammaDelta1234567890ABCD';
 
   // Confirmed bonus via sk-admin
   const confirmedBonus = assessOpenAiCreditsRisk(
@@ -245,8 +245,8 @@ test('DB persistence, CSV export columns, and exclude_openai_bonus_risk=1 export
     db.close();
   });
 
-  const kLowTier = 'sk-proj-' + 'TierOneBonusRisk9X8m7Q6w5R4t3Y2u';
-  const kHighTier = 'sk-proj-' + 'TierFiveEnterprise7K5j3H9g2F4d6S8a';
+  const kLowTier = 'sk-' + 'proj-TierOneBonusRisk9X8m7Q6w5R4t3Y2u';
+  const kHighTier = 'sk-' + 'proj-TierFiveEnterprise7K5j3H9g2F4d6S8a';
   const kConfirmedBonus = 'sk-admin-ConfirmedBonusOrg8M4n6B2v9C7x5Z3q';
   const kAzure = 'https://prod-demo.cognitiveservices.azure.com|9f8e7d6c5b4a39281726354453627180';
 

@@ -464,6 +464,8 @@ export interface NodeDiskHealthItem {
   alert_level: 'ok' | 'warn' | 'critical';
   tasks_bytes: number;
   tasks_dir_count: number;
+  tasks_reclaimable_bytes?: number;
+  tasks_reclaimable_count?: number;
   sessions_bytes: number;
   sessions_old_bytes: number;
   sessions_old_count: number;
@@ -487,6 +489,33 @@ export interface NodeDiskCleanupResult {
   docker_images_pruned: boolean;
   docker_volumes_removed: string[];
   expired_sessions_removed: number;
+  finished_tasks_removed?: string[];
+  high_watermark_triggered?: boolean;
+  running_gc_triggered?: boolean;
+  via_http_api?: boolean;
+}
+
+export interface DiskAutoCleanupConfig {
+  enabled: boolean;
+  finished_task_retention_hours: number;
+  check_interval_minutes: number;
+  high_watermark_pct: number;
+  critical_gc_watermark_pct?: number;
+  pre_dispatch_cleanup?: boolean;
+  pre_dispatch_watermark_pct?: number;
+  pre_dispatch_max_finished_tasks?: number;
+  prune_expired_sessions: boolean;
+  session_expire_days: number;
+  prune_docker_cache: boolean;
+}
+
+export interface DiskAutoCleanupStatus extends DiskAutoCleanupConfig {
+  running: boolean;
+  last_run_at: string;
+  last_error: string;
+  last_reclaimed_bytes: number;
+  last_removed_task_dirs: number;
+  last_nodes_cleaned: number;
 }
 
 export interface TaskAutoCompleteGuardConfig {
@@ -531,6 +560,7 @@ export interface AutoSyncStatus {
     last_pulled: number;
     last_pushed: number;
   };
+  disk_cleanup?: DiskAutoCleanupStatus;
 }
 
 export type FleetLogLevel = 'info' | 'warn' | 'error';
@@ -579,6 +609,7 @@ export interface FleetSettings {
   pending_scope_auto_notify_agent?: boolean;
   task_auto_complete_guard?: TaskAutoCompleteGuardConfig;
   kb_sync?: KBSyncConfig;
+  disk_auto_cleanup?: DiskAutoCleanupConfig;
   notify_webhook_url: string;
   ui_mode?: FleetUiMode;
   enabled_modules?: FleetEnabledModules;
@@ -817,7 +848,7 @@ export interface SessionHighlightItem {
   content: string;
 }
 
-export type CredentialAiTier = 'paid' | 'free' | 'invalid' | 'mock' | 'unverified';
+export type CredentialAiTier = 'paid' | 'low_tier' | 'free' | 'invalid' | 'mock' | 'unverified';
 
 export type OpenAiCreditsBonusStatus = 'confirmed_bonus' | 'confirmed_paid' | 'unknown';
 
@@ -854,6 +885,20 @@ export interface CredentialRotationEntry {
   updated_at: string;
 }
 
+export interface DeepSeekAutoPoolConfig {
+  enabled: boolean;
+  target_groups: string;
+  preferred_model: 'deepseek-flash' | 'deepseek-v4-pro';
+  include_ds_relays: boolean;
+  include_flagship_relays: boolean;
+  min_balance_usd: number;
+  min_balance_cny: number;
+  high_balance_usd: number;
+  high_balance_cny: number;
+  auto_cleanup_exhausted: boolean;
+  sync_interval_minutes: number;
+}
+
 export interface CredentialRotationPoolStatus {
   group: string;
   gateway_configured: boolean;
@@ -868,6 +913,8 @@ export interface CredentialRotationPoolStatus {
     by_family: Record<RotationPoolFamily, number>;
   };
   templates: Array<{ id: string; name: string; model: string; priority: number }>;
+  auto_pool_config?: DeepSeekAutoPoolConfig;
+  opt_out_count?: number;
 }
 
 export type KBSyncMode = 'off' | 'semi_auto' | 'full_auto';
@@ -978,7 +1025,8 @@ export type CredentialProbeTargetProvider =
   | 'openrouter'
   | 'zhipu'
   | 'moonshot'
-  | 'deepseek';
+  | 'deepseek'
+  | 'xai';
 
 export type CredentialProbeTargetModels = Record<CredentialProbeTargetProvider, string[]>;
 
@@ -1500,6 +1548,21 @@ export interface XlsxSheetSummary {
   excluded_by_default: boolean;
   exclude_reason: string;
   sample_headers: string[];
+}
+
+export type HostBlockCategory = 'honeypot' | 'pure_sso' | 'manual_block';
+
+export interface GlobalHostProfileRecord {
+  host_key: string;
+  category: HostBlockCategory;
+  reason: string;
+  source_node_name: string;
+  source_task_id: string;
+  source_task_name: string;
+  evidence: string;
+  hit_count: number;
+  first_seen_at: string;
+  last_seen_at: string;
 }
 
 export type CanonicalTaskStatus = 'running' | 'done' | 'paused' | 'stopped' | 'failed' | 'queued' | 'any';

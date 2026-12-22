@@ -1,0 +1,4 @@
+scripts/*.py text eol=lf
+skills/**/*.py text eol=lf
+skills/**/*.md text eol=lf
+docker/*.sh text eol=lf

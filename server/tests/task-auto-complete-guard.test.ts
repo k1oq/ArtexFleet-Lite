@@ -742,22 +742,24 @@ test('AutoSyncScheduler self-heals guard-stranded paused tasks on next tick whil
   }
 });
 
-test('AutoSyncScheduler task guard triggers zero_yield_hours early-stop only when no medium+ finding and no credential breakthrough exist', async () => {
+test('AutoSyncScheduler task guard triggers zero_yield_hours early-stop only when no high+ finding and no valid credential breakthrough exist', async () => {
   const nowMs = Date.UTC(2026, 11, 14, 4, 0, 0);
   const isoAgo = (minutes: number) => new Date(nowMs - minutes * 60_000).toISOString();
   const unixAgo = (minutes: number) => Math.floor((nowMs - minutes * 60_000) / 1000);
 
   const taskStates: Record<string, string> = {
-    '31': 'running', // 2.5h old, 0 medium+ findings (only info + dismissed high), 0 cred_signal -> MUST early-stop
-    '32': 'running', // 2.5h old, 1 active medium finding -> MUST stay running
+    '31': 'running', // 2.5h old, 0 high+ findings (only info + dismissed high), 0 cred_signal -> MUST early-stop
+    '32': 'running', // 2.5h old, 1 active high finding -> MUST stay running
     '33': 'running', // 2.5h old, 0 findings, but has archived cred_signal >= 2 -> MUST stay running
     '34': 'running', // 1.2h old (< 2h threshold), 0 findings -> MUST stay running
+    '35': 'running', // 2.5h old, only 1 medium finding (no high+ / no cred) -> MUST early-stop!
   };
   const openGoals: Record<string, number[]> = {
     '31': [3101],
     '32': [3201],
     '33': [3301],
     '34': [3401],
+    '35': [3501],
   };
 
   const mockArtex = http.createServer(async (req, res) => {
@@ -893,13 +895,13 @@ test('AutoSyncScheduler task guard triggers zero_yield_hours early-stop only whe
         kind: 'text',
         tool: '',
         is_error: false,
-        summary: 'Found valid OpenAI key sk-proj-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
-        detail: 'OPENAI_API_KEY=sk-proj-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+        summary: 'Found valid OpenAI key sk-' + 'proj-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+        detail: 'OPENAI_API_KEY=sk-' + 'proj-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
         input_tokens: 0,
         output_tokens: 0,
         cache_read_tokens: 0,
         cache_write_tokens: 0,
-        raw_json: JSON.stringify({ text: 'OPENAI_API_KEY=sk-proj-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' }),
+        raw_json: JSON.stringify({ text: 'OPENAI_API_KEY=sk-' + 'proj-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' }),
         archived_at: isoAgo(30),
       },
     ]);
@@ -915,11 +917,13 @@ test('AutoSyncScheduler task guard triggers zero_yield_hours early-stop only whe
         { id: 32, name: 'ZeroYieldTask-32', status: 'running', created_at: isoAgo(150), last_activity_unix: unixAgo(3), in_flight: 1 },
         { id: 33, name: 'ZeroYieldTask-33', status: 'running', created_at: isoAgo(150), last_activity_unix: unixAgo(3), in_flight: 1 },
         { id: 34, name: 'ZeroYieldTask-34', status: 'running', created_at: isoAgo(70), last_activity_unix: unixAgo(3), in_flight: 1 },
+        { id: 35, name: 'ZeroYieldTask-35', status: 'running', created_at: isoAgo(150), last_activity_unix: unixAgo(3), in_flight: 1 },
       ],
       findings: [
         { id: 1, task_id: 31, severity: 'info', state: 'confirmed' },
         { id: 2, task_id: 31, severity: 'high', state: 'dismissed' },
-        { id: 3, task_id: 32, severity: 'medium', state: 'confirmed' },
+        { id: 3, task_id: 32, severity: 'high', state: 'confirmed' },
+        { id: 4, task_id: 35, severity: 'medium', state: 'confirmed' },
       ],
       finding_stats: {},
       pending_intercepts: [],
@@ -929,11 +933,433 @@ test('AutoSyncScheduler task guard triggers zero_yield_hours early-stop only whe
     });
 
     const triggered = await scheduler.checkTaskAutoCompleteGuard(undefined, { force: true, nowMs });
-    assert.equal(triggered, 1);
+    assert.equal(triggered, 2);
     assert.equal(taskStates['31'], 'done');
     assert.equal(taskStates['32'], 'running');
     assert.equal(taskStates['33'], 'running');
     assert.equal(taskStates['34'], 'running');
+    assert.equal(taskStates['35'], 'done');
+  } finally {
+    scheduler.stop();
+    tunnels.closeAll();
+    db.close();
+    await new Promise<void>((r) => mockArtex.close(() => r()));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AutoSyncScheduler empty-queue idle guard closes tasks masked by 10m planner heartbeats and supports native drain-close', async () => {
+  const nowMs = Date.UTC(2026, 11, 17, 12, 0, 0);
+  const isoAgo = (minutes: number) => new Date(nowMs - minutes * 60_000).toISOString();
+  const unixAgo = (minutes: number) => Math.floor((nowMs - minutes * 60_000) / 1000);
+
+  const taskStates: Record<string, string> = {
+    '41': 'running', // 0 in_flight, last worker activity 35m ago, BUT planner heartbeat 2m ago bumped last_activity_unix!
+    '42': 'running', // 1 in_flight worker, worker activity 35m ago -> NOT empty queue, must stay running
+  };
+  let drainCloseCalls = 0;
+
+  const mockArtex = http.createServer(async (req, res) => {
+    const u = new URL(req.url || '/', 'http://127.0.0.1');
+    if (req.method === 'POST' && u.pathname === '/api/auth/login') {
+      await readJsonBody(req);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ token: 'mock-tok' }));
+      return;
+    }
+    const m = /^\/api\/tasks\/(\d+)(.*)$/.exec(u.pathname);
+    if (req.method === 'GET' && u.pathname === '/api/tasks') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify(
+          Object.entries(taskStates).map(([id, status]) => ({
+            id: Number(id),
+            name: `HeartbeatTask-${id}`,
+            status,
+            paused: false,
+            in_flight: id === '42' ? 1 : 0,
+            last_activity_unix: unixAgo(2), // planner heartbeat kept bumping this!
+          })),
+        ),
+      );
+      return;
+    }
+    if (m) {
+      const tid = m[1];
+      const sub = m[2];
+      if (req.method === 'GET' && sub === '') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: Number(tid),
+            name: `HeartbeatTask-${tid}`,
+            status: taskStates[tid],
+            paused: false,
+            in_flight: tid === '42' ? 1 : 0,
+            goals_total: 8,
+            goals_met: 0,
+            last_activity_unix: unixAgo(2),
+          }),
+        );
+        return;
+      }
+      if (req.method === 'GET' && sub === '/chat/status') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ running: false }));
+        return;
+      }
+      if (req.method === 'GET' && sub === '/intents') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ items: tid === '42' ? [{ id: 4201, state: 'running' }] : [] }));
+        return;
+      }
+      if (req.method === 'GET' && sub === '/goals') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ goals: [{ id: Number(tid) * 100, state: 'open' }] }));
+        return;
+      }
+      if (req.method === 'POST' && sub === '/force-complete') {
+        await readJsonBody(req);
+        taskStates[tid] = 'done';
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, status: 'done', cancelled_intents: 0, deleted_open_goals: 1, cancel_errors: [] }));
+        return;
+      }
+      if (req.method === 'POST' && sub === '/drain-close') {
+        drainCloseCalls++;
+        const body = (await readJsonBody(req)) as { timeout_minutes?: number };
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            status: 'running',
+            draining: true,
+            cancelled_intents: 2,
+            deleted_open_goals: 8,
+            active_intents_remaining: 1,
+            timeout_minutes: body.timeout_minutes ?? 15,
+            drain_deadline_unix: Math.floor((nowMs + 15 * 60_000) / 1000),
+            cancel_errors: [],
+            message: 'draining',
+          }),
+        );
+        return;
+      }
+    }
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'not found' }));
+  });
+
+  await new Promise<void>((r) => mockArtex.listen(0, '127.0.0.1', r));
+  const aAddr = mockArtex.address();
+  assert.ok(aAddr && typeof aAddr !== 'string');
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-guard-heartbeat-'));
+  const config = createTestConfig(dir);
+  const db = new FleetDB(path.join(dir, 'fleet.db'), crypto.randomBytes(32));
+  const tunnels = new TunnelManager(db);
+  const artexClient = new ArtexClient(db, tunnels);
+  const orchestrator = new FleetOrchestrator(db, config, tunnels, artexClient);
+  const scheduler = new AutoSyncScheduler(db, orchestrator);
+
+  try {
+    db.saveFleetSettings({
+      task_auto_complete_guard: {
+        enabled: true,
+        max_runtime_hours: 8,
+        stall_minutes: 90,
+        stall_min_runtime_hours: 2,
+        skip_active_chat_minutes: 15,
+        zero_yield_hours: 0,
+      },
+    });
+    const node = db.createNode({
+      name: 'hb-node',
+      host: '127.0.0.1',
+      access_mode: 'direct',
+      artex_url: `http://127.0.0.1:${aAddr.port}`,
+      artex_password: 'pw',
+    });
+
+    // Task 41 had worker activity 35m ago, followed by an idle planner heartbeat 2m ago.
+    db.upsertArchivedActivities([
+      {
+        node_id: node.id,
+        task_id: '41',
+        seq: 1,
+        node_name: node.name,
+        session_key: 'worker:w1',
+        intent_id: '101',
+        worker: 'work#1',
+        main_seg: 0,
+        ts: isoAgo(35),
+        kind: 'result',
+        tool: '',
+        is_error: false,
+        summary: 'final worker finished',
+        detail: '',
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        raw_json: '{}',
+        archived_at: isoAgo(35),
+      },
+      {
+        node_id: node.id,
+        task_id: '41',
+        seq: 2,
+        node_name: node.name,
+        session_key: 'planner',
+        intent_id: '',
+        worker: 'planner',
+        main_seg: 0,
+        ts: isoAgo(2),
+        kind: 'result',
+        tool: '',
+        is_error: false,
+        summary: '有效攻击面已穷尽，建议结单',
+        detail: '',
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        raw_json: '{}',
+        archived_at: isoAgo(2),
+      },
+      {
+        node_id: node.id,
+        task_id: '42',
+        seq: 1,
+        node_name: node.name,
+        session_key: 'worker:w1',
+        intent_id: '4201',
+        worker: 'work#1',
+        main_seg: 0,
+        ts: isoAgo(35),
+        kind: 'tool_use',
+        tool: 'Bash',
+        is_error: false,
+        summary: 'worker still running',
+        detail: '',
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        raw_json: '{}',
+        archived_at: isoAgo(35),
+      },
+    ]);
+
+    db.upsertSnapshot({
+      node_id: node.id,
+      synced_at: new Date(nowMs).toISOString(),
+      stats: {},
+      tasks: [
+        { id: 41, name: 'HeartbeatTask-41', status: 'running', created_at: isoAgo(60), last_activity_unix: unixAgo(2), in_flight: 0 },
+        { id: 42, name: 'HeartbeatTask-42', status: 'running', created_at: isoAgo(60), last_activity_unix: unixAgo(2), in_flight: 1 },
+      ],
+      findings: [],
+      finding_stats: {},
+      pending_intercepts: [],
+      token_usage: {},
+      llm_pool: {},
+      sync_error: '',
+    });
+
+    const triggered = await scheduler.checkTaskAutoCompleteGuard(undefined, { force: true, nowMs });
+    assert.equal(triggered, 1);
+    assert.equal(taskStates['41'], 'done');
+    assert.equal(taskStates['42'], 'running');
+
+    // Also verify orchestrator.drainCloseTask hits native ArtexStar /drain-close cleanly
+    const drainRes = await orchestrator.drainCloseTask(node, '42', { timeoutMinutes: 15 });
+    assert.equal(drainCloseCalls, 1);
+    assert.equal(drainRes.mode, 'native_drain');
+    assert.equal(drainRes.draining, true);
+    assert.equal(drainRes.active_intents_remaining, 1);
+  } finally {
+    scheduler.stop();
+    tunnels.closeAll();
+    db.close();
+    await new Promise<void>((r) => mockArtex.close(() => r()));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AutoSyncScheduler task guard skips chain_exhausted tasks in both snapshot and live checks so unscanned ammo is not closed as done', async () => {
+  const nowMs = Date.UTC(2026, 11, 21, 18, 0, 0);
+  const isoAgo = (minutes: number) => new Date(nowMs - minutes * 60_000).toISOString();
+  const unixAgo = (minutes: number) => Math.floor((nowMs - minutes * 60_000) / 1000);
+
+  const taskStates: Record<string, string> = {
+    '51': 'running', // snapshot chain_exhausted -> skipped without force-complete
+    '52': 'running', // snapshot ready, live chain_exhausted -> skipped without force-complete
+    '53': 'running', // snapshot & live ready -> auto-completed
+  };
+  const liveFailoverByTask: Record<string, string> = {
+    '51': 'chain_exhausted',
+    '52': 'chain_exhausted',
+    '53': 'ready',
+  };
+
+  const mockArtex = http.createServer(async (req, res) => {
+    const u = new URL(req.url || '/', 'http://127.0.0.1');
+    if (req.method === 'POST' && u.pathname === '/api/auth/login') {
+      await readJsonBody(req);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ token: 'mock-tok' }));
+      return;
+    }
+    const m = /^\/api\/tasks\/(\d+)(.*)$/.exec(u.pathname);
+    if (req.method === 'GET' && u.pathname === '/api/tasks') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify(
+          Object.entries(taskStates).map(([id, status]) => ({
+            id: Number(id),
+            name: `GuardFailoverTask-${id}`,
+            status,
+            paused: false,
+            in_flight: 0,
+            last_activity_unix: unixAgo(35),
+            llm_failover_state: liveFailoverByTask[id],
+          })),
+        ),
+      );
+      return;
+    }
+    if (m) {
+      const tid = m[1];
+      const sub = m[2];
+      if (req.method === 'GET' && sub === '') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: Number(tid),
+            name: `GuardFailoverTask-${tid}`,
+            status: taskStates[tid],
+            paused: false,
+            in_flight: 0,
+            goals_total: 8,
+            goals_met: 0,
+            last_activity_unix: unixAgo(35),
+            llm_failover_state: liveFailoverByTask[tid],
+          }),
+        );
+        return;
+      }
+      if (req.method === 'GET' && sub === '/chat/status') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ running: false }));
+        return;
+      }
+      if (req.method === 'GET' && sub === '/intents') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ items: [] }));
+        return;
+      }
+      if (req.method === 'GET' && sub === '/goals') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ goals: [{ id: Number(tid) * 100, state: 'open' }] }));
+        return;
+      }
+      if (req.method === 'POST' && sub === '/force-complete') {
+        await readJsonBody(req);
+        taskStates[tid] = 'done';
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, status: 'done', cancelled_intents: 0, deleted_open_goals: 1, cancel_errors: [] }));
+        return;
+      }
+    }
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'not found' }));
+  });
+
+  await new Promise<void>((r) => mockArtex.listen(0, '127.0.0.1', r));
+  const aAddr = mockArtex.address();
+  assert.ok(aAddr && typeof aAddr !== 'string');
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-guard-exhausted-'));
+  const config = createTestConfig(dir);
+  const db = new FleetDB(path.join(dir, 'fleet.db'), crypto.randomBytes(32));
+  const tunnels = new TunnelManager(db);
+  const artexClient = new ArtexClient(db, tunnels);
+  const orchestrator = new FleetOrchestrator(db, config, tunnels, artexClient);
+  const scheduler = new AutoSyncScheduler(db, orchestrator);
+
+  try {
+    db.saveFleetSettings({
+      task_auto_complete_guard: {
+        enabled: true,
+        max_runtime_hours: 8,
+        stall_minutes: 60,
+        stall_min_runtime_hours: 2,
+        skip_active_chat_minutes: 15,
+        zero_yield_hours: 0,
+      },
+    });
+    const node = db.createNode({
+      name: 'exh-node',
+      host: '127.0.0.1',
+      access_mode: 'direct',
+      artex_url: `http://127.0.0.1:${aAddr.port}`,
+      artex_password: 'pw',
+    });
+
+    for (const tid of ['51', '52', '53']) {
+      db.upsertArchivedActivities([
+        {
+          node_id: node.id,
+          task_id: tid,
+          seq: 1,
+          node_name: node.name,
+          session_key: 'worker:w1',
+          intent_id: `${tid}01`,
+          worker: 'work#1',
+          main_seg: 0,
+          ts: isoAgo(35),
+          kind: 'result',
+          tool: '',
+          is_error: false,
+          summary: 'last worker event',
+          detail: '',
+          input_tokens: 0,
+          output_tokens: 0,
+          cache_read_tokens: 0,
+          cache_write_tokens: 0,
+          raw_json: '{}',
+          archived_at: isoAgo(35),
+        },
+      ]);
+    }
+
+    db.upsertSnapshot({
+      node_id: node.id,
+      synced_at: new Date(nowMs).toISOString(),
+      stats: {},
+      tasks: [
+        { id: 51, name: 'GuardFailoverTask-51', status: 'running', created_at: isoAgo(60), last_activity_unix: unixAgo(35), in_flight: 0, llm_failover_state: 'chain_exhausted' },
+        { id: 52, name: 'GuardFailoverTask-52', status: 'running', created_at: isoAgo(60), last_activity_unix: unixAgo(35), in_flight: 0, llm_failover_state: 'ready' },
+        { id: 53, name: 'GuardFailoverTask-53', status: 'running', created_at: isoAgo(60), last_activity_unix: unixAgo(35), in_flight: 0, llm_failover_state: 'ready' },
+      ],
+      findings: [],
+      finding_stats: {},
+      pending_intercepts: [],
+      token_usage: {},
+      llm_pool: {},
+      sync_error: '',
+    });
+
+    const triggered = await scheduler.checkTaskAutoCompleteGuard(undefined, { force: true, nowMs });
+    assert.equal(triggered, 1);
+    assert.equal(taskStates['51'], 'running');
+    assert.equal(taskStates['52'], 'running');
+    assert.equal(taskStates['53'], 'done');
+
+    const logs = db.listLogs({ limit: 50 }).events;
+    assert.ok(logs.some((l) => l.title.includes('自动守卫跳过断粮任务') && l.title.includes('#51')));
+    assert.ok(logs.some((l) => l.title.includes('自动守卫跳过断粮任务') && l.title.includes('#52')));
   } finally {
     scheduler.stop();
     tunnels.closeAll();

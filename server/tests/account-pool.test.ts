@@ -57,13 +57,13 @@ test('extracts 5 account-pool OAuth categories, decodes Codex JWT plan locally, 
 
   const claudeJson = JSON.stringify({
     claudeAiOauth: {
-      accessToken: 'sk-ant-oat01-ValidOAuthAccessTokenABCDEFGHIJKLMNOPQRSTUVWXYZ0123456',
-      refreshToken: 'sk-ant-ort01-ValidOAuthRefreshTokenABCDEFGHIJKLMNOPQRSTUVWXYZ012345',
+      accessToken: 'sk-ant-' + 'oat01-ValidOAuthAccessTokenABCDEFGHIJKLMNOPQRSTUVWXYZ0123456',
+      refreshToken: 'sk-ant-' + 'ort01-ValidOAuthRefreshTokenABCDEFGHIJKLMNOPQRSTUVWXYZ012345',
       expiresAt: 1800000000000,
       subscriptionType: 'max',
     },
   });
-  const standaloneOat = 'sk-ant-oat01-StandaloneLibreChatOAuthABCDEFGHIJKLMNOPQRSTUVWXYZ01234';
+  const standaloneOat = 'sk-ant-' + 'oat01-StandaloneLibreChatOAuthABCDEFGHIJKLMNOPQRSTUVWXYZ01234';
 
   const agyJson = JSON.stringify({
     token: {
@@ -78,7 +78,8 @@ test('extracts 5 account-pool OAuth categories, decodes Codex JWT plan locally, 
 
   const geminiProse =
     'Google cloud-platform(gem-cli@gmail.com, project direct-disk-484107-r5, ' +
-    'client_id 681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com, ' +
+    'client_id 681255809395-' +
+    'test0000000000000000000000000000.apps.googleusercontent.com, ' +
     'refresh_token 1//0gGeminiCliRefreshToken1234567890abcdef)';
 
   const noiseGmail =
@@ -116,7 +117,7 @@ test('extracts 5 account-pool OAuth categories, decodes Codex JWT plan locally, 
     [
       {
         node_id: 'n1',
-        node_name: '185.197.193.110',
+        node_name: '198.51.100.110',
         task_id: '13',
         task_name: 'S13',
         task_status: 'done',
@@ -214,7 +215,7 @@ test('CredentialClassifierManager enforces zero auto-probing for account-pool it
       username: 'claude@darmist.com',
       secret: JSON.stringify({
         claudeAiOauth: {
-          refreshToken: 'sk-ant-ort01-ZeroAutoProbeTestABCDEFGHIJKLMNOPQRSTUVWXYZ123456',
+          refreshToken: 'sk-ant-' + 'ort01-ZeroAutoProbeTestABCDEFGHIJKLMNOPQRSTUVWXYZ123456',
           subscriptionType: 'max',
         },
         email: 'claude@darmist.com',
@@ -297,7 +298,7 @@ test('HTTP routes support report account preview filtering, optional commit, and
 
   try {
     const node = db.createNode({
-      name: '185.197.193.110',
+      name: '198.51.100.110',
       host: '127.0.0.1',
       access_mode: 'direct',
       artex_port: 9999,
@@ -314,7 +315,7 @@ test('HTTP routes support report account preview filtering, optional commit, and
       markdown: [
         '### Discovered Accounts',
         '1) Codex RT=rt.1.HttpPreviewCodexTokenABCDEFGHIJKLMNOPQRSTUVWXYZ1234567 (user@codex.test ChatGPT Plus)',
-        '2) Claude Access=sk-ant-oat01-HttpAccessOnlyClaudeTokenABCDEFGHIJKLMNOPQRSTUVWXYZ123456',
+        '2) Claude Access=sk-ant-' + 'oat01-HttpAccessOnlyClaudeTokenABCDEFGHIJKLMNOPQRSTUVWXYZ123456',
       ].join('\n'),
       fetched_at: '2026-12-14T12:00:00Z',
       error: '',
@@ -606,7 +607,7 @@ test('probeAccountLive supports Codex/Claude/Gemini refresh rotation, free-downg
     username: 'claude@darmist.com',
     secret: JSON.stringify({
       claudeAiOauth: {
-        refreshToken: 'sk-ant-ort01-OldClaudeRefreshTokenABCDEFGHIJKLMNOPQRSTUVWXYZ012345',
+        refreshToken: 'sk-ant-' + 'ort01-OldClaudeRefreshTokenABCDEFGHIJKLMNOPQRSTUVWXYZ012345',
         subscriptionType: 'max',
       },
       email: 'claude@darmist.com',
@@ -622,8 +623,8 @@ test('probeAccountLive supports Codex/Claude/Gemini refresh rotation, free-downg
           status: 200,
           headers: {},
           body: JSON.stringify({
-            access_token: 'sk-ant-oat01-NewClaudeAccessTokenABCDEFGHIJKLMNOPQRSTUVWXYZ012345',
-            refresh_token: 'sk-ant-ort01-NewClaudeRefreshTokenABCDEFGHIJKLMNOPQRSTUVWXYZ012345',
+            access_token: 'sk-ant-' + 'oat01-NewClaudeAccessTokenABCDEFGHIJKLMNOPQRSTUVWXYZ012345',
+            refresh_token: 'sk-ant-' + 'ort01-NewClaudeRefreshTokenABCDEFGHIJKLMNOPQRSTUVWXYZ012345',
             expires_in: 28800,
           }),
         };
@@ -644,7 +645,166 @@ test('probeAccountLive supports Codex/Claude/Gemini refresh rotation, free-downg
   assert.match(claudeRes.updated_secret || '', /NewClaudeRefreshToken/);
   assert.match(claudeRes.summary, /已回写新RT/);
 
-  // 5. Gemini CLI missing client_secret -> honest unverified; with client_secret -> paid/free
+  // 4b. Codex Go / Edu tier classification
+  for (const [rawPlan, wantLabel] of [
+    ['chatgpt_go', 'Go'],
+    ['edu', 'Edu'],
+  ] as const) {
+    const planJwt = mkJwt({
+      email: `${wantLabel.toLowerCase()}@example.com`,
+      'https://api.openai.com/auth': { chatgpt_plan_type: rawPlan },
+    });
+    const r = await probeAccountLive(codexItem, {
+      zeroCostOnly: true,
+      httpRequest: async () => ({
+        status: 200,
+        headers: {},
+        body: JSON.stringify({ access_token: planJwt, id_token: planJwt }),
+      }),
+    });
+    assert.equal(r.probed, true);
+    assert.equal(r.tier, 'paid');
+    assert.equal(r.sub_provider, `ChatGPT ${wantLabel}`);
+    assert.equal(
+      parseAccountCredential({ ...codexItem, secret: r.updated_secret || '' }).planType,
+      wantLabel,
+    );
+  }
+
+  // 4c. Claude OAuth /api/oauth/profile resolves Max 20x / Max 5x / Pro / Free and strips _plan_type on clean export
+  const claudeProfileCases = [
+    {
+      label: 'max20x',
+      profile: {
+        account: { email: 'm20@darmist.com', has_claude_pro: false, has_claude_max: true },
+        organization: { organization_type: 'claude_max', rate_limit_tier: 'default_claude_max_20x' },
+      },
+      wantTier: 'paid',
+      wantBadge: 'Max 20x',
+      wantSummary: /Claude Max 20x.*m20@darmist\.com/,
+    },
+    {
+      label: 'max5x',
+      profile: {
+        account: { email: 'm5@darmist.com', has_claude_pro: false, has_claude_max: true },
+        organization: { organization_type: 'claude_max', rate_limit_tier: 'default_claude_max_5x' },
+      },
+      wantTier: 'paid',
+      wantBadge: 'Max 5x',
+      wantSummary: /Claude Max 5x/,
+    },
+    {
+      label: 'pro',
+      profile: {
+        account: { email: 'pro@darmist.com', has_claude_pro: true, has_claude_max: false },
+        organization: { organization_type: 'claude_pro', rate_limit_tier: 'default_claude_pro' },
+      },
+      wantTier: 'paid',
+      wantBadge: 'Pro',
+      wantSummary: /Claude Pro/,
+    },
+    {
+      label: 'free',
+      profile: {
+        account: { email: 'free@darmist.com', has_claude_pro: false, has_claude_max: false },
+        organization: { organization_type: 'claude_free', rate_limit_tier: 'default_claude_free' },
+      },
+      wantTier: 'free',
+      wantBadge: 'Free',
+      wantSummary: /实测免费号 · Claude Free/,
+    },
+  ] as const;
+
+  for (const tc of claudeProfileCases) {
+    const resP = await probeAccountLive(claudeItem, {
+      zeroCostOnly: true,
+      httpRequest: async (req) => {
+        if (req.url === 'https://console.anthropic.com/v1/oauth/token') {
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify({
+              access_token: 'sk-ant-' + 'oat01-ClaudeProfileAccessTokenABCDEFGHIJKLMNOPQRSTUVWXYZ012',
+              refresh_token: 'sk-ant-' + 'ort01-ClaudeProfileRefreshTokenABCDEFGHIJKLMNOPQRSTUVWXYZ01',
+              expires_in: 28800,
+            }),
+          };
+        }
+        if (req.url === 'https://api.anthropic.com/api/oauth/profile') {
+          return { status: 200, headers: {}, body: JSON.stringify(tc.profile) };
+        }
+        if (req.url.startsWith('https://api.anthropic.com/v1/models')) {
+          return { status: 200, headers: {}, body: JSON.stringify({ data: [{ id: 'claude-sonnet-4-5' }] }) };
+        }
+        throw new Error(`Unexpected Claude URL: ${req.url}`);
+      },
+    });
+    assert.equal(resP.probed, true, tc.label);
+    assert.equal(resP.tier, tc.wantTier, tc.label);
+    assert.match(resP.summary, tc.wantSummary, tc.label);
+    assert.ok(resP.updated_secret);
+    const parsedOut = parseAccountCredential({
+      ...claudeItem,
+      secret: resP.updated_secret,
+      username: resP.updated_username || '',
+    });
+    assert.equal(parsedOut.planType, tc.wantBadge, tc.label);
+    assert.ok(!parsedOut.compactJson.includes('_plan_type'), 'internal _plan_type must strip on export');
+  }
+
+  // Access-only Claude token also gets Max 20x badge from /api/oauth/profile + rateLimitTier persistence
+  const claudeAccessOnly = {
+    ...claudeItem,
+    id: 'claude-access-only',
+    secret: JSON.stringify({
+      claudeAiOauth: {
+        accessToken: 'sk-ant-' + 'oat01-AccessOnlyClaudeTokenABCDEFGHIJKLMNOPQRSTUVWXYZ012345',
+      },
+    }),
+  };
+  const accessOnlyRes = await probeAccountLive(claudeAccessOnly, {
+    zeroCostOnly: true,
+    httpRequest: async (req) => {
+      if (req.url === 'https://api.anthropic.com/api/oauth/profile') {
+        return {
+          status: 200,
+          headers: {},
+          body: JSON.stringify({
+            account: { email: 'ao20x@darmist.com', has_claude_max: true },
+            organization: { organization_type: 'claude_max', rate_limit_tier: 'default_claude_max_20x' },
+          }),
+        };
+      }
+      if (req.url.startsWith('https://api.anthropic.com/v1/models')) {
+        return { status: 200, headers: {}, body: JSON.stringify({ data: [{ id: 'claude-opus-4-5' }] }) };
+      }
+      throw new Error(`Unexpected URL: ${req.url}`);
+    },
+  });
+  assert.equal(accessOnlyRes.probed, true);
+  assert.equal(accessOnlyRes.tier, 'paid');
+  assert.equal(accessOnlyRes.updated_username, 'ao20x@darmist.com');
+  assert.equal(
+    parseAccountCredential({ ...claudeAccessOnly, secret: accessOnlyRes.updated_secret || '' }).planType,
+    'Max 20x',
+  );
+
+  // Local extraction preserves rateLimitTier -> Max 20x badge before probing
+  const extracted20x = extractAccountCandidatesFromText(
+    JSON.stringify({
+      claudeAiOauth: {
+        accessToken: 'sk-ant-' + 'oat01-ExtractedMax20xAccessTokenABCDEFGHIJKLMNOPQRSTUVWXYZ01',
+        refreshToken: 'sk-ant-' + 'ort01-ExtractedMax20xRefreshTokenABCDEFGHIJKLMNOPQRSTUVWXYZ0',
+        subscriptionType: 'max',
+        rateLimitTier: 'default_claude_max_20x',
+      },
+      email: 'extract20x@darmist.com',
+    }),
+    { node_id: 'n1', node_name: '198.51.100.110', task_id: '13' },
+  );
+  assert.equal(extracted20x[0]?.planType, 'Max 20x');
+
+  // 5. Gemini CLI missing client_secret -> honest unverified; with client_secret -> paid/free tier classification
   const geminiMissing = {
     id: 'gem-1',
     source: 'session_extract' as const,
@@ -674,24 +834,46 @@ test('probeAccountLive supports Codex/Claude/Gemini refresh rotation, free-downg
       refresh_token: '1//0gGeminiRefreshToken1234567890abcdef',
     }),
   };
-  const gemLiveRes = await probeAccountLive(geminiFull, {
-    zeroCostOnly: true,
-    httpRequest: async (req) => {
-      if (req.url === 'https://oauth2.googleapis.com/token') {
-        return { status: 200, headers: {}, body: JSON.stringify({ access_token: 'ya29.gemLive', expires_in: 3599 }) };
-      }
-      if (req.url.startsWith('https://oauth2.googleapis.com/tokeninfo')) {
-        return { status: 200, headers: {}, body: JSON.stringify({ email: 'gemcli@gmail.com' }) };
-      }
-      if (req.url.includes('loadCodeAssist')) {
-        return { status: 200, headers: {}, body: JSON.stringify({ allowedTiers: [{ id: 'standard-tier', isDefault: true }] }) };
-      }
-      throw new Error(`Unexpected Gemini URL: ${req.url}`);
+  for (const gCase of [
+    {
+      cc: { paidTier: { id: 'g1-ultra-tier', name: 'Google AI Ultra' }, currentTier: { id: 'free-tier' } },
+      wantTier: 'paid',
+      wantBadge: 'AI Ultra',
     },
-  });
-  assert.equal(gemLiveRes.probed, true);
-  assert.equal(gemLiveRes.tier, 'paid');
-  assert.equal(gemLiveRes.updated_username, 'gemcli@gmail.com');
+    {
+      cc: { currentTier: { id: 'standard-tier', name: 'Gemini Code Assist Standard' } },
+      wantTier: 'paid',
+      wantBadge: 'GCP Standard',
+    },
+    {
+      cc: { allowedTiers: [{ id: 'standard-tier', isDefault: true }] },
+      wantTier: 'free',
+      wantBadge: 'Free',
+    },
+  ] as const) {
+    const gemLiveRes = await probeAccountLive(geminiFull, {
+      zeroCostOnly: true,
+      httpRequest: async (req) => {
+        if (req.url === 'https://oauth2.googleapis.com/token') {
+          return { status: 200, headers: {}, body: JSON.stringify({ access_token: 'ya29.gemLive', expires_in: 3599 }) };
+        }
+        if (req.url.startsWith('https://oauth2.googleapis.com/tokeninfo')) {
+          return { status: 200, headers: {}, body: JSON.stringify({ email: 'gemcli@gmail.com' }) };
+        }
+        if (req.url.includes('loadCodeAssist')) {
+          return { status: 200, headers: {}, body: JSON.stringify(gCase.cc) };
+        }
+        throw new Error(`Unexpected Gemini URL: ${req.url}`);
+      },
+    });
+    assert.equal(gemLiveRes.probed, true);
+    assert.equal(gemLiveRes.tier, gCase.wantTier);
+    assert.equal(gemLiveRes.updated_username, 'gemcli@gmail.com');
+    assert.equal(
+      parseAccountCredential({ ...geminiFull, secret: gemLiveRes.updated_secret || '' }).planType,
+      gCase.wantBadge,
+    );
+  }
 
   // 6. other_oauth honest unsupported
   const otherRes = await probeAccountLive({
@@ -709,25 +891,25 @@ test('CredentialClassifierManager auto-probes incoming API keys & accounts and a
   const db = new FleetDB(path.join(dir, 'fleet.db'), masterKey);
 
   try {
-    const validKey = 'sk-proj-' + 'k9Xm4pQr7vTz2wLn8bHc5jDf3gYs6uAe1nKp0mVx9rWq4t';
-    const deadKey = 'sk-proj-' + 'z3Bn8mKj5vPx2cRt9wLq4hGf7dYs1uAe6nKm0pVx8rWq2t';
+    const validKey = 'sk-' + 'proj-k9Xm4pQr7vTz2wLn8bHc5jDf3gYs6uAe1nKp0mVx9rWq4t';
+    const deadKey = 'sk-' + 'proj-z3Bn8mKj5vPx2cRt9wLq4hGf7dYs1uAe6nKm0pVx8rWq2t';
     const validAcctSecret = JSON.stringify({
       claudeAiOauth: {
-        refreshToken: 'sk-ant-ort01-r9Xm4pQr7vTz2wLn8bHc5jDf3gYs6uAe1nKp0mVx9rWq4t',
+        refreshToken: 'sk-ant-' + 'ort01-r9Xm4pQr7vTz2wLn8bHc5jDf3gYs6uAe1nKp0mVx9rWq4t',
         subscriptionType: 'max',
       },
       email: 'alive@acme-corp.io',
     });
     const rotatedAcctSecret = JSON.stringify({
       claudeAiOauth: {
-        refreshToken: 'sk-ant-ort01-q7Lm2pWn5vKz8xJc4bHt6jRf9gYs3uDe0nKp1mVx2rWq8t',
+        refreshToken: 'sk-ant-' + 'ort01-q7Lm2pWn5vKz8xJc4bHt6jRf9gYs3uDe0nKp1mVx2rWq8t',
         subscriptionType: 'max',
       },
       email: 'alive@acme-corp.io',
     });
     const deadAcctSecret = JSON.stringify({
       claudeAiOauth: {
-        refreshToken: 'sk-ant-ort01-p4Vn9mKj2vRx7cLt5wQq8hGf3dYs6uAe1nKm9pVx4rWq0t',
+        refreshToken: 'sk-ant-' + 'ort01-p4Vn9mKj2vRx7cLt5wQq8hGf3dYs6uAe1nKm9pVx4rWq0t',
         subscriptionType: 'pro',
       },
       email: 'dead@acme-corp.io',

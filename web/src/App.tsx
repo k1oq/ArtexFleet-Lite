@@ -1,65 +1,45 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  BookOpen,
-  ChevronDown,
-  ChevronRight,
+  AlertCircle,
+  CheckCircle2,
   Cpu,
-  Database,
   ExternalLink,
-  FileSpreadsheet,
-  FileText,
   KeyRound,
-  LayoutDashboard,
-  Link2,
   Lock,
   MessageSquare,
   Moon,
   Network,
-  PanelLeftClose,
-  PanelLeftOpen,
-  Rocket,
-  ScrollText,
+  PanelLeft,
   Search,
   Send,
   Server,
   Settings,
-  ShieldCheck,
-  SlidersHorizontal,
   Sun,
   Unplug,
-  Wrench,
   X,
-  Zap,
 } from 'lucide-react';
-import { apiFetch, getPanelToken, onUnauthorized, setPanelToken } from './api';
+import { apiFetch, getPanelToken, onUnauthorized, readApiCache, setPanelToken } from './api';
+import { ApprovalDrawer } from './components/ApprovalDrawer';
 import { CommandPalette } from './components/CommandPalette';
 import { CopyButton } from './components/CopyButton';
 import { Drawer } from './components/Drawer';
-import { DEFAULT_ENABLED_MODULES, FleetSettingsModal } from './components/FleetSettingsModal';
+import {
+  DEFAULT_ENABLED_MODULES,
+  FleetSettingsModal,
+  type SettingsCategory,
+} from './components/FleetSettingsModal';
 import { Modal } from './components/Modal';
 import { NodeConsoleWorkspace } from './components/NodeConsoleWorkspace';
-import { BTN_PRIMARY, BTN_SECONDARY, INPUT_CLS } from './components/ui';
+import { AppleEmptyState, AppleKbd, AppleToolbarPill } from './components/AppleKit';
+import { BTN_DESTRUCTIVE_QUIET, BTN_PRIMARY, BTN_SECONDARY, BTN_TINTED, INPUT_CLS } from './components/ui';
 import { AgentSessionsPage } from './pages/AgentSessionsPage';
-import { ClusterDataPage } from './pages/ClusterDataPage';
-import { CommandCenterPage } from './pages/CommandCenterPage';
-import { ConnectArtexPage } from './pages/ConnectArtexPage';
-import { DashboardPage } from './pages/DashboardPage';
-import { DeployPage } from './pages/DeployPage';
 import { DispatchPage } from './pages/DispatchPage';
-import { KnowledgeBasePage } from './pages/KnowledgeBasePage';
-import { LLMHubPage } from './pages/LLMHubPage';
-import { LogsPage } from './pages/LogsPage';
+import { ModelsWorkspacePage, type ModelsWorkspaceTab } from './pages/ModelsWorkspacePage';
 import { NodesPage } from './pages/NodesPage';
-import { OperationsPage } from './pages/OperationsPage';
-import { ProbeModelsPage } from './pages/ProbeModelsPage';
-import { ReportsPage } from './pages/ReportsPage';
-import { TaskTemplatesPage } from './pages/TaskTemplatesPage';
 import type {
   BackupRecord,
   ClusterSummary,
-  FleetEnabledModules,
   FleetSettings,
-  FleetUiMode,
   HealthInfo,
   JobRecord,
   LLMTemplatePublic,
@@ -69,6 +49,8 @@ import type {
   TaskTemplateRecord,
   TunnelInfo,
 } from './types';
+
+type PrimaryView = 'sessions' | 'dispatch' | 'nodes' | 'llm';
 
 const VALID_TABS: NavTab[] = [
   'dashboard',
@@ -88,55 +70,130 @@ const VALID_TABS: NavTab[] = [
   'logs',
 ];
 
+const VIEW_TITLES: Record<PrimaryView, string> = {
+  sessions: '会话',
+  dispatch: '派发',
+  nodes: '节点',
+  llm: '模型',
+};
+
+const PRIMARY_NAV: Array<{ id: PrimaryView; label: string; icon: React.FC<{ className?: string }> }> = [
+  { id: 'sessions', label: '会话', icon: MessageSquare },
+  { id: 'dispatch', label: '派发', icon: Send },
+  { id: 'nodes', label: '节点', icon: Server },
+];
+
 function parseHashTab(): NavTab {
   const raw = window.location.hash.replace(/^#\/?/, '') as NavTab;
   return VALID_TABS.includes(raw) ? raw : 'sessions';
 }
 
-const SIMPLE_CORE_TABS: NavTab[] = ['sessions', 'dispatch', 'reports', 'llm'];
-const SIMPLE_MORE_TABS: NavTab[] = ['dashboard', 'connect', 'templates', 'kb', 'probe', 'nodes', 'deploy', 'cluster', 'command', 'ops', 'logs'];
+function mapTabToView(tab: NavTab): PrimaryView {
+  switch (tab) {
+    case 'dispatch':
+    case 'templates':
+      return 'dispatch';
+    case 'nodes':
+    case 'connect':
+    case 'deploy':
+    case 'ops':
+      return 'nodes';
+    case 'llm':
+    case 'probe':
+      return 'llm';
+    default:
+      return 'sessions';
+  }
+}
 
 export const App: React.FC = () => {
-  const [tab, setTab] = useState<NavTab>(() => parseHashTab());
+  const initialHashTab = parseHashTab();
+  const [view, setView] = useState<PrimaryView>(() => mapTabToView(initialHashTab));
+  const [visitedViews, setVisitedViews] = useState<Set<PrimaryView>>(() => new Set([mapTabToView(initialHashTab)]));
+  const [dispatchSubTab, setDispatchSubTab] = useState<'queue' | 'task'>('queue');
+  const templateSignalSeqRef = useRef(initialHashTab === 'templates' ? 1 : 0);
+  const [openTemplatesSignal, setOpenTemplatesSignal] = useState<number>(() => templateSignalSeqRef.current);
+  const [modelsTab, setModelsTab] = useState<ModelsWorkspaceTab>(() =>
+    initialHashTab === 'probe' ? 'probe' : 'work',
+  );
+  const [modelsTabSignal, setModelsTabSignal] = useState(0);
+  const nodesAddSeqRef = useRef(
+    initialHashTab === 'connect' || initialHashTab === 'deploy' ? 1 : 0,
+  );
+  const [nodesAddSignal, setNodesAddSignal] = useState<{
+    mode: 'attach' | 'deploy';
+    seq: number;
+    nodeIds?: string[];
+  } | null>(() => {
+    if (initialHashTab === 'connect') return { mode: 'attach', seq: 1 };
+    if (initialHashTab === 'deploy') return { mode: 'deploy', seq: 1 };
+    return null;
+  });
+
   const [theme, setTheme] = useState<'dark' | 'light'>(() =>
-    localStorage.getItem('artex_fleet_theme') === 'light' ? 'light' : 'dark',
+    localStorage.getItem('artex_fleet_theme') === 'dark' ? 'dark' : 'light',
   );
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(
     () => localStorage.getItem('artex_fleet_sidebar_collapsed') === '1',
   );
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 767px)').matches
+      : false,
+  );
+  const effectiveCollapsed = sidebarCollapsed || isMobileViewport;
 
-  const [health, setHealth] = useState<HealthInfo | null>(null);
-  const [nodes, setNodes] = useState<NodePublic[]>([]);
-  const [jobs, setJobs] = useState<JobRecord[]>([]);
-  const [tunnels, setTunnels] = useState<TunnelInfo[]>([]);
-  const [templates, setTemplates] = useState<LLMTemplatePublic[]>([]);
-  const [taskTemplates, setTaskTemplates] = useState<TaskTemplateRecord[]>([]);
-  const [backups, setBackups] = useState<BackupRecord[]>([]);
-  const [cluster, setCluster] = useState<ClusterSummary | null>(null);
-  const [fleetSettings, setFleetSettings] = useState<FleetSettings>({
-    auto_sync_enabled: true,
-    auto_sync_interval_sec: 30,
-    notify_webhook_url: '',
-    ui_mode: 'simple',
-    enabled_modules: DEFAULT_ENABLED_MODULES,
-  });
+  const [health, setHealth] = useState<HealthInfo | null>(() => readApiCache<HealthInfo>('/api/health'));
+  const [nodes, setNodes] = useState<NodePublic[]>(() => readApiCache<{ nodes: NodePublic[] }>('/api/nodes')?.nodes ?? []);
+  const [jobs, setJobs] = useState<JobRecord[]>(() => readApiCache<{ jobs: JobRecord[] }>('/api/jobs?limit=30')?.jobs ?? []);
+  const [tunnels, setTunnels] = useState<TunnelInfo[]>(() => readApiCache<{ tunnels: TunnelInfo[] }>('/api/tunnels')?.tunnels ?? []);
+  const [templates, setTemplates] = useState<LLMTemplatePublic[]>(
+    () => readApiCache<{ templates: LLMTemplatePublic[] }>('/api/llm-templates')?.templates ?? [],
+  );
+  const [taskTemplates, setTaskTemplates] = useState<TaskTemplateRecord[]>(
+    () => readApiCache<{ templates: TaskTemplateRecord[] }>('/api/task-templates')?.templates ?? [],
+  );
+  const [backups, setBackups] = useState<BackupRecord[]>(
+    () => readApiCache<{ backups: BackupRecord[] }>('/api/backups')?.backups ?? [],
+  );
+  const [cluster, setCluster] = useState<ClusterSummary | null>(() => readApiCache<ClusterSummary>('/api/cluster/summary'));
+  const [pendingScopeCount, setPendingScopeCount] = useState<number>(
+    () => readApiCache<{ pending_scopes: unknown[] }>('/api/intercepts/pending-scopes')?.pending_scopes?.length ?? 0,
+  );
+  const [settingsLoaded, setSettingsLoaded] = useState(() => Boolean(readApiCache<{ settings: FleetSettings }>('/api/settings/fleet')?.settings));
+  const [fleetSettings, setFleetSettings] = useState<FleetSettings>(
+    () =>
+      readApiCache<{ settings: FleetSettings }>('/api/settings/fleet')?.settings ?? {
+        auto_sync_enabled: true,
+        auto_sync_interval_sec: 30,
+        notify_webhook_url: '',
+        ui_mode: 'simple',
+        enabled_modules: DEFAULT_ENABLED_MODULES,
+      },
+  );
 
-  const [moreNavOpen, setMoreNavOpen] = useState(false);
-  const [togglingUiMode, setTogglingUiMode] = useState(false);
-
-  const [preselectedDeployIds, setPreselectedDeployIds] = useState<string[]>([]);
   const [preselectedDispatchTemplateId, setPreselectedDispatchTemplateId] = useState<string | null>(null);
   const [sessionFocus, setSessionFocus] = useState<{ nodeId: string; taskId?: string } | null>(null);
-  const [activeJobId, setActiveJobId] = useState<string | null>(null);
-  const [syncingCluster, setSyncingCluster] = useState(false);
+  const [deployJobId, setDeployJobId] = useState<string | null>(null);
+  const [opsJobId, setOpsJobId] = useState<string | null>(null);
 
-  // Command Palette, Settings & Tunnel drawer
+  // Command Palette, Approval Drawer, Settings Modal & Tunnel Drawer
   const [cmdOpen, setCmdOpen] = useState(false);
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [approvalDrawerOpen, setApprovalDrawerOpen] = useState<boolean>(() => initialHashTab === 'command');
+  const [settingsOpen, setSettingsOpen] = useState<boolean>(
+    () => initialHashTab === 'kb' || initialHashTab === 'logs',
+  );
+  const [settingsCategory, setSettingsCategory] = useState<SettingsCategory>(() => {
+    if (initialHashTab === 'kb') return 'kb';
+    if (initialHashTab === 'logs') return 'logs';
+    return 'general';
+  });
   const [tunnelDrawerOpen, setTunnelDrawerOpen] = useState(false);
 
   // Panel lock modal
   const [authLocked, setAuthLocked] = useState(false);
+  const authLockedRef = useRef(authLocked);
+  authLockedRef.current = authLocked;
   const [panelPassword, setPanelPassword] = useState('');
   const [authErr, setAuthErr] = useState('');
 
@@ -157,22 +214,112 @@ export const App: React.FC = () => {
   // Toast
   const [toast, setToast] = useState<{ type: 'success' | 'error'; msg: string } | null>(null);
 
-  const navigateTab = useCallback((next: NavTab) => {
-    setTab(next);
-    const targetHash = `#${next}`;
-    if (window.location.hash !== targetHash) {
-      window.location.hash = targetHash;
+  const skipHashChangeRef = useRef(false);
+  const activeHashRef = useRef<string>('#sessions');
+
+  useEffect(() => {
+    setVisitedViews((prev) => {
+      if (prev.has(view)) return prev;
+      const next = new Set(prev);
+      next.add(view);
+      return next;
+    });
+    if (view === 'dispatch') {
+      activeHashRef.current = '#dispatch';
+    } else if (view === 'nodes') {
+      activeHashRef.current = '#nodes';
+    } else if (view === 'llm') {
+      activeHashRef.current = modelsTab === 'probe' ? '#probe' : '#llm';
+    } else {
+      activeHashRef.current = '#sessions';
+    }
+  }, [view, dispatchSubTab, modelsTab]);
+
+  const applyRouteTab = useCallback((next: NavTab) => {
+    if (next === 'command') {
+      setApprovalDrawerOpen(true);
+      return;
+    }
+    if (next === 'kb') {
+      setSettingsCategory('kb');
+      setSettingsOpen(true);
+      return;
+    }
+    if (next === 'logs') {
+      setSettingsCategory('logs');
+      setSettingsOpen(true);
+      return;
+    }
+    const targetView = mapTabToView(next);
+    setView(targetView);
+    if (targetView !== 'dispatch') {
+      setOpenTemplatesSignal(0);
+    }
+    if (targetView !== 'nodes') {
+      setNodesAddSignal(null);
+    }
+    if (next === 'dispatch') {
+      setDispatchSubTab('queue');
+    } else if (next === 'templates') {
+      templateSignalSeqRef.current += 1;
+      setOpenTemplatesSignal(templateSignalSeqRef.current);
+    } else if (next === 'connect') {
+      nodesAddSeqRef.current += 1;
+      setNodesAddSignal({ mode: 'attach', seq: nodesAddSeqRef.current });
+    } else if (next === 'deploy') {
+      nodesAddSeqRef.current += 1;
+      setNodesAddSignal({ mode: 'deploy', seq: nodesAddSeqRef.current });
+    } else if (next === 'llm') {
+      setModelsTab('work');
+      setModelsTabSignal((n) => n + 1);
+    } else if (next === 'probe') {
+      setModelsTab('probe');
+      setModelsTabSignal((n) => n + 1);
     }
   }, []);
 
+  const navigateTab = useCallback(
+    (next: NavTab) => {
+      applyRouteTab(next);
+      if (next !== 'command' && next !== 'kb' && next !== 'logs') {
+        const targetHash = `#${next}`;
+        if (window.location.hash !== targetHash) {
+          skipHashChangeRef.current = true;
+          window.location.hash = targetHash;
+        }
+      }
+    },
+    [applyRouteTab],
+  );
+
   useEffect(() => {
     if (!window.location.hash) {
-      window.history.replaceState(null, '', `#${tab}`);
+      window.history.replaceState(null, '', '#sessions');
     }
-    const onHash = () => setTab(parseHashTab());
+    const onHash = () => {
+      if (skipHashChangeRef.current) {
+        skipHashChangeRef.current = false;
+        return;
+      }
+      applyRouteTab(parseHashTab());
+    };
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
-  }, [tab]);
+  }, [applyRouteTab]);
+
+  const handleCloseApprovalDrawer = useCallback(() => {
+    setApprovalDrawerOpen(false);
+    if (window.location.hash === '#command') {
+      window.history.replaceState(null, '', activeHashRef.current);
+    }
+  }, []);
+
+  const handleCloseSettingsModal = useCallback(() => {
+    setSettingsOpen(false);
+    if (window.location.hash === '#kb' || window.location.hash === '#logs') {
+      window.history.replaceState(null, '', activeHashRef.current);
+    }
+  }, []);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
@@ -191,6 +338,17 @@ export const App: React.FC = () => {
     }
   }, [sidebarCollapsed]);
 
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(max-width: 767px)');
+    const onChange = (e: MediaQueryListEvent) => {
+      setIsMobileViewport(e.matches);
+    };
+    setIsMobileViewport(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
   const notify = useCallback((type: 'success' | 'error', msg: string) => {
     setToast({ type, msg });
     window.setTimeout(() => {
@@ -206,7 +364,7 @@ export const App: React.FC = () => {
         setAuthLocked(true);
         return;
       }
-      const [nRes, jRes, tRes, tplRes, taskTplRes, bRes, cRes, sRes] = await Promise.all([
+      const [nRes, jRes, tRes, tplRes, taskTplRes, bRes, cRes, sRes, scopeRes] = await Promise.all([
         apiFetch<{ nodes: NodePublic[] }>('/api/nodes'),
         apiFetch<{ jobs: JobRecord[] }>('/api/jobs?limit=30'),
         apiFetch<{ tunnels: TunnelInfo[] }>('/api/tunnels'),
@@ -215,6 +373,7 @@ export const App: React.FC = () => {
         apiFetch<{ backups: BackupRecord[] }>('/api/backups'),
         apiFetch<ClusterSummary>('/api/cluster/summary'),
         apiFetch<{ settings: FleetSettings }>('/api/settings/fleet'),
+        apiFetch<{ pending_scopes: unknown[] }>('/api/intercepts/pending-scopes').catch(() => null),
       ]);
       setNodes(nRes.nodes);
       setJobs(jRes.jobs);
@@ -223,23 +382,27 @@ export const App: React.FC = () => {
       setTaskTemplates(taskTplRes.templates);
       setBackups(bRes.backups);
       setCluster(cRes);
+      if (scopeRes && Array.isArray(scopeRes.pending_scopes)) {
+        setPendingScopeCount(scopeRes.pending_scopes.length);
+      }
       if (sRes?.settings) {
         setFleetSettings(sRes.settings);
+        setSettingsLoaded(true);
       }
       setAuthLocked(false);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (!authLocked && !msg.includes('Panel authentication required')) {
+      if (!authLockedRef.current && !msg.includes('Panel authentication required')) {
         console.error(err);
       }
     }
-  }, [authLocked]);
+  }, []);
 
   useEffect(() => {
     onUnauthorized(() => setAuthLocked(true));
     void refreshAll();
     const timer = window.setInterval(() => {
-      void refreshAll();
+      if (!document.hidden) void refreshAll();
     }, 10000);
     return () => window.clearInterval(timer);
   }, [refreshAll]);
@@ -383,23 +546,7 @@ export const App: React.FC = () => {
     }
   };
 
-  const handlePreflightAll = async () => {
-    if (nodes.length === 0) return;
-    try {
-      const res = await apiFetch<{ job: JobRecord }>('/api/jobs/preflight', {
-        method: 'POST',
-        body: JSON.stringify({ node_ids: nodes.map((n) => n.id) }),
-      });
-      setActiveJobId(res.job.id);
-      navigateTab('deploy');
-      notify('success', `已发起 ${nodes.length} 台节点环境探测`);
-    } catch (err) {
-      notify('error', err instanceof Error ? err.message : String(err));
-    }
-  };
-
   const handleSyncCluster = async () => {
-    setSyncingCluster(true);
     try {
       const res = await apiFetch<{ job: JobRecord }>('/api/jobs/sync-cluster', {
         method: 'POST',
@@ -407,621 +554,394 @@ export const App: React.FC = () => {
       });
       notify('success', `已开始同步 ${res.job.total_nodes} 台节点`);
       window.setTimeout(() => {
-        void refreshAll().finally(() => setSyncingCluster(false));
+        void refreshAll();
       }, 2500);
     } catch (err) {
-      setSyncingCluster(false);
       notify('error', err instanceof Error ? err.message : String(err));
     }
   };
 
-  const pendingCount = cluster?.totals.pending_intercepts ?? 0;
-  const onlineNodes = new Set(nodes.filter((n) => n.status === 'running' || n.status === 'online').map((n) => n.id));
-  const busyNodes = new Set(cluster?.tasks.filter((t) => String(t.status).toLowerCase() === 'running').map((t) => t._node_id));
-  const idleCount = cluster?.snapshots.filter((snapshot) =>
-    onlineNodes.has(snapshot.node_id) && snapshot.synced_at && !snapshot.sync_error && !busyNodes.has(snapshot.node_id),
-  ).length;
-  const uiMode: FleetUiMode = fleetSettings.ui_mode === 'pro' ? 'pro' : 'simple';
-  const isSimpleMode = uiMode === 'simple';
-  const enabledModules: FleetEnabledModules = fleetSettings.enabled_modules ?? DEFAULT_ENABLED_MODULES;
-  const isModuleEnabled = useCallback(
-    (id: NavTab) => (id in enabledModules ? enabledModules[id as keyof FleetEnabledModules] !== false : true),
-    [enabledModules],
-  );
+  const pendingCount = (cluster?.totals.pending_intercepts ?? 0) + pendingScopeCount;
+  const runningNodes = health?.running_nodes ?? 0;
+  const totalNodes = health?.total_nodes ?? nodes.length;
+  const onlineTone =
+    totalNodes === 0
+      ? 'bg-[#aeaeb2] dark:bg-[#636366]'
+      : runningNodes === totalNodes
+        ? 'bg-[var(--apple-green)]'
+        : runningNodes > 0
+          ? 'bg-[var(--apple-orange)]'
+          : 'bg-[var(--apple-red)]';
+  const onlineLabel =
+    totalNodes === 0
+      ? '暂无节点'
+      : runningNodes === totalNodes
+        ? '全部节点在线'
+        : runningNodes > 0
+          ? '部分节点离线'
+          : '节点全部离线';
 
-  const handleToggleUiMode = useCallback(async () => {
-    if (togglingUiMode) return;
-    const nextMode: FleetUiMode = isSimpleMode ? 'pro' : 'simple';
-    setTogglingUiMode(true);
-    try {
-      const res = await apiFetch<{ settings: FleetSettings }>('/api/settings/fleet', {
-        method: 'PUT',
-        body: JSON.stringify({ ui_mode: nextMode }),
-      });
-      if (res?.settings) {
-        setFleetSettings(res.settings);
-      } else {
-        setFleetSettings((prev) => ({ ...prev, ui_mode: nextMode }));
-      }
-      notify('success', nextMode === 'pro' ? '已切至完整模式' : '已切至精简模式');
-    } catch (err) {
-      notify('error', err instanceof Error ? err.message : String(err));
-    } finally {
-      setTogglingUiMode(false);
-    }
-  }, [togglingUiMode, isSimpleMode, notify]);
-
-  useEffect(() => {
-    if (!isModuleEnabled(tab)) {
-      setTab('dashboard');
-      if (window.location.hash !== '#dashboard') {
-        window.location.hash = 'dashboard';
-      }
-    }
-  }, [tab, isModuleEnabled]);
-
-  useEffect(() => {
-    if (isSimpleMode && SIMPLE_MORE_TABS.includes(tab)) {
-      setMoreNavOpen(true);
-    }
-  }, [isSimpleMode, tab]);
-
-  interface NavItemDef {
-    id: NavTab;
+  /*
+   * Sidebar row (sidebars.md › Best practices): rounded selection capsule,
+   * icons stay monochrome except the active item, which takes the accent color.
+   */
+  const renderSidebarItem = (opts: {
+    id: string;
     label: string;
     icon: React.FC<{ className?: string }>;
+    active: boolean;
     badge?: number;
-  }
-
-  const navById: Record<NavTab, NavItemDef> = {
-    dashboard: { id: 'dashboard', label: '总览', icon: LayoutDashboard },
-    connect: { id: 'connect', label: '接入', icon: Link2 },
-    nodes: { id: 'nodes', label: '节点', icon: Server },
-    deploy: { id: 'deploy', label: '部署', icon: Rocket },
-    llm: { id: 'llm', label: '模型', icon: Cpu, badge: templates.length || undefined },
-    probe: { id: 'probe', label: '验活模型', icon: Zap },
-    ops: { id: 'ops', label: '运维', icon: Wrench },
-    templates: { id: 'templates', label: '模板', icon: FileText, badge: taskTemplates.length || undefined },
-    kb: { id: 'kb', label: '知识库', icon: BookOpen },
-    dispatch: { id: 'dispatch', label: '派发', icon: Send },
-    sessions: { id: 'sessions', label: '会话', icon: MessageSquare },
-    reports: { id: 'reports', label: '报告', icon: FileSpreadsheet },
-    command: { id: 'command', label: '审批', icon: ShieldCheck, badge: pendingCount },
-    cluster: { id: 'cluster', label: '漏洞', icon: Database },
-    logs: { id: 'logs', label: '日志', icon: ScrollText },
-  };
-
-  const proNavGroups: Array<{ section: string; items: NavItemDef[] }> = [
-    {
-      section: '作战台',
-      items: [navById.dashboard, navById.sessions, navById.dispatch, navById.templates, navById.kb, navById.cluster, navById.reports],
-    },
-    {
-      section: '集群',
-      items: [navById.nodes, navById.connect, navById.deploy, navById.ops],
-    },
-    {
-      section: '模型与审批',
-      items: [navById.llm, navById.probe, navById.command, navById.logs],
-    },
-  ];
-
-  const simpleCoreItems = SIMPLE_CORE_TABS.map((id) => navById[id]).filter((it) => isModuleEnabled(it.id));
-  const simpleMoreItems = SIMPLE_MORE_TABS.map((id) => navById[id]).filter((it) => isModuleEnabled(it.id));
-
-  const navGroups = (
-    isSimpleMode ? [{ section: '作战台', items: simpleCoreItems }] : proNavGroups
-  )
-    .map((grp) => ({
-      ...grp,
-      items: grp.items.filter((it) => isModuleEnabled(it.id)),
-    }))
-    .filter((grp) => grp.items.length > 0);
-
-  const allNavItems = isSimpleMode
-    ? [...simpleCoreItems, ...simpleMoreItems]
-    : navGroups.flatMap((g) => g.items);
-
-  const renderNavButton = (item: NavItemDef) => {
-    const Icon = item.icon;
-    const active = tab === item.id;
+    onClick: () => void;
+  }) => {
+    const Icon = opts.icon;
     return (
       <button
+        key={opts.id}
         type="button"
-        key={item.id}
-        onClick={() => navigateTab(item.id)}
-        title={item.label}
-        className={`relative w-full flex items-center ${
-          sidebarCollapsed ? 'justify-center px-2' : 'justify-between px-3'
-        } py-2 rounded-lg text-sm transition-colors ${
-          active
-            ? 'bg-subtle text-ink font-semibold border border-line-strong'
-            : 'text-ink-muted hover:text-ink hover:bg-subtle/60 border border-transparent font-medium'
+        onClick={opts.onClick}
+        title={opts.label}
+        aria-current={opts.active ? 'page' : undefined}
+        className={`group relative w-full h-8 flex items-center ${
+          effectiveCollapsed ? 'justify-center px-0' : 'justify-between pl-2.5 pr-2'
+        } rounded-[8px] text-[13px] leading-none whitespace-nowrap transition-[background-color,color,transform] duration-150 active:scale-[0.98] focus:outline-none focus-visible:ring-[3px] focus-visible:ring-brand/35 ${
+          opts.active
+            ? 'bg-[var(--sidebar-selection)] text-ink font-semibold'
+            : 'text-ink-secondary hover:text-ink hover:bg-fill-3 font-medium'
         }`}
       >
-        {active && !sidebarCollapsed && (
-          <span className="absolute left-0 top-1.5 bottom-1.5 w-[3px] rounded-r bg-brand" />
-        )}
-        <span className="flex items-center gap-2.5">
-          <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-brand-fg' : ''}`} />
-          {!sidebarCollapsed && <span>{item.label}</span>}
-        </span>
-        {!sidebarCollapsed && item.badge !== undefined && item.badge > 0 && (
-          <span
-            className={`px-1.5 py-0.5 text-[10px] rounded-full font-semibold ${
-              item.id === 'command'
-                ? 'bg-rose-500 text-white'
-                : 'bg-muted-bg text-ink-secondary'
-            }`}
-          >
-            {item.badge}
-          </span>
-        )}
-        {sidebarCollapsed && item.badge !== undefined && item.badge > 0 && (
-          <span
-            className={`absolute top-1.5 right-1.5 w-2 h-2 rounded-full ${
-              item.id === 'command' ? 'bg-rose-500' : 'bg-brand'
+        <span className="flex items-center gap-2.5 min-w-0 overflow-hidden">
+          <Icon
+            className={`w-[17px] h-[17px] shrink-0 transition-colors ${
+              opts.active ? 'text-brand-fg' : 'text-ink-muted group-hover:text-ink-secondary'
             }`}
           />
+          {!effectiveCollapsed && <span className="whitespace-nowrap">{opts.label}</span>}
+        </span>
+        {!effectiveCollapsed && opts.badge !== undefined && opts.badge > 0 && (
+          <span className="min-w-[20px] h-[18px] px-1.5 inline-flex items-center justify-center text-[11px] rounded-full font-medium tabular-nums bg-fill-3 text-ink-muted shrink-0">
+            {opts.badge}
+          </span>
         )}
       </button>
     );
   };
 
+  const sidebarToggle = !isMobileViewport && (
+    <button
+      type="button"
+      onClick={() => setSidebarCollapsed((v) => !v)}
+      title={effectiveCollapsed ? '显示边栏' : '隐藏边栏'}
+      aria-label={effectiveCollapsed ? '显示边栏' : '隐藏边栏'}
+      aria-expanded={!effectiveCollapsed}
+      className="w-7 h-7 inline-flex items-center justify-center rounded-[7px] text-ink-muted hover:text-ink hover:bg-fill-3 active:scale-95 transition shrink-0 focus:outline-none focus-visible:ring-[3px] focus-visible:ring-brand/35"
+    >
+      <PanelLeft className="w-[17px] h-[17px]" />
+    </button>
+  );
+
   return (
     <div className="h-screen flex bg-canvas text-ink transition-colors overflow-hidden">
-      {/* Sidebar */}
+      {/*
+        Sidebar — Tahoe-style floating Liquid Glass panel (functional layer).
+        liquid-glass.md › The two layers; sidebars.md › Best practices
+        ("Consider letting people hide the sidebar"; no critical actions at the bottom).
+      */}
       <aside
         className={`${
-          sidebarCollapsed ? 'w-16' : 'w-60'
-        } shrink-0 bg-surface border-r border-line flex flex-col transition-all duration-200`}
+          effectiveCollapsed ? 'w-[60px] sm:w-[64px]' : 'w-[204px] sm:w-[224px]'
+        } shrink-0 p-2 pr-0 flex ${isMobileViewport ? '' : 'transition-[width] duration-300 ease-[cubic-bezier(0.32,0.72,0,1)]'}`}
       >
-        <div
-          className={`h-14 border-b border-line flex items-center ${
-            sidebarCollapsed ? 'justify-center px-2' : 'justify-between px-4'
-          }`}
-        >
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="relative w-8 h-8 rounded-lg bg-primary text-primary-ink flex items-center justify-center font-bold shadow-xs shrink-0">
-              AF
-              <span className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-brand border-2 border-surface" />
-            </div>
-            {!sidebarCollapsed && (
-              <div className="min-w-0">
-                <div className="text-sm font-bold tracking-wide text-ink truncate">ArtexFleet Lite</div>
-                <div className="text-[11px] text-ink-muted truncate">集群控制面</div>
-              </div>
+        <div className="flex-1 min-w-0 rounded-[16px] apple-glass-sidebar-floating flex flex-col overflow-hidden">
+          {/* Brand + sidebar toggle */}
+          <div
+            className={`h-[52px] flex items-center shrink-0 ${
+              effectiveCollapsed ? 'justify-center px-1.5' : 'justify-between pl-3.5 pr-2'
+            }`}
+          >
+            {effectiveCollapsed ? (
+              sidebarToggle || (
+                <span className="w-6 h-6 rounded-[7px] bg-[linear-gradient(180deg,#3a3a3c,#1c1c1e)] dark:bg-[linear-gradient(180deg,#f5f5f7,#d1d1d6)] grid place-items-center shadow-[0_0.5px_1px_rgba(0,0,0,0.2)] shrink-0">
+                  <span className="w-[7px] h-[7px] rounded-full bg-white dark:bg-[#1c1c1e]" />
+                </span>
+              )
+            ) : (
+              <>
+                <div className="flex items-center gap-2 min-w-0 overflow-hidden">
+                  <span
+                    aria-hidden="true"
+                    className="w-6 h-6 rounded-[7px] bg-[linear-gradient(180deg,#3a3a3c,#1c1c1e)] dark:bg-[linear-gradient(180deg,#f5f5f7,#d1d1d6)] grid place-items-center shadow-[0_0.5px_1px_rgba(0,0,0,0.2)] shrink-0"
+                  >
+                    <span className="w-[7px] h-[7px] rounded-full bg-white dark:bg-[#1c1c1e]" />
+                  </span>
+                  <span className="text-[13px] font-semibold tracking-[-0.01em] text-ink whitespace-nowrap">
+                    ArtexFleet Lite
+                  </span>
+                </div>
+                {sidebarToggle}
+              </>
             )}
           </div>
-          {!sidebarCollapsed && (
-            <button
-              type="button"
-              onClick={() => setSidebarCollapsed(true)}
-              title="折叠侧边栏"
-              aria-label="折叠侧边栏"
-              className="p-1.5 rounded-lg text-ink-muted hover:text-ink hover:bg-subtle transition-colors"
-            >
-              <PanelLeftClose className="w-4 h-4" />
-            </button>
-          )}
-        </div>
 
-        <nav className="flex-1 overflow-y-auto p-2.5 space-y-4">
-          {navGroups.map((grp) => (
-            <div key={grp.section} className="space-y-1">
-              {!sidebarCollapsed && (
-                <div className="px-2.5 pb-0.5 text-[10px] font-semibold uppercase tracking-wider text-ink-muted">
-                  {grp.section}
-                </div>
-              )}
-              {grp.items.map(renderNavButton)}
-            </div>
-          ))}
-
-          {isSimpleMode && simpleMoreItems.length > 0 && (
-            <div className="space-y-1 pt-2 border-t border-line/70">
-              {sidebarCollapsed ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSidebarCollapsed(false);
-                    setMoreNavOpen(true);
-                  }}
-                  title="更多菜单"
-                  className={`relative w-full flex items-center justify-center px-2 py-2 rounded-lg text-sm transition-colors ${
-                    SIMPLE_MORE_TABS.includes(tab)
-                      ? 'bg-subtle text-ink font-semibold border border-line-strong'
-                      : 'text-ink-muted hover:text-ink hover:bg-subtle/60 border border-transparent'
-                  }`}
-                >
-                  <SlidersHorizontal className="w-4 h-4 shrink-0" />
-                  {pendingCount > 0 && isModuleEnabled('command') && (
-                    <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-rose-500" />
-                  )}
-                </button>
-              ) : (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => setMoreNavOpen((v) => !v)}
-                    className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-[11px] font-semibold text-ink-muted hover:text-ink hover:bg-subtle/50 transition-colors"
-                  >
-                    <span className="inline-flex items-center gap-1.5">
-                      {moreNavOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
-                      <span>更多 ({simpleMoreItems.length})</span>
-                    </span>
-                    {!moreNavOpen && pendingCount > 0 && isModuleEnabled('command') && (
-                      <span className="px-1.5 py-0.5 text-[10px] rounded-full font-semibold bg-rose-500 text-white">
-                        {pendingCount}
-                      </span>
-                    )}
-                  </button>
-                  {moreNavOpen && <div className="space-y-1">{simpleMoreItems.map(renderNavButton)}</div>}
-                </>
+          {/* Primary workspaces */}
+          <nav className="px-2 pt-1" aria-label="主工作区">
+            {!effectiveCollapsed && (
+              <div className="px-2.5 pb-1 pt-1 text-[11px] font-semibold text-ink-muted tracking-[0.01em]">工作区</div>
+            )}
+            <div className="space-y-0.5">
+              {PRIMARY_NAV.map((item) =>
+                renderSidebarItem({
+                  id: item.id,
+                  label: item.label,
+                  icon: item.icon,
+                  active: view === item.id,
+                  onClick: () => navigateTab(item.id),
+                }),
               )}
             </div>
-          )}
-        </nav>
+          </nav>
 
-        <div className="p-3 border-t border-line text-xs space-y-2 text-ink-muted">
-          {sidebarCollapsed ? (
-            <button
-              type="button"
-              onClick={() => setSidebarCollapsed(false)}
-              title="展开侧边栏"
-              aria-label="展开侧边栏"
-              className="w-full flex justify-center p-1.5 rounded-lg hover:bg-subtle hover:text-ink transition-colors"
-            >
-              <PanelLeftOpen className="w-4 h-4" />
-            </button>
-          ) : (
-            <>
-              <div className="flex items-center justify-between">
-                <span>在线节点</span>
-                <span className="text-emerald-600 dark:text-emerald-400 font-semibold tabular-nums">
-                  {health?.running_nodes ?? 0} / {health?.total_nodes ?? 0}
-                </span>
-              </div>
-              <div className="flex items-center justify-between">
-                <span>SSH 隧道</span>
-                <button
-                  type="button"
-                  onClick={() => setTunnelDrawerOpen(true)}
-                  className="text-brand-fg font-semibold hover:underline tabular-nums"
-                >
-                  {tunnels.length} 条
-                </button>
-              </div>
-              <div className="flex items-center justify-between">
-                <span>界面模式</span>
-                <button
-                  type="button"
-                  disabled={togglingUiMode}
-                  onClick={() => void handleToggleUiMode()}
-                  title="切换精简 / 完整模式"
-                  className="text-brand-fg font-semibold hover:underline disabled:opacity-50"
-                >
-                  {isSimpleMode ? '精简 · 切完整' : '完整 · 切精简'}
-                </button>
-              </div>
-            </>
+          {/* Configuration */}
+          <nav className="px-2 pt-4" aria-label="配置与系统">
+            {!effectiveCollapsed ? (
+              <div className="px-2.5 pb-1 text-[11px] font-semibold text-ink-muted tracking-[0.01em]">配置</div>
+            ) : (
+              <div className="mx-2.5 mb-2 apple-hairline-t" />
+            )}
+            <div className="space-y-0.5">
+              {renderSidebarItem({
+                id: 'llm',
+                label: '模型',
+                icon: Cpu,
+                active: view === 'llm',
+                onClick: () => navigateTab('llm'),
+              })}
+              {renderSidebarItem({
+                id: 'settings',
+                label: '设置',
+                icon: Settings,
+                active: settingsOpen,
+                onClick: () => {
+                  setSettingsCategory('general');
+                  setSettingsOpen(true);
+                },
+              })}
+            </div>
+          </nav>
+
+          <div className="flex-1" />
+
+          {/* Quiet, non-critical footer status (sidebars.md › Desktop: nothing critical at the bottom) */}
+          {!effectiveCollapsed && (
+            <div className="px-4 pb-3.5 pt-2 text-[11px] text-ink-muted flex items-center gap-1.5 whitespace-nowrap overflow-hidden">
+              <span aria-hidden="true" className={`w-1.5 h-1.5 rounded-full shrink-0 ${onlineTone}`} />
+              <span className="truncate">{onlineLabel}</span>
+            </div>
           )}
         </div>
       </aside>
 
-      {/* Main Content */}
+      {/* Main Column */}
       <div className="flex-1 flex flex-col min-w-0 min-h-0">
-        <header className="h-14 px-6 border-b border-line bg-surface/90 backdrop-blur-xs flex items-center justify-between gap-4 shrink-0">
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="text-sm font-semibold text-ink whitespace-nowrap shrink-0">
-              {allNavItems.find((i) => i.id === tab)?.label}
-            </div>
-            <button
-              type="button"
-              onClick={() => navigateTab(isModuleEnabled('cluster') ? 'cluster' : 'dashboard')}
-              className="hidden lg:inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-subtle border border-line text-[11px] text-ink-secondary hover:border-line-strong tabular-nums"
-              title="点击查看漏洞与任务"
-            >
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-              <span>节点 {health?.running_nodes ?? 0}/{health?.total_nodes ?? 0}</span>
-              <span>空闲 {idleCount ?? '—'}/{nodes.length}</span>
-              <span className="text-line-strong">·</span>
-              <span>任务 {cluster?.totals.tasks ?? 0}</span>
-            </button>
-          </div>
+        {/*
+          Window toolbar (functional layer). toolbars.md › Titles: concise title on the leading side;
+          toolbars.md › Item groupings: at most three groups → [status pills] [search] [appearance].
+        */}
+        <header className="h-[52px] pl-4 pr-3 sm:pl-6 sm:pr-4 apple-glass-toolbar flex items-center justify-between gap-2 sm:gap-4 shrink-0 min-w-0 z-10">
+          <h1 className="text-[17px] leading-[22px] font-semibold tracking-[-0.015em] text-ink whitespace-nowrap truncate min-w-0">
+            {VIEW_TITLES[view]}
+          </h1>
 
-          <div className="flex items-center gap-2 text-xs shrink-0">
-            <button
-              type="button"
-              onClick={() => navigateTab('dispatch')}
-              title="新建任务"
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs ${BTN_PRIMARY}`}
-            >
-              <Send className="w-3.5 h-3.5" />
-              <span>新建任务</span>
-            </button>
+          <div className="ml-auto flex items-center gap-1 sm:gap-1.5 shrink-0 min-w-0">
+            {/* Group 1 — status: on-demand capsules appear to the left of the fixed-width node pill */}
+            {pendingCount > 0 && (
+              <AppleToolbarPill
+                tone="danger"
+                live
+                onClick={() => setApprovalDrawerOpen(true)}
+                title="打开待审批"
+                ariaLabel={`${pendingCount} 项待审批`}
+                className="apple-pop-in px-2.5 sm:px-3"
+              >
+                <span className="tabular-nums font-semibold">{pendingCount}</span>
+                <span className="hidden sm:inline">待审批</span>
+              </AppleToolbarPill>
+            )}
 
+            {tunnels.length > 0 && (
+              <AppleToolbarPill
+                tone="accent"
+                icon={Network}
+                onClick={() => setTunnelDrawerOpen(true)}
+                title="查看活跃 SSH 隧道"
+                ariaLabel={`${tunnels.length} 条活跃隧道`}
+                className="apple-pop-in px-2.5"
+              >
+                <span className="hidden sm:inline">隧道</span>
+                <span className="tabular-nums">{tunnels.length}</span>
+              </AppleToolbarPill>
+            )}
+
+            <AppleToolbarPill
+              onClick={() => navigateTab('nodes')}
+              title={`${onlineLabel} · 查看节点`}
+              ariaLabel={`${runningNodes}/${totalNodes} 节点在线`}
+              dotClassName={onlineTone}
+              className="w-[64px] sm:w-[124px] px-2 sm:px-3"
+            >
+              <span className="tabular-nums">
+                {runningNodes}/{totalNodes}
+              </span>
+              <span className="hidden sm:inline text-ink-muted font-normal">节点在线</span>
+            </AppleToolbarPill>
+
+            <span aria-hidden="true" className="hidden sm:block w-px h-4 bg-separator mx-1" />
+
+            {/* Group 2 — Spotlight trigger with keycap */}
             <button
               type="button"
               onClick={() => setCmdOpen(true)}
-              title="搜索 (Ctrl+K)"
-              className="hidden sm:inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-subtle border border-line text-ink-muted hover:text-ink hover:border-line-strong transition-colors"
+              title="快速搜索 (⌘K / Ctrl+K)"
+              aria-label="快速搜索"
+              aria-keyshortcuts="Meta+K Control+K"
+              className="h-8 w-8 sm:w-[148px] px-0 sm:pl-2.5 sm:pr-1.5 rounded-full inline-flex items-center justify-center sm:justify-between gap-1.5 whitespace-nowrap text-[12.5px] text-ink-muted bg-fill-3 hover:bg-fill-2 active:scale-[0.98] transition shrink-0 focus:outline-none focus-visible:ring-[3px] focus-visible:ring-brand/35"
             >
-              <Search className="w-3.5 h-3.5" />
-              <span className="hidden lg:inline">搜索</span>
-              <kbd className="hidden lg:inline px-1 py-0.5 text-[10px] font-mono rounded bg-surface border border-line">Ctrl+K</kbd>
+              <span className="inline-flex items-center gap-1.5">
+                <Search className="w-[15px] h-[15px] shrink-0" />
+                <span className="hidden sm:inline">搜索</span>
+              </span>
+              <span className="hidden sm:inline-flex items-center gap-0.5">
+                <AppleKbd>⌘</AppleKbd>
+                <AppleKbd>K</AppleKbd>
+              </span>
             </button>
 
-            {enabledModules.command !== false && pendingCount > 0 && (
-              <button
-                type="button"
-                onClick={() => navigateTab('command')}
-                className="px-2.5 py-1.5 rounded-full bg-rose-500/15 border border-rose-500/40 text-rose-600 dark:text-rose-300 flex items-center gap-1.5 hover:bg-rose-500/25 transition-colors"
-              >
-                <ShieldCheck className="w-3.5 h-3.5" />
-                <span>{pendingCount} 待审批</span>
-              </button>
-            )}
-
-            {cluster?.auto_sync && (
-              <button
-                type="button"
-                onClick={() => setSettingsOpen(true)}
-                className={`hidden md:inline-flex px-2.5 py-1 rounded-full border transition-colors ${
-                  cluster.auto_sync.enabled
-                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20'
-                    : 'bg-subtle border-line text-ink-muted hover:text-ink'
-                }`}
-                title="巡检设置"
-              >
-                {cluster.auto_sync.enabled
-                  ? `巡检 ${cluster.auto_sync.interval_sec}s${
-                      cluster.auto_sync.scope?.node_ids && cluster.auto_sync.scope.node_ids.length > 0
-                        ? ` · ${cluster.auto_sync.scope.node_ids.length}/${nodes.length}`
-                        : ''
-                    }`
-                  : '巡检已关'}
-              </button>
-            )}
-
-            {(!isSimpleMode || tunnels.length > 0) && (
-              <button
-                type="button"
-                onClick={() => setTunnelDrawerOpen(true)}
-                className={`px-2.5 py-1.5 rounded-full border flex items-center gap-1.5 transition-colors ${
-                  tunnels.length > 0
-                    ? 'bg-brand-soft border-brand/30 text-brand-fg hover:bg-brand/20'
-                    : 'bg-subtle border-line text-ink-muted hover:text-ink'
-                }`}
-              >
-                <Network className="w-3.5 h-3.5" />
-                <span>{tunnels.length > 0 ? `隧道 ${tunnels.length}` : '隧道'}</span>
-              </button>
-            )}
-
+            {/* Group 3 — appearance (monochrome symbol, fixed 32px so nothing shifts) */}
             <button
               type="button"
               onClick={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
-              title={theme === 'dark' ? '切至亮色' : '切至暗色'}
-              aria-label={theme === 'dark' ? '切至亮色' : '切至暗色'}
-              className="px-2.5 py-1.5 rounded-lg border border-line bg-subtle hover:bg-muted-bg text-ink-secondary flex items-center gap-1.5 transition-colors"
+              title={theme === 'dark' ? '切至浅色外观' : '切至深色外观'}
+              aria-label={theme === 'dark' ? '切至浅色外观' : '切至深色外观'}
+              className="w-8 h-8 rounded-full inline-flex items-center justify-center text-ink-secondary hover:text-ink hover:bg-fill-3 active:scale-95 transition shrink-0 focus:outline-none focus-visible:ring-[3px] focus-visible:ring-brand/35"
             >
-              {theme === 'dark' ? (
-                <>
-                  <Sun className="w-3.5 h-3.5 text-amber-400" />
-                  <span className="hidden md:inline">亮色</span>
-                </>
-              ) : (
-                <>
-                  <Moon className="w-3.5 h-3.5 text-brand-fg" />
-                  <span className="hidden md:inline">暗色</span>
-                </>
-              )}
+              <span className="relative w-[17px] h-[17px]">
+                <Sun
+                  className={`absolute inset-0 w-[17px] h-[17px] transition-[opacity,transform] duration-300 ${
+                    theme === 'dark' ? 'opacity-100 rotate-0 scale-100' : 'opacity-0 -rotate-45 scale-75'
+                  }`}
+                />
+                <Moon
+                  className={`absolute inset-0 w-[17px] h-[17px] transition-[opacity,transform] duration-300 ${
+                    theme === 'dark' ? 'opacity-0 rotate-45 scale-75' : 'opacity-100 rotate-0 scale-100'
+                  }`}
+                />
+              </span>
             </button>
-
-            <button
-              type="button"
-              onClick={() => setSettingsOpen(true)}
-              title="系统设置"
-              aria-label="系统设置"
-              className="px-2.5 py-1.5 rounded-lg border border-line bg-subtle hover:bg-muted-bg text-ink-secondary flex items-center gap-1.5 transition-colors"
-            >
-              <Settings className="w-3.5 h-3.5 text-brand-fg" />
-              <span className="hidden md:inline">设置</span>
-            </button>
-
-            <span className="hidden 2xl:inline text-ink-muted">Vault</span>
           </div>
         </header>
 
-        <main className="flex-1 p-6 overflow-y-auto">
-          {isSimpleMode && tab === 'llm' && (
-            <nav aria-label="节点与模型管理" className="mb-4 flex flex-wrap gap-2">
-              {(['connect', 'nodes', 'templates'] as const).map((id) => (
-                <button key={id} type="button" onClick={() => navigateTab(id)}
-                  className={`px-3 py-1.5 text-xs ${BTN_SECONDARY}`}>
-                  {navById[id].label}
-                </button>
-              ))}
-            </nav>
-          )}
-          {tab === 'dashboard' && (
-            <DashboardPage
-              nodes={nodes}
-              jobs={jobs}
-              tunnels={tunnels}
-              cluster={cluster}
-              uiMode={uiMode}
-              onNavigate={navigateTab}
-              onEnterNodePanel={(node, nextPath) => void handleEnterNodePanel(node, nextPath)}
-              onOpenConsole={handleOpenConsole}
-              onOpenSession={openSession}
-              onPreflightAll={handlePreflightAll}
-              onSyncCluster={handleSyncCluster}
-              onSelectJob={(jobId) => {
-                setActiveJobId(jobId);
-                navigateTab('deploy');
-              }}
-            />
+
+        <main className="flex-1 min-h-0 p-6 overflow-y-auto scrollbar-stable bg-canvas apple-scroll-edge-top">
+          {visitedViews.has('sessions') && (
+            <div className={view === 'sessions' ? '' : 'hidden'} aria-hidden={view !== 'sessions'}>
+              <AgentSessionsPage
+                isActive={view === 'sessions'}
+                nodes={nodes}
+                cluster={cluster}
+                onRefresh={refreshAll}
+                llmTemplates={templates}
+                focusTarget={sessionFocus}
+                onClearFocusTarget={() => setSessionFocus(null)}
+                onEnterNodePanel={(node, nextPath) => void handleEnterNodePanel(node, nextPath)}
+                onQuickCreateTask={() => navigateTab('dispatch')}
+                onOpenProbeModels={() => navigateTab('probe')}
+                notify={notify}
+              />
+            </div>
           )}
 
-          {tab === 'connect' && (
-            <ConnectArtexPage
-              nodes={nodes}
-              onRefresh={refreshAll}
-              onNavigate={navigateTab}
-              onEnterNodePanel={(node) => void handleEnterNodePanel(node)}
-              notify={notify}
-            />
+          {visitedViews.has('dispatch') && (
+            <div className={view === 'dispatch' ? '' : 'hidden'} aria-hidden={view !== 'dispatch'}>
+              <DispatchPage
+                isActive={view === 'dispatch'}
+                nodes={nodes}
+                taskTemplates={taskTemplates}
+                llmTemplates={templates}
+                initialSubTab={dispatchSubTab}
+                openTemplatesSignal={openTemplatesSignal}
+                onConsumeTemplatesSignal={() => setOpenTemplatesSignal(0)}
+                onTemplatesDrawerClose={() => {
+                  if (window.location.hash === '#templates') {
+                    window.history.replaceState(null, '', activeHashRef.current);
+                  }
+                }}
+                onSubTabChange={(sub) => {
+                  setDispatchSubTab(sub);
+                  if (window.location.hash !== '#dispatch') {
+                    window.history.replaceState(null, '', '#dispatch');
+                  }
+                }}
+                onJobStarted={(jobId) => setOpsJobId(jobId)}
+                preselectedTemplateId={preselectedDispatchTemplateId}
+                onClearPreselectedTemplate={() => setPreselectedDispatchTemplateId(null)}
+                onNavigate={navigateTab}
+                onOpenSession={openSession}
+                onRefresh={refreshAll}
+                notify={notify}
+              />
+            </div>
           )}
 
-          {tab === 'nodes' && (
-            <NodesPage
-              nodes={nodes}
-              onRefresh={refreshAll}
-              notify={notify}
-              onEnterNodePanel={(node) => void handleEnterNodePanel(node)}
-              onOpenConsole={handleOpenConsole}
-              onGoDeploy={(ids) => {
-                setPreselectedDeployIds(ids);
-                navigateTab('deploy');
-              }}
-              onStartJob={(jobId, nav) => {
-                setActiveJobId(jobId);
-                if (nav !== false) navigateTab('deploy');
-              }}
-            />
+          {visitedViews.has('nodes') && (
+            <div className={view === 'nodes' ? '' : 'hidden'} aria-hidden={view !== 'nodes'}>
+              <NodesPage
+                nodes={nodes}
+                cluster={cluster}
+                backups={backups}
+                templates={templates}
+                defaults={health?.defaults || null}
+                deployJobId={deployJobId}
+                onDeployJobStarted={(id) => setDeployJobId(id)}
+                onStartJob={(id) => setOpsJobId(id)}
+                openAddModeSignal={nodesAddSignal}
+                onConsumeAddModeSignal={() => {
+                  setNodesAddSignal(null);
+                }}
+                onAddDrawerClose={() => {
+                  if (window.location.hash === '#connect' || window.location.hash === '#deploy') {
+                    window.history.replaceState(null, '', '#nodes');
+                  }
+                }}
+                onRefresh={refreshAll}
+                notify={notify}
+                onEnterNodePanel={(node) => void handleEnterNodePanel(node)}
+                onOpenConsole={handleOpenConsole}
+                onGoDeploy={(ids) => {
+                  nodesAddSeqRef.current += 1;
+                  setNodesAddSignal({ mode: 'deploy', seq: nodesAddSeqRef.current, nodeIds: ids });
+                }}
+              />
+            </div>
           )}
 
-          {tab === 'deploy' && (
-            <DeployPage
-              nodes={nodes}
-              templates={templates}
-              defaults={health?.defaults || null}
-              preselectedNodeIds={preselectedDeployIds}
-              activeJobId={activeJobId}
-              jobs={jobs}
-              onNavigate={navigateTab}
-              onSelectJob={setActiveJobId}
-              onJobStarted={(id) => setActiveJobId(id)}
-              onRefresh={refreshAll}
-              notify={notify}
-            />
-          )}
-
-          {tab === 'llm' && (
-            <LLMHubPage
-              nodes={nodes}
-              templates={templates}
-              onOpenSession={openSession}
-              onRefresh={refreshAll}
-              notify={notify}
-            />
-          )}
-
-          {tab === 'templates' && (
-            <TaskTemplatesPage
-              templates={taskTemplates}
-              llmTemplates={templates}
-              nodes={nodes}
-              onRefresh={refreshAll}
-              onNavigate={navigateTab}
-              onDispatchWithTemplate={dispatchWithTemplate}
-              onJobStarted={(jobId) => {
-                setActiveJobId(jobId);
-                navigateTab('deploy');
-              }}
-              notify={notify}
-            />
-          )}
-
-          {tab === 'probe' && <ProbeModelsPage notify={notify} />}
-
-          {tab === 'kb' && (
-            <KnowledgeBasePage
-              nodes={nodes}
-              settings={fleetSettings}
-              autoSync={cluster?.auto_sync ?? null}
-              onSettingsUpdated={(next) => {
-                setFleetSettings(next);
-                void refreshAll();
-              }}
-              notify={notify}
-            />
-          )}
-
-          {tab === 'dispatch' && (
-            <DispatchPage
-              nodes={nodes}
-              taskTemplates={taskTemplates}
-              llmTemplates={templates}
-              uiMode={uiMode}
-              preselectedTemplateId={preselectedDispatchTemplateId}
-              onClearPreselectedTemplate={() => setPreselectedDispatchTemplateId(null)}
-              onNavigate={navigateTab}
-              onOpenSession={openSession}
-              onRefresh={refreshAll}
-              notify={notify}
-            />
-          )}
-
-          {tab === 'sessions' && (
-            <AgentSessionsPage
-              nodes={nodes}
-              cluster={cluster}
-              onRefresh={refreshAll}
-              llmTemplates={templates}
-              focusTarget={sessionFocus}
-              onClearFocusTarget={() => setSessionFocus(null)}
-              onEnterNodePanel={(node, nextPath) => void handleEnterNodePanel(node, nextPath)}
-              onQuickCreateTask={() => navigateTab('dispatch')}
-              notify={notify}
-            />
-          )}
-
-          {tab === 'reports' && (
-            <ReportsPage
-              nodes={nodes}
-              onEnterNodeById={(nodeId, nextPath) => void handleEnterNodePanel(nodeId, nextPath)}
-              notify={notify}
-            />
-          )}
-
-          {tab === 'command' && (
-            <CommandCenterPage
-              nodesCount={nodes.length}
-              onRefresh={refreshAll}
-              onOpenSession={openSession}
-              onEnterNodeById={(nodeId, nextPath) => void handleEnterNodePanel(nodeId, nextPath)}
-              notify={notify}
-            />
-          )}
-
-          {tab === 'ops' && (
-            <OperationsPage
-              nodes={nodes}
-              backups={backups}
-              defaults={health?.defaults || null}
-              onNavigate={navigateTab}
-              onRefresh={refreshAll}
-              notify={notify}
-            />
-          )}
-
-          {tab === 'cluster' && (
-            <ClusterDataPage
-              cluster={cluster}
-              syncing={syncingCluster}
-              onSyncCluster={handleSyncCluster}
-              onOpenSession={openSession}
-              onEnterNodeById={(nodeId, nextPath) => void handleEnterNodePanel(nodeId, nextPath)}
-              onRefresh={refreshAll}
-              notify={notify}
-            />
-          )}
-
-          {tab === 'logs' && (
-            <LogsPage nodes={nodes} jobs={jobs} onRefreshJobs={refreshAll} notify={notify} />
+          {visitedViews.has('llm') && (
+            <div className={view === 'llm' ? '' : 'hidden'} aria-hidden={view !== 'llm'}>
+              <ModelsWorkspacePage
+                nodes={nodes}
+                templates={templates}
+                initialTab={modelsTab}
+                tabSignal={modelsTabSignal}
+                onTabChange={(next) => {
+                  setModelsTab(next);
+                  const targetHash = next === 'probe' ? '#probe' : '#llm';
+                  if (window.location.hash !== targetHash) {
+                    window.history.replaceState(null, '', targetHash);
+                  }
+                }}
+                onOpenSession={openSession}
+                onRefresh={refreshAll}
+                notify={notify}
+              />
+            </div>
           )}
         </main>
       </div>
@@ -1038,14 +958,30 @@ export const App: React.FC = () => {
         />
       )}
 
+      <ApprovalDrawer
+        open={approvalDrawerOpen}
+        onClose={handleCloseApprovalDrawer}
+        onChanged={refreshAll}
+        onOpenSession={(nodeId, taskId) => {
+          handleCloseApprovalDrawer();
+          openSession(nodeId, taskId);
+        }}
+        onOpenPolicySettings={() => {
+          handleCloseApprovalDrawer();
+          setSettingsCategory('patrol');
+          setSettingsOpen(true);
+        }}
+        notify={notify}
+      />
+
       <CommandPalette
         open={cmdOpen}
         onClose={() => setCmdOpen(false)}
         nodes={nodes}
         taskTemplates={taskTemplates}
         theme={theme}
-        uiMode={uiMode}
-        enabledModules={enabledModules}
+        pendingCount={pendingCount}
+        tunnelsCount={tunnels.length}
         onNavigate={navigateTab}
         onOpenSession={openSession}
         onEnterNodePanel={(node) => void handleEnterNodePanel(node)}
@@ -1054,19 +990,29 @@ export const App: React.FC = () => {
         onSyncCluster={() => void handleSyncCluster()}
         onCollectSessions={() => void handleCollectSessionsQuick()}
         onOpenTunnels={() => setTunnelDrawerOpen(true)}
-        onOpenSettings={() => setSettingsOpen(true)}
-        onToggleUiMode={() => void handleToggleUiMode()}
+        onOpenApprovals={() => setApprovalDrawerOpen(true)}
+        onOpenSettings={(cat) => {
+          setSettingsCategory(cat || 'general');
+          setSettingsOpen(true);
+        }}
         onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
       />
 
       <FleetSettingsModal
         open={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
+        onClose={handleCloseSettingsModal}
         nodes={nodes}
         settings={fleetSettings}
+        settingsLoaded={settingsLoaded}
         autoSync={cluster?.auto_sync ?? null}
+        initialCategory={settingsCategory}
+        theme={theme}
+        onThemeChange={setTheme}
+        jobs={jobs}
+        onRefreshJobs={refreshAll}
         onSaved={(next) => {
           setFleetSettings(next);
+          setSettingsLoaded(true);
           void refreshAll();
         }}
         notify={notify}
@@ -1084,7 +1030,7 @@ export const App: React.FC = () => {
             <button
               type="button"
               onClick={handleCloseAllTunnels}
-              className="px-2.5 py-1 text-xs rounded-md border border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-300 hover:bg-rose-500/20"
+              className={`h-7 min-w-[76px] px-2.5 text-[12.5px] font-medium inline-flex items-center justify-center whitespace-nowrap shrink-0 ${BTN_DESTRUCTIVE_QUIET}`}
             >
               断开全部
             </button>
@@ -1092,49 +1038,54 @@ export const App: React.FC = () => {
         }
       >
         {tunnels.length === 0 ? (
-          <div className="py-16 text-center text-sm text-ink-muted border border-dashed border-line rounded-xl">
-            暂无活跃隧道。在「节点」页点击任意节点的「控制台」即可建立。
-          </div>
+          <AppleEmptyState
+            icon={Network}
+            title="没有活跃的隧道"
+            description="在「节点」页的操作菜单中打开 SSH 控制台，即可建立本地端口转发。"
+          />
         ) : (
           <div className="space-y-3">
             {tunnels.map((t) => (
               <div
                 key={t.nodeId}
-                className="bg-subtle border border-line rounded-xl p-4 flex flex-col gap-3"
+                className="apple-card p-4 flex flex-col gap-3"
               >
                 <div className="flex items-center justify-between gap-2">
-                  <div>
-                    <div className="text-sm font-semibold text-ink">{t.nodeName}</div>
-                    <div className="text-xs text-ink-muted font-mono">
+                  <div className="min-w-0">
+                    <div className="text-[13.5px] font-semibold text-ink flex items-center gap-2">
+                      <span aria-hidden="true" className="w-2 h-2 rounded-full bg-[var(--apple-green)] apple-live-dot text-[var(--apple-green)] shrink-0" />
+                      <span className="truncate">{t.nodeName}</span>
+                    </div>
+                    <div className="mt-0.5 text-[11.5px] text-ink-muted font-mono truncate">
                       远端 {t.remoteHost} (127.0.0.1:{t.remotePort})
                     </div>
                   </div>
                   <button
                     type="button"
                     onClick={() => handleCloseTunnel(t.nodeId)}
-                    className="px-2.5 py-1 rounded-md text-xs border border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-300 hover:bg-rose-500/20 flex items-center gap-1"
+                    className={`h-7 min-w-[68px] px-2.5 text-[12px] font-medium inline-flex items-center justify-center gap-1 whitespace-nowrap shrink-0 ${BTN_DESTRUCTIVE_QUIET}`}
                   >
-                    <Unplug className="w-3.5 h-3.5" /> 断开
+                    <Unplug className="w-3.5 h-3.5 shrink-0" /> 断开
                   </button>
                 </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-2 bg-canvas border border-line rounded-lg px-3 py-2">
-                  <code className="text-xs font-mono text-brand-fg">{t.url}</code>
+                <div className="flex flex-wrap items-center justify-between gap-2 bg-fill-3/70 rounded-[9px] pl-3 pr-1.5 py-1.5">
+                  <code className="text-[12px] font-mono text-ink truncate">{t.url}</code>
                   <div className="flex items-center gap-2">
                     <CopyButton text={t.url} />
                     <a
                       href={t.url}
                       target="_blank"
                       rel="noreferrer"
-                      className={`px-2.5 py-1 text-xs inline-flex items-center gap-1 ${BTN_PRIMARY}`}
+                      className={`h-7 min-w-[64px] px-2.5 text-[12px] inline-flex items-center justify-center gap-1 whitespace-nowrap shrink-0 ${BTN_TINTED}`}
                     >
-                      <ExternalLink className="w-3.5 h-3.5" /> 打开
+                      <ExternalLink className="w-3.5 h-3.5 shrink-0" /> 打开
                     </a>
                   </div>
                 </div>
 
-                <div className="text-[11px] text-ink-muted">
-                  建立时间：{new Date(t.createdAt).toLocaleString()}
+                <div className="text-[11.5px] text-ink-muted tabular-nums">
+                  建立于 {new Date(t.createdAt).toLocaleString()}
                 </div>
               </div>
             ))}
@@ -1148,26 +1099,24 @@ export const App: React.FC = () => {
         onClose={() => setConsoleModal(null)}
         title={consoleModal ? `节点控制台 · ${consoleModal.node.name}` : ''}
         subtitle={
-          consoleModal?.node.access_mode === 'direct'
-            ? '直连'
-            : 'SSH 隧道转发'
+          consoleModal?.node.access_mode === 'direct' ? '直连' : 'SSH 隧道转发'
         }
       >
         {consoleModal && (
           <div className="space-y-4 text-sm">
-            <div className="bg-subtle border border-line rounded-lg p-3.5 space-y-2">
-              <div className="text-xs text-ink-muted">本地访问地址</div>
+            <div className="bg-fill-3/60 rounded-[12px] p-3.5 space-y-2">
+              <div className="text-[11.5px] font-medium text-ink-muted">本地访问地址</div>
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <code className="text-brand-fg font-mono text-sm">{consoleModal.url}</code>
+                <code className="text-ink font-mono text-[13px] break-all">{consoleModal.url}</code>
                 <div className="flex items-center gap-2">
                   <CopyButton text={consoleModal.url} label="复制地址" />
                   <a
                     href={consoleModal.url}
                     target="_blank"
                     rel="noreferrer"
-                    className={`px-3 py-1.5 text-xs inline-flex items-center gap-1 ${BTN_PRIMARY}`}
+                    className={`h-7 min-w-[108px] px-3 text-[12.5px] inline-flex items-center justify-center gap-1 whitespace-nowrap shrink-0 ${BTN_PRIMARY}`}
                   >
-                    <ExternalLink className="w-3.5 h-3.5" /> 新标签页打开
+                    <ExternalLink className="w-3.5 h-3.5 shrink-0" /> 新标签页打开
                   </a>
                 </div>
               </div>
@@ -1175,10 +1124,10 @@ export const App: React.FC = () => {
 
             {consoleModal.node.artex_url &&
               consoleModal.node.artex_url.replace(/\/+$/, '') !== consoleModal.url.replace(/\/+$/, '') && (
-                <div className="bg-subtle border border-line rounded-lg p-3.5 space-y-2">
-                  <div className="text-xs text-ink-muted">公网地址 (Nginx)</div>
+                <div className="bg-fill-3/60 rounded-[12px] p-3.5 space-y-2">
+                  <div className="text-[11.5px] font-medium text-ink-muted">公网地址 (Nginx)</div>
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <code className="text-sky-600 dark:text-sky-300 font-mono text-xs break-all">
+                    <code className="text-ink font-mono text-[12px] break-all">
                       {consoleModal.node.artex_url}
                     </code>
                     <div className="flex items-center gap-2 shrink-0">
@@ -1187,28 +1136,28 @@ export const App: React.FC = () => {
                         href={consoleModal.node.artex_url}
                         target="_blank"
                         rel="noreferrer"
-                        className={`px-2.5 py-1 text-xs inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+                        className={`h-7 min-w-[68px] px-2.5 text-[12px] inline-flex items-center justify-center gap-1 whitespace-nowrap shrink-0 ${BTN_SECONDARY}`}
                       >
-                        <ExternalLink className="w-3.5 h-3.5" /> 打开
+                        <ExternalLink className="w-3.5 h-3.5 shrink-0" /> 打开
                       </a>
                     </div>
                   </div>
                 </div>
               )}
 
-            <div className="bg-subtle border border-line rounded-lg p-3.5 space-y-2">
-              <div className="text-xs text-ink-muted flex items-center gap-1.5">
-                <KeyRound className="w-3.5 h-3.5 text-emerald-500" /> 登录凭据（用户名：ARTEX）
+            <div className="bg-fill-3/60 rounded-[12px] p-3.5 space-y-2">
+              <div className="text-[11.5px] font-medium text-ink-muted flex items-center gap-1.5">
+                <KeyRound className="w-3.5 h-3.5" /> 登录凭据（用户名：ARTEX）
               </div>
               {consoleModal.password ? (
                 <div className="flex items-center justify-between gap-2">
-                  <code className="text-emerald-600 dark:text-emerald-300 font-mono text-xs">
+                  <code className="text-ink font-mono text-[13px] tracking-wide break-all">
                     {consoleModal.password}
                   </code>
                   <CopyButton text={consoleModal.password} label="复制密码" />
                 </div>
               ) : (
-                <div className="text-xs text-ink-muted">
+                <div className="text-[12px] text-ink-muted">
                   未保存密码，请使用初始化时设置的密码。
                 </div>
               )}
@@ -1218,10 +1167,16 @@ export const App: React.FC = () => {
       </Modal>
 
       {/* Panel Lock Modal */}
-      <Modal open={authLocked} onClose={() => {}} title="登录 ArtexFleet" maxWidth="max-w-md">
+      <Modal open={authLocked} onClose={() => {}} title="登录 ArtexFleet Lite" maxWidth="max-w-md">
         <form onSubmit={handlePanelLogin} className="space-y-4">
-          <div className="flex items-center gap-2 text-xs text-ink-muted">
-            <Lock className="w-4 h-4 text-brand-fg" /> 请输入管理密码解锁。
+          <div className="flex flex-col items-center text-center gap-2 pt-1 pb-1">
+            <span
+              aria-hidden="true"
+              className="w-12 h-12 rounded-[12px] bg-[linear-gradient(180deg,#3a3a3c,#1c1c1e)] dark:bg-[linear-gradient(180deg,#f5f5f7,#d1d1d6)] grid place-items-center shadow-[0_1px_2px_rgba(0,0,0,0.2)]"
+            >
+              <Lock className="w-5 h-5 text-white dark:text-[#1c1c1e]" />
+            </span>
+            <p className="text-[12.5px] text-ink-muted">请输入管理密码解锁。</p>
           </div>
           <input
             type="password"
@@ -1231,8 +1186,13 @@ export const App: React.FC = () => {
             placeholder="管理密码"
             className={INPUT_CLS}
           />
-          {authErr && <div className="text-xs text-rose-500">{authErr}</div>}
-          <button type="submit" className={`w-full py-2 text-sm ${BTN_PRIMARY}`}>
+          {authErr && (
+            <div role="alert" className="flex items-start gap-1.5 text-[12px] text-danger">
+              <AlertCircle className="w-3.5 h-3.5 mt-px shrink-0" />
+              <span>{authErr}</span>
+            </div>
+          )}
+          <button type="submit" className={`w-full h-9 text-[13px] inline-flex items-center justify-center whitespace-nowrap ${BTN_PRIMARY}`}>
             解锁
           </button>
         </form>
@@ -1241,19 +1201,23 @@ export const App: React.FC = () => {
       {/* Toast */}
       {toast && (
         <div
-          className={`fixed bottom-5 right-5 z-50 px-4 py-2.5 rounded-lg border shadow-xl flex items-center gap-2 text-sm ${
-            toast.type === 'success'
-              ? 'bg-emerald-50 border-emerald-200 text-emerald-800 dark:bg-emerald-950/90 dark:border-emerald-500/40 dark:text-emerald-200'
-              : 'bg-rose-50 border-rose-200 text-rose-800 dark:bg-rose-950/90 dark:border-rose-500/40 dark:text-rose-200'
-          }`}
+          role={toast.type === 'error' ? 'alert' : 'status'}
+          aria-live="polite"
+          className="fixed bottom-5 right-5 z-50 max-w-[min(420px,calc(100vw-2.5rem))] pl-3 pr-1.5 py-1.5 rounded-full apple-glass-floating apple-pop-in flex items-center gap-2 text-[13px] text-ink"
         >
-          <span>{toast.msg}</span>
+          {toast.type === 'success' ? (
+            <CheckCircle2 className="w-[18px] h-[18px] shrink-0 text-[var(--apple-green)]" />
+          ) : (
+            <AlertCircle className="w-[18px] h-[18px] shrink-0 text-[var(--apple-red)]" />
+          )}
+          <span className="min-w-0 break-words leading-[18px] py-0.5">{toast.msg}</span>
           <button
             type="button"
+            aria-label="关闭提示"
             onClick={() => setToast(null)}
-            className={`opacity-70 hover:opacity-100 ${BTN_SECONDARY} border-0 bg-transparent p-0.5`}
+            className="w-7 h-7 inline-flex items-center justify-center rounded-full text-ink-muted hover:text-ink hover:bg-fill-3 transition shrink-0"
           >
-            <X className="w-4 h-4" />
+            <X className="w-3.5 h-3.5" />
           </button>
         </div>
       )}

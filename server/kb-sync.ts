@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import type { ArtexClient, RemoteKBEntry } from './artex-client.js';
 import type { FleetDB } from './db.js';
 import type {
@@ -124,10 +126,16 @@ const INCIDENT_REGEX_RULES: Array<[RegExp, string]> = [
   [/只泄露开发者\s*first name|不索引仓库名\/用户名|同名 org 可能是另一家公司/i, 'OSINT 窄场景边界笔记'],
   [/自定义\s*Altcha|同机\s*MySQL\s*3306|APKPure\s*直链下载.*Flutter APK/i, '特定目标组合环境个案'],
   [/时序侧信道(?:用户枚举|被\s*jitter)/i, '单次版本细节纠偏/窄场景'],
+  [
+    /\b(?:wordpress|limit\s*login\s*attempts|roundcube|sftpgo|glitchtip|humanguard|coturn|ruoyi|faveo|glpi|plesk|centos\s*web\s*panel|cwp|braze|chatwoot|metabase|aws[- ]cognito|azure\s*app\s*service|grpc[- ]gateway|nats)\b/i,
+    '偏离 LLM 凭据收割主线的传统 Web/邮件/CMS/运维杂项，仅留子机本地',
+  ],
 ];
 
 const GENERIC_STACK_RE =
-  /\b(?:n8n|flowise|flowisechatembed|flowise-embed|litellm|dify|open[- ]webui|langfuse|anythingllm|gradio|streamlit|supabase|supavisor|firebase|firestore|gemini\s*live|grafana|harbor|docker[- ]registry|gitea|github|gmail[- ]imap|django|vite|laravel|cloudflare|humanguard|aws[- ]cognito|auth0|coolify|traefik|metabase|s3[- ]bucket|grpc[- ]gateway|nats|render|mongodb\s*atlas|sftpgo|roundcube|elasticsearch|glitchtip|azure\s*app\s*service|flask|wordpress|limit\s*login\s*attempts|spa\s*fallback|spa\s*兜底|package[- ]registry)\b/i;
+  /\b(?:n8n|flowise|litellm|dify|open[- ]webui|langfuse|langflow|librechat|anythingllm|ragflow|fastgpt|maxkb|one[- ]api|new[- ]api|lobechat|nextchat|vllm|ollama|lm\s*studio|mlflow|comfyui|jupyter|ray|gradio|streamlit|chroma|qdrant|weaviate|milvus|windmill|codex\s*cli|claude\s*code|gemini\s*live|vertex\s*ai|bedrock|azure\s*openai|openrouter|anthropic|mcp|supabase|supavisor|postgrest|firebase|firestore|appwrite|authentik|keycloak|auth0|coolify|portainer|traefik|harbor|docker[- ]registry|kubernetes|kubelet|hashicorp\s*vault|consul|nacos|apollo|gitea|forgejo|gitlab|github|gmail[- ]imap|google\s*oauth|s3[- ]bucket|wasabi\s*s3|aws\s*s3|imds|cloudflare|render|spa\s*fallback|spa\s*兜底|git[- ]exposure|sourcemap|ai[- ]labyrinth|nepenthes)\b/i;
+
+const GENERIC_AI_HONEYPOT_RE = /(?:蜜罐|honeypot|tarpit|诱捕)/i;
 
 export function classifyKBScopeType(entry: {
   title: string;
@@ -144,16 +152,16 @@ export function classifyKBScopeType(entry: {
       return { scope_type: 'incident', scope_reason: reason };
     }
   }
+  if (GENERIC_STACK_RE.test(haystack)) {
+    return { scope_type: 'generic', scope_reason: '匹配 AI 平台/LLM 网关/云与容器基建/代码凭据通用栈' };
+  }
+  if (GENERIC_AI_HONEYPOT_RE.test(haystack)) {
+    return { scope_type: 'generic', scope_reason: '通用蜜罐/Tarpit 诱捕识别与止损判据' };
+  }
   if ((entry.cve || '').trim()) {
     return { scope_type: 'generic', scope_reason: `含明确 CVE (${entry.cve!.trim()}) 的通用打法/判据` };
   }
-  if (GENERIC_STACK_RE.test(haystack)) {
-    return { scope_type: 'generic', scope_reason: '匹配常见开源/云/AI 通用组件与协议打法' };
-  }
-  if (entry.verified) {
-    return { scope_type: 'generic', scope_reason: '已验证的通用组件/方法论规律' };
-  }
-  return { scope_type: 'incident', scope_reason: '未验证且未命中通用组件栈，归类为事件型观察' };
+  return { scope_type: 'incident', scope_reason: '未命中 LLM/云凭据核心通用组件栈，归类为事件型留子机本地' };
 }
 
 function isNodeSyncCandidate(node: NodePublic): boolean {
@@ -639,4 +647,137 @@ export class FleetKBSyncService {
       by_node,
     };
   }
+}
+
+export interface CuratedKBSeedResult {
+  loaded: number;
+  inserted: number;
+  skipped: number;
+  filePath: string;
+}
+
+interface CuratedKBSeedFile {
+  entries?: Array<Record<string, unknown>>;
+}
+
+/**
+ * Populate missing curated generic KB entries from seeds/fleet-kb-approved.json
+ * on startup without overwriting manual edits, origin metadata, or deleted tombstones.
+ */
+export function seedCuratedFleetKB(
+  db: FleetDB,
+  fleetRoot: string,
+  opts?: { seedFilePath?: string },
+): CuratedKBSeedResult {
+  const filePath = opts?.seedFilePath || path.join(fleetRoot, 'seeds', 'fleet-kb-approved.json');
+  if (!fs.existsSync(filePath)) {
+    return { loaded: 0, inserted: 0, skipped: 0, filePath };
+  }
+
+  let parsed: CuratedKBSeedFile | Array<Record<string, unknown>>;
+  try {
+    parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as
+      | CuratedKBSeedFile
+      | Array<Record<string, unknown>>;
+  } catch (err) {
+    console.warn(`[ArtexFleet] Failed to parse curated KB seeds (${filePath}):`, err);
+    return { loaded: 0, inserted: 0, skipped: 0, filePath };
+  }
+
+  const items = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray(parsed?.entries)
+      ? parsed.entries
+      : [];
+
+  let inserted = 0;
+  let skipped = 0;
+
+  for (const item of items) {
+    if (!item || typeof item !== 'object') {
+      skipped++;
+      continue;
+    }
+    const rawTitle = cleanKBInternalRefs(String(item.title || ''));
+    const component = String(item.component || '').trim();
+    const code = normalizeKBSlugCode(
+      typeof item.code === 'string' ? item.code : '',
+      component,
+      rawTitle,
+    );
+    if (!code || !rawTitle) {
+      skipped++;
+      continue;
+    }
+
+    const category = String(item.category || 'methodology').trim().toLowerCase() || 'methodology';
+    const polRaw = String(item.polarity || 'positive').trim().toLowerCase();
+    const polarity: 'positive' | 'context' | 'negative' =
+      polRaw === 'negative' || polRaw === 'context' ? polRaw : 'positive';
+    const kind = String(item.kind || 'playbook').trim().toLowerCase() || 'playbook';
+    const severity = String(item.severity || '').trim().toLowerCase();
+    const cve = String(item.cve || '').trim();
+    const summary = cleanKBInternalRefs(String(item.summary || '')) || rawTitle;
+    const usage = cleanKBInternalRefs(String(item.usage || ''));
+    const content = cleanKBInternalRefs(String(item.content || ''));
+    const rawTags = Array.isArray(item.tags) ? item.tags : [];
+    const tags = Array.from(
+      new Set(
+        rawTags
+          .map((t) => String(t || '').replace(/^\[+|\]+$/g, '').trim())
+          .filter(Boolean),
+      ),
+    );
+    const verified = item.verified === undefined ? true : Boolean(item.verified);
+    const scopeReason =
+      String(item.scope_reason || '').trim() || '预置精选 LLM/云凭据通用知识库';
+
+    const secretErr = checkKBNoSecrets(
+      code,
+      rawTitle,
+      component,
+      cve,
+      summary,
+      usage,
+      content,
+      tags.join(','),
+    );
+    if (secretErr) {
+      console.warn(`[ArtexFleet] Skipping unsafe KB seed ${code}: ${secretErr}`);
+      skipped++;
+      continue;
+    }
+
+    const existing = db.getFleetKBEntry(code);
+    if (existing) {
+      skipped++;
+      continue;
+    }
+
+    db.upsertFleetKBEntry({
+      code,
+      title: rawTitle,
+      component,
+      category,
+      polarity,
+      kind,
+      severity,
+      tags,
+      cve,
+      summary,
+      usage,
+      content,
+      verified,
+      scope_type: 'generic',
+      scope_reason: scopeReason,
+      review_status: 'approved',
+      origin_node_name: '预置通用库',
+      source: 'fleet-seed',
+      hit_count: 0,
+      synced_nodes: [],
+    });
+    inserted++;
+  }
+
+  return { loaded: items.length, inserted, skipped, filePath };
 }

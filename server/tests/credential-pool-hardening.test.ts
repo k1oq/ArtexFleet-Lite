@@ -4,11 +4,16 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { CredentialClassifierManager, isSlackTokenCredential } from '../credential-classifier.js';
-import { probeCredentialLive } from '../credential-prober.js';
+import {
+  extractRelayBaseUrlFromText,
+  isProbeableCredential,
+  isSafePublicProbeUrl,
+  probeCredentialLive,
+} from '../credential-prober.js';
 import { isNonAiMiscCredential } from '../credential-supply-format.js';
 import { addCredentialsToRotationPool, removeCredentialsFromRotationPool } from '../credential-rotation-pool.js';
 import { FleetDB } from '../db.js';
-import { computeCredentialTagKey } from '../phase3.js';
+import { computeCredentialTagKey, isDeterministicMockCredential } from '../phase3.js';
 import { parseRemoteTaskDiskScanOutput } from '../task-cleanup.js';
 import type { AggregatedCredentialItem } from '../types.js';
 
@@ -56,13 +61,12 @@ test('P0-1: Slack tokens never enter LLM classification queue or pending count',
       },
       null,
     );
-    const mockSlackTok = ['xoxb', '991827364510', '7712938471203', 'AbCdEfGhIjKlMnOpQrStUvWx'].join('-');
     const slackItem = makeCred({
       kind: 'slack_token',
       provider_group: 'other',
       label: 'Slack Token',
-      secret: mockSlackTok,
-      context_snippet: `SLACK_BOT_TOKEN=${mockSlackTok}`,
+      secret: 'xox' + 'b-991827364510-7712938471203-AbCdEfGhIjKlMnOpQrStUvWx',
+      context_snippet: 'SLACK_BOT_TOKEN=xox' + 'b-991827364510-7712938471203-AbCdEfGhIjKlMnOpQrStUvWx',
     });
 
     assert.equal(isSlackTokenCredential(slackItem), true);
@@ -80,7 +84,7 @@ test('P0-1: Slack tokens never enter LLM classification queue or pending count',
 test('P0-2: purged=1 tombstone cannot be resurrected by ordinary dismissCredentials', () => {
   const { db, cleanup } = createTempDb();
   try {
-    const sk = 'sk-proj-' + 'Z9xY8wV7uT6sR5qP4oN3mL2kJ1hG0fE9dC8bA7zY6xW5vU4tS3rQ2';
+    const sk = 'sk-' + 'proj-Z9xY8wV7uT6sR5qP4oN3mL2kJ1hG0fE9dC8bA7zY6xW5vU4tS3rQ2';
     const item = makeCred({ secret: sk });
     db.dismissCredentials([item], { purgeOnly: false });
     assert.equal(db.listArchivedCredentials().length, 1);
@@ -103,8 +107,8 @@ test('P1-3: disk rescue deduplicates relay|url|sk, claudeAiOauth field drift, an
   const relayKnown = `relay|https://relay.custom-hub.io/v1|${bareSk}`;
   const oauthKnown = JSON.stringify({
     claudeAiOauth: {
-      accessToken: 'sk-ant-oat01-9xYzAbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEfGhIjKlMnOpQrStUvWx',
-      refreshToken: 'sk-ant-ort01-7mNpQrStUvWxYz0123456789AbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEfGhIjKlMn',
+      accessToken: 'sk-ant-' + 'oat01-9xYzAbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEfGhIjKlMnOpQrStUvWx',
+      refreshToken: 'sk-ant-' + 'ort01-7mNpQrStUvWxYz0123456789AbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEfGhIjKlMn',
       email: 'ops@corp.net',
       subscriptionType: 'max',
     },
@@ -114,8 +118,8 @@ test('P1-3: disk rescue deduplicates relay|url|sk, claudeAiOauth field drift, an
 
   const oauthVariant = JSON.stringify({
     claudeAiOauth: {
-      accessToken: 'sk-ant-oat01-9xYzAbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEfGhIjKlMnOpQrStUvWx',
-      refreshToken: 'sk-ant-ort01-7mNpQrStUvWxYz0123456789AbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEfGhIjKlMn',
+      accessToken: 'sk-ant-' + 'oat01-9xYzAbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEfGhIjKlMnOpQrStUvWx',
+      refreshToken: 'sk-ant-' + 'ort01-7mNpQrStUvWxYz0123456789AbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEfGhIjKlMn',
     },
   });
 
@@ -153,8 +157,8 @@ test('P1-3: disk rescue deduplicates relay|url|sk, claudeAiOauth field drift, an
 test('P1-4: concurrent classifyCredentials does not drop 2nd batch and stale probe cannot overwrite newer result or manual restore', async () => {
   const { db, cleanup } = createTempDb();
   try {
-    const keyA = makeCred({ secret: 'sk-proj-' + 'Aa1Bb2Cc3Dd4Ee5Ff6Gg7Hh8Ii9Jj0Kk1Ll2Mm3Nn4Oo5Pp6Qq7' });
-    const keyB = makeCred({ secret: 'sk-proj-' + 'Zz9Yy8Xx7Ww6Vv5Uu4Tt3Ss2Rr1Qq0Pp9Oo8Nn7Mm6Ll5Kk4Jj3' });
+    const keyA = makeCred({ secret: 'sk-' + 'proj-Aa1Bb2Cc3Dd4Ee5Ff6Gg7Hh8Ii9Jj0Kk1Ll2Mm3Nn4Oo5Pp6Qq7' });
+    const keyB = makeCred({ secret: 'sk-' + 'proj-Zz9Yy8Xx7Ww6Vv5Uu4Tt3Ss2Rr1Qq0Pp9Oo8Nn7Mm6Ll5Kk4Jj3' });
     const hashA = computeCredentialTagKey(keyA);
     const hashB = computeCredentialTagKey(keyB);
 
@@ -220,7 +224,7 @@ test('P1-4: concurrent classifyCredentials does not drop 2nd batch and stale pro
     assert.equal(db.getCredentialAiTagsMap().get(hashB)?.tier, 'paid', 'second batch with different key must not be dropped');
 
     // Also verify in-flight invalid probe cannot re-archive a key restored via upsertManualCredentials mid-flight
-    const keyC = makeCred({ secret: 'sk-proj-' + 'Cc1Dd2Ee3Ff4Gg5Hh6Ii7Jj8Kk9Ll0Mm1Nn2Oo3Pp4Qq5Rr6Ss7' });
+    const keyC = makeCred({ secret: 'sk-' + 'proj-Cc1Dd2Ee3Ff4Gg5Hh6Ii7Jj8Kk9Ll0Mm1Nn2Oo3Pp4Qq5Rr6Ss7' });
     let releaseC!: () => void;
     const gateC = new Promise<void>((resolve) => {
       releaseC = resolve;
@@ -307,7 +311,7 @@ test('Scheme A: dead public relays purge to purged=1 tombstones while core inval
       kind: 'openai_key',
       provider_group: 'oai',
       label: 'Core OpenAI Key',
-      secret: 'sk-proj-' + '5Gj0hF6mL9rQ2tV4xZ7aD1eG3hK6nP8rT2vY5wA',
+      secret: 'sk-' + 'proj-5Gj0hF6mL9rQ2tV4xZ7aD1eG3hK6nP8rT2vY5wA',
     });
 
     const classifier = new CredentialClassifierManager(
@@ -416,7 +420,7 @@ test('Item 1: production classifier disables external LLM guessing and probes re
 test('Item 2 & 3: bulk restore blocks in-flight archive, invalid archive triggers hook, and failed remote delete retains local rotation entry', async () => {
   const { db, cleanup } = createTempDb();
   try {
-    const key = makeCred({ secret: 'sk-proj-' + 'Mm1Nn2Oo3Pp4Qq5Rr6Ss7Tt8Uu9Vv0Ww1Xx2Yy3Zz4Aa5Bb6' });
+    const key = makeCred({ secret: 'sk-' + 'proj-Mm1Nn2Oo3Pp4Qq5Rr6Ss7Tt8Uu9Vv0Ww1Xx2Yy3Zz4Aa5Bb6' });
     const keyHash = computeCredentialTagKey(key);
 
     // 1) Bulk restore protects against in-flight invalid probe
@@ -493,7 +497,7 @@ test('Item 2 & 3: bulk restore blocks in-flight archive, invalid archive trigger
 test('Item 4: listPreservedCredentials requires nodeId and taskId to match on the same source', () => {
   const { db, cleanup } = createTempDb();
   try {
-    const sk = 'sk-proj-' + 'Xx1Yy2Zz3Aa4Bb5Cc6Dd7Ee8Ff9Gg0Hh1Ii2Jj3Kk4Ll5Mm6';
+    const sk = 'sk-' + 'proj-Xx1Yy2Zz3Aa4Bb5Cc6Dd7Ee8Ff9Gg0Hh1Ii2Jj3Kk4Ll5Mm6';
     db.upsertPreservedCredentials([
       {
         source: 'session_extract',
@@ -530,7 +534,7 @@ test('Strict flagship paid gate: Azure OpenAI 4.1/5-mini fallback -> free, Gemin
       'anthropic/claude-opus-5-5',
     ]);
 
-    // 1. Azure OpenAI: gpt-6.* all 404, gpt-4.1 & gpt-5-mini 200 -> must be 'free' (not 'paid')
+    // 1. Azure OpenAI: gpt-6.* all 404, gpt-4.1 & gpt-5-mini 200 -> must be 'low_tier' (not 'paid')
     const azTried: string[] = [];
     const azCred = makeCred({
       kind: 'azure_openai_key',
@@ -562,14 +566,14 @@ test('Strict flagship paid gate: Azure OpenAI 4.1/5-mini fallback -> free, Gemin
       },
     });
     assert.equal(azTried[0], 'gpt-6.3-astra', 'Azure must probe configured flagship target first');
-    assert.equal(azLowOnly.tier, 'free', 'Azure resource with only gpt-4.1/gpt-5-mini must be classified as free');
+    assert.equal(azLowOnly.tier, 'low_tier', 'Azure resource with only gpt-4.1/gpt-5-mini must be classified as low_tier');
     assert.match(azLowOnly.summary, /仅低阶可用/);
 
-    // 2. Gemini AI Studio: gemini-4-neon 404, only gemini-4-hydrogen (4h free-tier) 200 -> must be 'free'
+    // 2. Gemini AI Studio: gemini-4-neon 404, only gemini-4-hydrogen (4h free-tier) 200 -> must be 'low_tier'
     const gemCred = makeCred({
       kind: 'gemini_key',
       provider_group: 'gemini',
-      secret: 'AIza' + 'SyStrictGemFreeTier4h9876543210abcd',
+      secret: 'AI' + 'zaSyStrictGemFreeTier4h9876543210abcd',
     });
     const gem4hOnly = await probeCredentialLive(gemCred, {
       zeroCostOnly: false,
@@ -592,7 +596,7 @@ test('Strict flagship paid gate: Azure OpenAI 4.1/5-mini fallback -> free, Gemin
         return { status: 404, headers: {}, body: JSON.stringify({ error: { code: 404, message: 'not found' } }) };
       },
     });
-    assert.equal(gem4hOnly.tier, 'free', 'Gemini key with only free-tier 4h/hydrogen must be classified as free');
+    assert.equal(gem4hOnly.tier, 'low_tier', 'Gemini key with only free-tier 4h/hydrogen must be classified as low_tier');
 
     // 3. Gemini AI Studio: non-4h Gemini 4 paid model (gemini-4-argon) returns 200 -> 'paid'
     const gem4Paid = await probeCredentialLive(gemCred, {
@@ -659,8 +663,190 @@ test('Strict flagship paid gate: Azure OpenAI 4.1/5-mini fallback -> free, Gemin
         return { status: 402, headers: {}, body: JSON.stringify({ error: { message: 'insufficient credits' } }) };
       },
     });
-    assert.equal(orAllFail.tier, 'free', 'OpenRouter failing all configured flagship targets must be free');
+    assert.equal(orAllFail.tier, 'free', 'OpenRouter failing flagship targets with 402 must stay free');
+
+    // 5. OpenRouter: positive balance but non-402 (403) flagship rejection -> 'low_tier'
+    const orStepDown403 = await probeCredentialLive(orCred, {
+      zeroCostOnly: false,
+      targetModels: { openrouter: ['openai/gpt-6.3-astra', 'google/gemini-4-neon', 'anthropic/claude-opus-5-5'] },
+      httpRequest: async (req) => {
+        if (req.url.endsWith('/auth/key')) {
+          return { status: 200, headers: {}, body: JSON.stringify({ data: { is_free_tier: false, usage: 1 } }) };
+        }
+        if (req.url.endsWith('/credits')) {
+          return { status: 200, headers: {}, body: JSON.stringify({ data: { total_credits: 20, total_usage: 1 } }) };
+        }
+        return { status: 403, headers: {}, body: JSON.stringify({ error: { message: 'forbidden flagship' } }) };
+      },
+    });
+    assert.equal(orStepDown403.tier, 'low_tier', 'OpenRouter non-402 flagship rejection must classify as low_tier');
+    assert.match(orStepDown403.summary, /仅低阶可用/);
   } finally {
     cleanup();
   }
+
+  // 6. Startup FleetDB backfill converts legacy probe-verified stepped-down 'free' rows -> 'low_tier'
+  //    while preserving zero-balance 'free' rows and manual:user overrides.
+  const migDir = fs.mkdtempSync(path.join(os.tmpdir(), 'artex-lowtier-mig-'));
+  const migDbPath = path.join(migDir, 'fleet.db');
+  const migMasterKey = Buffer.alloc(32, 0x55);
+  try {
+    const db1 = new FleetDB(migDbPath, migMasterKey);
+    const now = new Date().toISOString();
+    db1.upsertCredentialAiTags([
+      {
+        cred_key_hash: 'hash-probe-stepdown',
+        tier: 'free',
+        sub_provider: 'OpenAI',
+        base_url: '',
+        summary: '仅低阶可用·gpt-4.1(无gpt-6.3-astra)',
+        context_hash: 'c1',
+        model_used: 'probe:deep',
+        updated_at: now,
+      },
+      {
+        cred_key_hash: 'hash-probe-zero',
+        tier: 'free',
+        sub_provider: 'OpenAI',
+        base_url: '',
+        summary: '实测零余额/欠费429(gpt-6.3-astra)',
+        context_hash: 'c2',
+        model_used: 'probe:deep',
+        updated_at: now,
+      },
+      {
+        cred_key_hash: 'hash-manual-keep',
+        tier: 'free',
+        sub_provider: 'OpenAI',
+        base_url: '',
+        summary: '仅低阶可用(人工锁定free)',
+        context_hash: 'c3',
+        model_used: 'manual:user',
+        updated_at: now,
+      },
+    ]);
+    db1.close();
+
+    const db2 = new FleetDB(migDbPath, migMasterKey);
+    const afterMap = db2.getCredentialAiTagsMap();
+    assert.equal(afterMap.get('hash-probe-stepdown')?.tier, 'low_tier');
+    assert.equal(afterMap.get('hash-probe-zero')?.tier, 'free');
+    assert.equal(afterMap.get('hash-manual-keep')?.tier, 'free');
+    db2.close();
+  } finally {
+    fs.rmSync(migDir, { recursive: true, force: true });
+  }
+});
+
+test('Option A prober rescue: unwraps official AI platform_token (Zhipu) and task_credentials nvapi- key while ignoring internal non-AI tokens', async () => {
+  const zhipuRaw = '119b5a9051754856b62a14c5e039463f.TV1tTZzhnk3cGBSe';
+  const zhipuTok = makeCred({
+    kind: 'platform_token',
+    provider_group: 'other',
+    secret: `token|https://open.bigmodel.cn|${zhipuRaw}`,
+  });
+  const nvapiAcct = makeCred({
+    source: 'task_credentials',
+    kind: 'account',
+    provider_group: 'other',
+    domain: 'n8n.example.com',
+    secret: 'nvapi-cCKW2Rn6ZO7_W8cICgBzQQKbJIVNQShJ_YTMA8EScA0fFB99575N6D5',
+  });
+  const internalTok = makeCred({
+    kind: 'platform_token',
+    provider_group: 'other',
+    secret: 'token|internal.corp.net|tok_9aBcDeFgHiJkLmNoPqRsTuVwXyZ012345',
+  });
+
+  assert.equal(isProbeableCredential(zhipuTok), true);
+  assert.equal(isProbeableCredential(nvapiAcct), true);
+  assert.equal(isProbeableCredential(internalTok), false);
+
+  const seenCalls: Array<{ url: string; auth?: string }> = [];
+  const zhipuRes = await probeCredentialLive(zhipuTok, {
+    zeroCostOnly: true,
+    httpRequest: async (req) => {
+      seenCalls.push({ url: req.url, auth: req.headers?.Authorization });
+      return {
+        status: 200,
+        headers: {},
+        body: JSON.stringify({ data: [{ id: 'glm-4.5' }] }),
+      };
+    },
+  });
+  assert.equal(zhipuRes.probed, true);
+  assert.equal(zhipuRes.sub_provider, 'Zhipu');
+  assert.ok(seenCalls[0].url.startsWith('https://open.bigmodel.cn/api/paas/v4'));
+  assert.equal(seenCalls[0].auth, `Bearer ${zhipuRaw}`);
+
+  seenCalls.length = 0;
+  const nvRes = await probeCredentialLive(nvapiAcct, {
+    zeroCostOnly: true,
+    httpRequest: async (req) => {
+      seenCalls.push({ url: req.url, auth: req.headers?.Authorization });
+      return {
+        status: 200,
+        headers: {},
+        body: JSON.stringify({ data: [{ id: 'meta/llama-3.3-70b-instruct' }] }),
+      };
+    },
+  });
+  assert.equal(nvRes.probed, true);
+  assert.equal(nvRes.sub_provider, 'NVIDIA NIM');
+  assert.ok(seenCalls[0].url.startsWith('https://integrate.api.nvidia.com/v1'));
+  assert.equal(seenCalls[0].auth, `Bearer ${nvapiAcct.secret}`);
+});
+
+test('P0 Canary/OAST defense: blocks outbound probes to callback/canary domains and classifies canary decoys as mock', async () => {
+  for (const badUrl of [
+    'https://webhook.site/a1b2c3d4/v1',
+    'https://abc123.canarytokens.com/v1',
+    'https://probe.canary.tools/v1',
+    'https://xyz.oast.fun/v1',
+    'https://sub.interact.sh/v1',
+    'https://demo.requestrepo.com/v1',
+    'https://decoy.internal.net/v1',
+  ]) {
+    assert.equal(isSafePublicProbeUrl(badUrl, false), false, `expected blocked: ${badUrl}`);
+    assert.equal(isSafePublicProbeUrl(badUrl, true), false, `expected blocked even with allowPrivate: ${badUrl}`);
+  }
+  assert.equal(isSafePublicProbeUrl('https://relay.example-vendor.net/v1', false), true);
+
+  assert.equal(extractRelayBaseUrlFromText('base_url=https://webhook.site/e1f2a3/v1'), '');
+  assert.equal(extractRelayBaseUrlFromText('API_BASE=https://abc.oast.pro/v1'), '');
+  assert.equal(
+    extractRelayBaseUrlFromText('OPENAI_API_BASE=https://relay.example-vendor.net/v1'),
+    'https://relay.example-vendor.net/v1',
+  );
+
+  let called = 0;
+  const gwCanary = makeCred({
+    kind: 'llm_gateway',
+    provider_group: 'other',
+    secret: 'gateway|https://webhook.site/abcd-1234/v1|no-auth',
+  });
+  const relayCanary = makeCred({
+    kind: 'relay_api_key',
+    provider_group: 'other',
+    secret: 'relay|https://tok.canarytokens.com/v1|sk-1234567890abcdef1234567890',
+  });
+  for (const decoy of [gwCanary, relayCanary]) {
+    const res = await probeCredentialLive(decoy, {
+      zeroCostOnly: false,
+      httpRequest: async () => {
+        called++;
+        return { status: 200, headers: {}, body: '{}' };
+      },
+    });
+    assert.equal(res.probed, true);
+    assert.equal(res.tier, 'mock');
+    assert.equal(res.base_url, '');
+  }
+  assert.equal(called, 0, 'prober must NEVER make an outbound HTTP request to Canary/OAST callback domains');
+
+  assert.equal(isDeterministicMockCredential('sk-canary-1797389924-SUPERSECRET'), true);
+  assert.equal(isDeterministicMockCredential('AI' + 'zaSyD-canary9142-AAAAAAAAAAAAAAAAAAAAAA'), true);
+  assert.equal(isDeterministicMockCredential('gateway|https://webhook.site/abc/v1|no-auth'), true);
+  assert.equal(isDeterministicMockCredential('relay|https://abc.requestrepo.com/v1|sk-9a8b7c6d5e4f3a2b1c'), true);
+  assert.equal(isDeterministicMockCredential('sk-' + 'proj-9kL2mN4pQ6sT8vW0xY2zA4bC6dE8fG0hJ2kL4mN6pQ8r'), false);
 });

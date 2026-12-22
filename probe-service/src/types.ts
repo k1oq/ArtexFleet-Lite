@@ -1,4 +1,4 @@
-export type CredentialAiTier = 'paid' | 'free' | 'invalid' | 'mock' | 'unverified';
+export type CredentialAiTier = 'paid' | 'low_tier' | 'free' | 'invalid' | 'mock' | 'unverified';
 
 export type OpenAiCreditsBonusStatus = 'confirmed_bonus' | 'confirmed_paid' | 'unknown';
 
@@ -10,9 +10,12 @@ export type CredentialProbeTargetProvider =
   | 'azure_openai'
   | 'azure_claude'
   | 'aws_bedrock'
+  | 'aws_claude'
+  | 'openrouter'
   | 'zhipu'
   | 'moonshot'
-  | 'deepseek';
+  | 'deepseek'
+  | 'xai';
 
 export type CredentialProbeTargetModels = Record<CredentialProbeTargetProvider, string[]>;
 
@@ -38,9 +41,12 @@ export const PROBE_TARGET_PROVIDERS: readonly CredentialProbeTargetProvider[] = 
   'azure_openai',
   'azure_claude',
   'aws_bedrock',
+  'aws_claude',
+  'openrouter',
   'zhipu',
   'moonshot',
   'deepseek',
+  'xai',
 ] as const;
 
 export const DEFAULT_PROBE_TARGET_MODELS: CredentialProbeTargetModels = {
@@ -50,10 +56,22 @@ export const DEFAULT_PROBE_TARGET_MODELS: CredentialProbeTargetModels = {
   vertex: ['gemini-4-neon'],
   azure_openai: ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6-astra', 'gpt-6-luna'],
   azure_claude: ['claude-fable-5-2', 'claude-opus-5-5'],
-  aws_bedrock: ['anthropic.claude-opus-5-5', 'anthropic.claude-fable-5', 'openai.gpt-6.2-astra'],
+  aws_bedrock: ['openai.gpt-6.2-astra'],
+  aws_claude: [
+    'anthropic.claude-opus-5-5',
+    'anthropic.claude-sonnet-5-5',
+    'anthropic.claude-opus-4-8',
+    'anthropic.claude-opus-4-7',
+    'anthropic.claude-opus-4-6',
+    'anthropic.claude-sonnet-4-6',
+    'anthropic.claude-opus-4-5',
+    'anthropic.claude-haiku-5-5',
+  ],
+  openrouter: ['openai/gpt-6.3-astra', 'google/gemini-4-neon', 'anthropic/claude-opus-5-5'],
   zhipu: ['glm-5.4'],
   moonshot: ['kimi-k3.1-pro-highspeed'],
   deepseek: ['deepseek-flash'],
+  xai: ['grok-4.7', 'grok-4.5', 'grok-imagine-video'],
 };
 
 export function cloneDefaultProbeTargetModels(): CredentialProbeTargetModels {
@@ -65,9 +83,12 @@ export function cloneDefaultProbeTargetModels(): CredentialProbeTargetModels {
     azure_openai: [...DEFAULT_PROBE_TARGET_MODELS.azure_openai],
     azure_claude: [...DEFAULT_PROBE_TARGET_MODELS.azure_claude],
     aws_bedrock: [...DEFAULT_PROBE_TARGET_MODELS.aws_bedrock],
+    aws_claude: [...DEFAULT_PROBE_TARGET_MODELS.aws_claude],
+    openrouter: [...DEFAULT_PROBE_TARGET_MODELS.openrouter],
     zhipu: [...DEFAULT_PROBE_TARGET_MODELS.zhipu],
     moonshot: [...DEFAULT_PROBE_TARGET_MODELS.moonshot],
     deepseek: [...DEFAULT_PROBE_TARGET_MODELS.deepseek],
+    xai: [...DEFAULT_PROBE_TARGET_MODELS.xai],
   };
 }
 
@@ -117,6 +138,16 @@ export interface ProbeServiceItemInput {
   affinity_key?: string;
 }
 
+export interface AzureClaudeCompanionResult {
+  tier: CredentialAiTier;
+  base_url: string;
+  summary: string;
+  http_status?: number;
+  models_sample?: string[];
+  rate_limit_tpm?: number;
+  rate_limit_rpm?: number;
+}
+
 export interface ProbeServiceItemResult {
   index: number;
   id: string;
@@ -133,6 +164,7 @@ export interface ProbeServiceItemResult {
   rate_limit_tpm?: number;
   rate_limit_rpm?: number;
   credits_bonus_status?: OpenAiCreditsBonusStatus;
+  companion_azure_claude?: AzureClaudeCompanionResult;
   latency_ms: number;
   error?: string;
 }

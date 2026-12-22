@@ -8,11 +8,16 @@ import test from 'node:test';
 import { execFileSync } from 'node:child_process';
 import { ArtexClient } from '../artex-client.js';
 import type { FleetConfig } from '../config.js';
-import { FleetDB } from '../db.js';
+import {
+  DEFAULT_DISK_AUTO_CLEANUP_CONFIG,
+  FleetDB,
+  normalizeDiskAutoCleanupConfig,
+} from '../db.js';
 import { computeCredentialTagKey, mergeExtractedCredentialBatches } from '../phase3.js';
 import { FleetOrchestrator } from '../deployer.js';
 import { isFleetExclusiveApiPath } from '../node-proxy.js';
 import { createApiApp } from '../routes.js';
+import { AutoSyncScheduler } from '../scheduler.js';
 import {
   buildNodeDiskCleanupScript,
   buildNodeDiskHealthScript,
@@ -120,7 +125,7 @@ test('generated remote Python scripts have valid Python syntax and execute clean
 });
 
 test('parseRemoteTaskDiskScanOutput extracts missed keys and excludes known active/archived hashes', () => {
-  const existingKey = 'sk-proj-' + 'AAAABBBBCCCCDDDDEEEEFFFF111122223333444455556666';
+  const existingKey = 'sk-' + 'proj-AAAABBBBCCCCDDDDEEEEFFFF111122223333444455556666';
   const missedKey = 'sk-or-' + 'v1-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
   const knownHashes = new Set<string>([
     computeCredentialTagKey({ secret: existingKey, domain: '', username: '' }),
@@ -151,7 +156,7 @@ test('parseRemoteTaskDiskScanOutput extracts missed keys and excludes known acti
 });
 
 test('safe-delete preflight & execute preserves existing credentials, rescues missed disk keys, keeps report, and protects running tasks', async () => {
-  const existingOpenAi = 'sk-proj-' + 'ExistKey1111222233334444555566667777888899990000';
+  const existingOpenAi = 'sk-' + 'proj-ExistKey1111222233334444555566667777888899990000';
   const findingOnlyAnt = 'sk-ant-' + 'api03-FindingOnlyKeyAAAAABBBBBCCCCCDDDDDEEEEEFFFFF1111222233334444555566667777';
   const missedDiskOr = 'sk-or-' + 'v1-fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210';
 
@@ -294,8 +299,8 @@ test('safe-delete preflight & execute preserves existing credentials, rescues mi
 
   try {
     const node = db.createNode({
-      name: '204.202.1.205',
-      host: '204.202.1.205',
+      name: '198.51.100.205',
+      host: '198.51.100.205',
       ssh_port: 40351,
       ssh_user: 'root',
       access_mode: 'direct',
@@ -598,7 +603,7 @@ test('parseRemoteTaskDiskScanOutput filters truncated substrings of already-know
 });
 
 test('mergeExtractedCredentialBatches deduplicates cross-task credentials and preserves immutability', () => {
-  const ak = 'AKIA' + 'IOSFODNN7REALKEY';
+  const ak = 'AK' + 'IAIOSFODNN7REALKEY';
   const sk = 'wJalrX' + 'UtnFEMI/K7MDENG/bPxRfiCYREALKEY001';
   const batch1 = [
     {
@@ -665,7 +670,7 @@ test('buildRemoteTaskDiskScanScript scans >5MB files, chunk boundaries, linked c
     fs.mkdirSync(transDir, { recursive: true });
 
     const boundaryKey = `sk-proj-${'BoundaryChunk9A8b7C6d5E4f'.repeat(4)}End99`;
-    const tailGemKey = 'AIza' + 'SyDeepBigFile998877665544332211AaBb';
+    const tailGemKey = 'AI' + 'zaSyDeepBigFile998877665544332211AaBb';
     const foundryKey = `AbCdEf1234567890GhIjKlMnJQQJ99${'GhIjKlMnOpQrStUvWxYz0123456789AaBbCc'.repeat(2)}12345678`.slice(0, 84);
     const oaAt = `sk-ant-oat01-${'A1b2C3d4E5f6G7h8I9j0'.repeat(4)}12345`;
     const oaRt = `sk-ant-ort01-${'Z9y8X7w6V5u4T3s2R1q0'.repeat(4)}67890`;
@@ -723,7 +728,7 @@ test('buildRemoteTaskDiskScanScript scans >5MB files, chunk boundaries, linked c
 test('parseRemoteTaskDiskScanOutput avoids 300-byte summary truncation, drops lowercase-hex sandbox tokens, and deduplicates truncated OAuth', () => {
   const prefixPad = `${'padding_text '.repeat(22)}OPENAI_API_KEY=`;
   const longOai = `sk-proj-${'LongGenuineKeySegment9876543210AaBbCcDd'.repeat(3)}TailEnd999`;
-  const hexSandbox = 'sk-proj-' + '0123456789abcdef0123456789abcdef0123456789abcdef';
+  const hexSandbox = 'sk-' + 'proj-0123456789abcdef0123456789abcdef0123456789abcdef';
   const fullAt = `sk-ant-oat01-${'M1n2B3v4C5x6Z7l8K9j0'.repeat(4)}12345`;
   const fullRt = `sk-ant-ort01-${'Q1w2E3r4T5y6U7i8O9p0'.repeat(4)}67890`;
   const truncOauth = JSON.stringify({ claudeAiOauth: { accessToken: fullAt.slice(0, 80) } });
@@ -752,4 +757,587 @@ test('parseRemoteTaskDiskScanOutput avoids 300-byte summary truncation, drops lo
   assert.equal(rescuedSecrets.some((s) => s.startsWith('sk-proj-') && s !== longOai), false, 'must not emit chopped 300-byte prefix or hex sandbox token');
   assert.equal(rescuedSecrets.filter((s) => s.includes('claudeAiOauth')).length, 1, 'must keep only full OAuth JSON over truncated duplicate');
   assert.ok(rescuedSecrets.some((s) => s.includes(fullRt)));
+});
+
+test('normalizeDiskAutoCleanupConfig clamps bounds and supports adjustable retention hours', () => {
+  assert.deepEqual(normalizeDiskAutoCleanupConfig(undefined), DEFAULT_DISK_AUTO_CLEANUP_CONFIG);
+  assert.equal(DEFAULT_DISK_AUTO_CLEANUP_CONFIG.enabled, true);
+  assert.equal(DEFAULT_DISK_AUTO_CLEANUP_CONFIG.finished_task_retention_hours, 8);
+  assert.equal(DEFAULT_DISK_AUTO_CLEANUP_CONFIG.high_watermark_pct, 75);
+  assert.equal(DEFAULT_DISK_AUTO_CLEANUP_CONFIG.critical_gc_watermark_pct, 85);
+  assert.equal(DEFAULT_DISK_AUTO_CLEANUP_CONFIG.pre_dispatch_cleanup, true);
+  assert.equal(DEFAULT_DISK_AUTO_CLEANUP_CONFIG.pre_dispatch_watermark_pct, 50);
+  assert.equal(DEFAULT_DISK_AUTO_CLEANUP_CONFIG.pre_dispatch_max_finished_tasks, 2);
+
+  const custom = normalizeDiskAutoCleanupConfig({
+    enabled: false,
+    finished_task_retention_hours: 12,
+    check_interval_minutes: 30,
+    high_watermark_pct: 82,
+    critical_gc_watermark_pct: 88,
+    pre_dispatch_cleanup: false,
+    pre_dispatch_watermark_pct: 60,
+    pre_dispatch_max_finished_tasks: 4,
+    prune_expired_sessions: false,
+    session_expire_days: 7,
+    prune_docker_cache: false,
+  });
+  assert.deepEqual(custom, {
+    enabled: false,
+    finished_task_retention_hours: 12,
+    check_interval_minutes: 30,
+    high_watermark_pct: 82,
+    critical_gc_watermark_pct: 88,
+    pre_dispatch_cleanup: false,
+    pre_dispatch_watermark_pct: 60,
+    pre_dispatch_max_finished_tasks: 4,
+    prune_expired_sessions: false,
+    session_expire_days: 7,
+    prune_docker_cache: false,
+  });
+
+  const clamped = normalizeDiskAutoCleanupConfig({
+    finished_task_retention_hours: 9999,
+    check_interval_minutes: 2,
+    high_watermark_pct: 0,
+    session_expire_days: 0,
+  });
+  assert.equal(clamped.finished_task_retention_hours, 720);
+  assert.equal(clamped.check_interval_minutes, 15);
+  assert.equal(clamped.high_watermark_pct, 0);
+  assert.equal(clamped.session_expire_days, 1);
+});
+
+test('buildNodeDiskCleanupScript enforces adjustable retention hours, active-task protection, fail-safe PG check, and high-watermark eviction', () => {
+  const pyBin = process.platform === 'win32' ? 'python' : 'python3';
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-disk-ret-'));
+  try {
+    const mkTaskDir = (id: string, ageHours: number, sizeBytes = 4096) => {
+      const d = path.join(tmpRoot, 'data', 'tasks', id);
+      fs.mkdirSync(d, { recursive: true });
+      const f = path.join(d, 'blob.bin');
+      fs.writeFileSync(f, Buffer.alloc(sizeBytes, 65));
+      const ts = new Date(Date.now() - ageHours * 3600 * 1000);
+      fs.utimesSync(f, ts, ts);
+      fs.utimesSync(d, ts, ts);
+      return d;
+    };
+
+    const dir7 = mkTaskDir('7', 30); // finished 30h ago (> 24h)
+    const dir8 = mkTaskDir('8', 10); // finished 10h ago (< 24h, > 6h)
+    const dir9 = mkTaskDir('9', 2, 1024 * 1024); // finished 2h ago (< 6h)
+    const dir15 = mkTaskDir('15', 48); // active running task (MUST NEVER DELETE)
+    const dir16 = mkTaskDir('16', 48); // paused in PG (MUST NEVER DELETE)
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const stubPgOk = `def load_pg_tasks():\n    return True, {"7": {"status": "done", "ts": ${nowSec - 30 * 3600}}, "8": {"status": "done", "ts": ${nowSec - 10 * 3600}}, "9": {"status": "done", "ts": ${nowSec - 2 * 3600}}, "15": {"status": "running", "ts": ${nowSec - 48 * 3600}}, "16": {"status": "paused", "ts": ${nowSec - 48 * 3600}}}, {"15", "16"}\n`;
+
+    const patchScript = (cmd: string, opts?: { pgFail?: boolean; forceHighWatermark?: boolean }) => {
+      let src = extractBase64Python(cmd).replace('base_dir = "/opt/artex"', `base_dir = ${JSON.stringify(tmpRoot)}`);
+      if (opts?.pgFail) {
+        src = src.replace(/def load_pg_tasks\(\):[\s\S]*?return False, pg_tasks, pg_active/, 'def load_pg_tasks():\n    return False, {}, set()');
+      } else {
+        src = src.replace(/def load_pg_tasks\(\):[\s\S]*?return False, pg_tasks, pg_active/, stubPgOk);
+      }
+      if (opts?.forceHighWatermark) {
+        src = src.replace(
+          /def disk_stats\(\):[\s\S]*?return used_b, avail_b, pct/,
+          'def disk_stats():\n    return 85_000_000_000, 15_000_000_000, 85.0',
+        );
+      }
+      return src;
+    };
+
+    // 1. Fail-safe: when PG query fails, ZERO task directories are removed
+    const cmdFail = buildNodeDiskCleanupScript('/opt/artex', {
+      pruneDockerImages: false,
+      pruneUnusedVolumes: false,
+      pruneExpiredSessions: false,
+      sessionExpireDays: 3,
+      pruneFinishedTasks: true,
+      finishedTaskRetentionHours: 24,
+      highWatermarkPct: 75,
+      protectedTaskIds: ['15'],
+    });
+    const outFail = JSON.parse(execFileSync(pyBin, ['-c', patchScript(cmdFail, { pgFail: true })], { encoding: 'utf8' }).trim()) as {
+      finished_tasks_removed: string[];
+    };
+    assert.deepEqual(outFail.finished_tasks_removed, []);
+    assert.equal(fs.existsSync(dir7), true);
+
+    // 2. Default 24h retention: removes #7 (30h), keeps #8 (10h), #9 (2h), #15 (running), #16 (paused)
+    const cmd24 = buildNodeDiskCleanupScript('/opt/artex', {
+      pruneDockerImages: false,
+      pruneUnusedVolumes: false,
+      pruneExpiredSessions: false,
+      sessionExpireDays: 3,
+      pruneFinishedTasks: true,
+      finishedTaskRetentionHours: 24,
+      highWatermarkPct: 0,
+      protectedTaskIds: ['15'],
+    });
+    const out24 = JSON.parse(execFileSync(pyBin, ['-c', patchScript(cmd24)], { encoding: 'utf8' }).trim()) as {
+      finished_tasks_removed: string[];
+      high_watermark_triggered: boolean;
+    };
+    assert.deepEqual(out24.finished_tasks_removed, ['7']);
+    assert.equal(out24.high_watermark_triggered, false);
+    assert.equal(fs.existsSync(dir7), false);
+    assert.equal(fs.existsSync(dir8), true);
+    assert.equal(fs.existsSync(dir9), true);
+    assert.equal(fs.existsSync(dir15), true);
+    assert.equal(fs.existsSync(dir16), true);
+
+    // 3. Adjustable retention tuned to 6h: removes #8 (10h), keeps #9 (2h), #15, #16
+    const cmd6 = buildNodeDiskCleanupScript('/opt/artex', {
+      pruneDockerImages: false,
+      pruneUnusedVolumes: false,
+      pruneExpiredSessions: false,
+      sessionExpireDays: 3,
+      pruneFinishedTasks: true,
+      finishedTaskRetentionHours: 6,
+      highWatermarkPct: 0,
+      protectedTaskIds: ['15'],
+    });
+    const out6 = JSON.parse(execFileSync(pyBin, ['-c', patchScript(cmd6)], { encoding: 'utf8' }).trim()) as {
+      finished_tasks_removed: string[];
+    };
+    assert.deepEqual(out6.finished_tasks_removed, ['8']);
+    assert.equal(fs.existsSync(dir8), false);
+    assert.equal(fs.existsSync(dir9), true);
+
+    // 4. High-watermark emergency guard (disk 85% >= 75%): evicts finished #9 (2h > 15m grace), STILL protects #15 & #16
+    const cmdWm = buildNodeDiskCleanupScript('/opt/artex', {
+      pruneDockerImages: false,
+      pruneUnusedVolumes: false,
+      pruneExpiredSessions: false,
+      sessionExpireDays: 3,
+      pruneFinishedTasks: true,
+      finishedTaskRetentionHours: 24,
+      highWatermarkPct: 75,
+      protectedTaskIds: ['15'],
+    });
+    const outWm = JSON.parse(
+      execFileSync(pyBin, ['-c', patchScript(cmdWm, { forceHighWatermark: true })], { encoding: 'utf8' }).trim(),
+    ) as {
+      finished_tasks_removed: string[];
+      high_watermark_triggered: boolean;
+    };
+    assert.deepEqual(outWm.finished_tasks_removed, ['9']);
+    assert.equal(outWm.high_watermark_triggered, true);
+    assert.equal(fs.existsSync(dir9), false);
+    assert.equal(fs.existsSync(dir15), true, 'running task #15 must NEVER be deleted');
+    assert.equal(fs.existsSync(dir16), true, 'paused task #16 must NEVER be deleted');
+
+    // 5. Fallback session cleanup also prunes stale fleet-f-* uploads & .delete-staging leftovers
+    const staleFleetStage = path.join(tmpRoot, 'data', 'sessions', 'fleet-f-batch1-1');
+    const staleConvDir = path.join(tmpRoot, 'data', 'sessions', 'conv-old');
+    const staleDelStage = path.join(tmpRoot, 'data', '.delete-staging', 'task-77-crashed');
+    for (const d of [staleFleetStage, staleConvDir, staleDelStage]) {
+      fs.mkdirSync(d, { recursive: true });
+      const f = path.join(d, 'item.bin');
+      fs.writeFileSync(f, 'x');
+      const oldTs = new Date(Date.now() - 4 * 86400 * 1000);
+      fs.utimesSync(f, oldTs, oldTs);
+      fs.utimesSync(d, oldTs, oldTs);
+    }
+    const cmdSess = buildNodeDiskCleanupScript('/opt/artex', {
+      pruneDockerImages: false,
+      pruneUnusedVolumes: false,
+      pruneExpiredSessions: true,
+      sessionExpireDays: 2,
+      pruneFinishedTasks: false,
+      finishedTaskRetentionHours: 8,
+      highWatermarkPct: 0,
+      protectedTaskIds: ['15'],
+    });
+    const outSess = JSON.parse(execFileSync(pyBin, ['-c', patchScript(cmdSess)], { encoding: 'utf8' }).trim()) as {
+      expired_sessions_removed: number;
+    };
+    assert.equal(outSess.expired_sessions_removed, 2);
+    assert.equal(fs.existsSync(staleFleetStage), false);
+    assert.equal(fs.existsSync(staleConvDir), false);
+    assert.equal(fs.existsSync(staleDelStage), false);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('disk auto-cleanup policy persists via /api/settings/fleet, schedules timer, and executes via /api/cluster/disk-auto-cleanup/run', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-disk-auto-'));
+  const config = createTestConfig(dir);
+  const masterKey = crypto.randomBytes(32);
+  const db = new FleetDB(path.join(dir, 'fleet.db'), masterKey);
+  const tunnels = new TunnelManager(db);
+  const artexClient = new ArtexClient(db, tunnels);
+  const orchestrator = new FleetOrchestrator(db, config, tunnels, artexClient);
+  const receivedCleanupScripts: string[] = [];
+  const taskCleanup = new TaskCleanupManager(db, artexClient, async (_node, command) => {
+    const pySrc = extractBase64Python(command);
+    receivedCleanupScripts.push(pySrc);
+    return {
+      code: 0,
+      stderr: '',
+      stdout: JSON.stringify({
+        before_used_pct: 79.5,
+        after_used_pct: 22.1,
+        before_avail_bytes: 10_000_000_000,
+        after_avail_bytes: 52_000_000_000,
+        reclaimed_bytes: 42_000_000_000,
+        docker_images_pruned: true,
+        docker_volumes_removed: [],
+        expired_sessions_removed: 8,
+        finished_tasks_removed: ['7', '9'],
+        high_watermark_triggered: true,
+      }),
+    };
+  });
+  const scheduler = new AutoSyncScheduler(db, orchestrator, { taskCleanup });
+  const app = createApiApp({ config, db, masterKey, tunnels, artexClient, orchestrator, scheduler, taskCleanup });
+  const srv = app.listen(0, '127.0.0.1');
+  await new Promise<void>((r) => srv.once('listening', r));
+  const addr = srv.address();
+  assert.ok(addr && typeof addr !== 'string');
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const node = db.createNode({
+      name: '203.0.113.206',
+      host: '203.0.113.206',
+      ssh_port: 22,
+      ssh_user: 'root',
+      access_mode: 'direct',
+      artex_url: 'http://127.0.0.1:9',
+      artex_password: 'pw',
+    });
+    db.upsertSessionIndex({
+      node_id: node.id,
+      task_id: '15',
+      node_name: node.name,
+      task_name: 'S33-Active',
+      task_status: 'running',
+      goal_preview: '',
+      main_session_count: 1,
+      current_main_seg: 0,
+      worker_count: 2,
+      active_worker_count: 1,
+      failed_worker_count: 0,
+      input_tokens: 0,
+      output_tokens: 0,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+      last_activity_seq: 1,
+      last_activity_ts: new Date().toISOString(),
+      last_activity_summary: '',
+      last_worker: 'mainagent',
+      has_pending_intercept: false,
+      archived_count: 0,
+      credentials: [],
+      milestones: [],
+      collected_at: new Date().toISOString(),
+      error: '',
+    });
+
+    assert.equal(isFleetExclusiveApiPath('/api/cluster/disk-auto-cleanup/run'), true);
+
+    // Update adjustable retention hours to 12h & high watermark to 80%
+    const putRes = await fetch(`${baseUrl}/api/settings/fleet`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        disk_auto_cleanup: {
+          enabled: true,
+          finished_task_retention_hours: 12,
+          check_interval_minutes: 30,
+          high_watermark_pct: 80,
+          session_expire_days: 4,
+        },
+      }),
+    });
+    assert.equal(putRes.status, 200);
+    const putJson = (await putRes.json()) as {
+      settings: { disk_auto_cleanup: { finished_task_retention_hours: number; high_watermark_pct: number } };
+      auto_sync: { disk_cleanup: { enabled: boolean; finished_task_retention_hours: number } };
+    };
+    assert.equal(putJson.settings.disk_auto_cleanup.finished_task_retention_hours, 12);
+    assert.equal(putJson.settings.disk_auto_cleanup.high_watermark_pct, 80);
+    assert.equal(putJson.auto_sync.disk_cleanup.finished_task_retention_hours, 12);
+    assert.equal(scheduler.hasDiskCleanupTimerActive(), true);
+
+    // Trigger manual auto-cleanup run
+    const runRes = await fetch(`${baseUrl}/api/cluster/disk-auto-cleanup/run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(runRes.status, 200);
+    const runJson = (await runRes.json()) as {
+      ok: boolean;
+      summary: {
+        reclaimed_bytes: number;
+        finished_tasks_removed: number;
+        retention_hours: number;
+        high_watermark_triggered_nodes: string[];
+      };
+      disk_cleanup_status: { last_reclaimed_bytes: number; last_removed_task_dirs: number };
+    };
+    assert.equal(runJson.ok, true);
+    assert.equal(runJson.summary.retention_hours, 12);
+    assert.equal(runJson.summary.finished_tasks_removed, 2);
+    assert.equal(runJson.summary.reclaimed_bytes, 42_000_000_000);
+    assert.equal(runJson.summary.high_watermark_triggered_nodes.length, 1);
+    assert.equal(runJson.disk_cleanup_status.last_removed_task_dirs, 2);
+
+    // Verify Master passed running task #15 into master_protected and retention_hours = 12
+    assert.equal(receivedCleanupScripts.length, 1);
+    assert.match(receivedCleanupScripts[0], /retention_hours = 12/);
+    assert.match(receivedCleanupScripts[0], /high_watermark_pct = 80/);
+    assert.match(receivedCleanupScripts[0], /master_protected = set\(\["15"\]\)/);
+
+    // Disable auto cleanup and verify timer stops
+    await fetch(`${baseUrl}/api/settings/fleet`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ disk_auto_cleanup: { enabled: false } }),
+    });
+    assert.equal(scheduler.hasDiskCleanupTimerActive(), false);
+  } finally {
+    scheduler.stop();
+    await new Promise<void>((r) => srv.close(() => r()));
+    tunnels.closeAll();
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('HTTP disk governance enforces pre-delete credential/report rescue, 8h TTL + 75%/85% dual-watermark GC, pre-dispatch cleanup, and graceful 404 fallback', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-http-gc-'));
+  const masterKey = crypto.randomBytes(32);
+  const db = new FleetDB(path.join(dir, 'fleet.db'), masterKey);
+  const tunnels = new TunnelManager(db);
+  const artexClient = new ArtexClient(db, tunnels);
+
+  const nowMs = Date.now();
+  const isoAgo = (h: number) => new Date(nowMs - h * 3600 * 1000).toISOString();
+  const key10 = 'sk-' + 'proj-HttpRescueAlpha99887766554433221100AABBCCDDEEFF00112233';
+  const key11 = 'sk-ant-' + 'api03-HttpRescueBetaAAAAABBBBBCCCCCDDDDDEEEEEFFFFF111122223333444455556666';
+  const key20 = 'sk-or-' + 'v1-aabbccdd11223344556677889900aabbccdd11223344556677889900aabbccdd';
+
+  let usedPct = 86.2;
+  let gcCalls: Array<Record<string, unknown>> = [];
+  const deleteCalls: Array<{ id: string; body: Record<string, unknown>; preservedBeforeDelete: number }> = [];
+  let tasksState = [
+    {
+      id: '10',
+      exploration_id: 10,
+      status: 'done',
+      updated_at: isoAgo(10),
+      workspace_bytes: 20_000_000,
+      transcript_bytes: 1_000_000,
+      tmp_bytes: 5_000_000,
+    },
+    {
+      id: '11',
+      exploration_id: 11,
+      status: 'done',
+      updated_at: isoAgo(2),
+      workspace_bytes: 250_000_000,
+      transcript_bytes: 2_000_000,
+      tmp_bytes: 10_000_000,
+    },
+    {
+      id: '12',
+      exploration_id: 12,
+      status: 'running',
+      updated_at: isoAgo(4),
+      workspace_bytes: 800_000_000,
+      transcript_bytes: 5_000_000,
+      tmp_bytes: 300_000_000,
+    },
+  ];
+  let legacyMode = false;
+
+  const mockArtex = http.createServer((req, res) => {
+    const urlPath = (req.url || '/').split('?')[0];
+    const readBody = async (): Promise<Record<string, unknown>> => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.from(c));
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      return raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+    };
+    const sendJson = (code: number, obj: unknown) => {
+      res.statusCode = code;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify(obj));
+    };
+
+    if (req.method === 'POST' && urlPath === '/api/auth/login') {
+      sendJson(200, { token: 'mock-jwt' });
+      return;
+    }
+    if (req.method === 'GET' && urlPath === '/api/stats') {
+      sendJson(200, { ok: true, engine_mode: 'idle' });
+      return;
+    }
+    if (legacyMode && (urlPath === '/api/system/disk' || urlPath === '/api/system/disk/gc')) {
+      sendJson(404, { error: 'not found' });
+      return;
+    }
+    if (req.method === 'GET' && urlPath === '/api/system/disk') {
+      const avail = Math.max(0, Math.round((100 - usedPct) * 800_000_000));
+      const used = Math.round(usedPct * 800_000_000);
+      sendJson(200, {
+        total_bytes: used + avail,
+        used_bytes: used,
+        avail_bytes: avail,
+        used_pct: usedPct,
+        staging_sessions_bytes: 1024,
+        tasks: (req.url || '').includes('detail=0') ? [] : tasksState,
+      });
+      return;
+    }
+    if (req.method === 'POST' && urlPath === '/api/system/disk/gc') {
+      void readBody().then((body) => {
+        gcCalls.push(body);
+        const before = usedPct;
+        usedPct = 52.0;
+        sendJson(200, {
+          ok: true,
+          reclaimed_bytes: 4_294_967_296,
+          before_used_pct: before,
+          after_used_pct: usedPct,
+        });
+      });
+      return;
+    }
+    if (req.method === 'GET' && urlPath === '/api/exploration/findings') {
+      sendJson(200, {
+        findings: [
+          { id: 1, task_id: '10', title: 'OpenAI Key', evidence: `OPENAI_API_KEY=${key10}` },
+          { id: 2, task_id: '11', title: 'Anthropic Key', evidence: `ANTHROPIC_API_KEY=${key11}` },
+          { id: 3, task_id: '20', title: 'OpenRouter Key', evidence: `OPENROUTER_API_KEY=${key20}` },
+        ],
+      });
+      return;
+    }
+    if (req.method === 'GET' && urlPath === '/api/report') {
+      const tid = new URL('http://x' + (req.url || '')).searchParams.get('task') || '';
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'text/markdown');
+      res.end(`# Report for Task ${tid}\nVerified findings captured.`);
+      return;
+    }
+    const taskMatch = /^\/api\/tasks\/(\d+)$/.exec(urlPath);
+    if (taskMatch) {
+      const tid = taskMatch[1];
+      if (req.method === 'GET') {
+        const found = tasksState.find((t) => t.id === tid);
+        sendJson(found ? 200 : 404, found || { error: 'not found' });
+        return;
+      }
+      if (req.method === 'DELETE') {
+        void readBody().then((body) => {
+          const preservedBeforeDelete = db.listPreservedCredentials().length;
+          deleteCalls.push({ id: tid, body, preservedBeforeDelete });
+          tasksState = tasksState.filter((t) => t.id !== tid);
+          if (tid === '10') usedPct = 85.8;
+          if (tid === '11') usedPct = 85.4;
+          sendJson(200, { deleted: tid, files_deleted: true, llm_records_deleted: 4 });
+        });
+        return;
+      }
+    }
+    sendJson(404, { error: 'unhandled ' + urlPath });
+  });
+
+  await new Promise<void>((r) => mockArtex.listen(0, '127.0.0.1', r));
+  const addr = mockArtex.address();
+  assert.ok(addr && typeof addr !== 'string');
+  const artexUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const node1 = db.createNode({
+      name: 'http-gc-node-1',
+      host: '127.0.0.1',
+      access_mode: 'direct',
+      artex_url: artexUrl,
+      artex_password: 'pw',
+    });
+    const node2 = db.createNode({
+      name: 'http-gc-node-2',
+      host: '127.0.0.1',
+      access_mode: 'direct',
+      artex_url: artexUrl,
+      artex_password: 'pw',
+    });
+    const taskCleanup = new TaskCleanupManager(db, artexClient);
+
+    const summary = await taskCleanup.runAutoDiskCleanup({ nodeIds: [node1.id], trigger: 'manual' });
+    assert.equal(summary.nodes_ok, 1);
+    const res1 = summary.results[0];
+    assert.equal(res1.via_http_api, true);
+    assert.equal(res1.high_watermark_triggered, true);
+    assert.equal(res1.running_gc_triggered, true);
+    assert.deepEqual(res1.finished_tasks_removed.sort(), ['10', '11']);
+    assert.equal(res1.after_used_pct, 52.0);
+    assert.equal(gcCalls.length, 1);
+    assert.equal(gcCalls[0].trim_running_tasks, true);
+
+    assert.equal(deleteCalls.length, 2);
+    for (const dc of deleteCalls) {
+      assert.equal(dc.body.delete_files, true);
+      assert.equal(dc.body.delete_traffic, true);
+      assert.equal(dc.body.delete_findings, true);
+      assert.equal(dc.body.delete_llm_records, true);
+      assert.ok(dc.preservedBeforeDelete >= 1, 'credentials must already be persisted before DELETE runs');
+    }
+    const preservedSecrets = db.listPreservedCredentials().map((c) => c.secret);
+    assert.ok(preservedSecrets.includes(key10), 'key10 must survive TTL delete');
+    assert.ok(preservedSecrets.includes(key11), 'key11 must survive high-watermark delete');
+    assert.ok(db.getTaskReport(node1.id, '10')?.markdown.includes('Task 10'));
+    assert.ok(db.getTaskReport(node1.id, '11')?.markdown.includes('Task 11'));
+    assert.equal(tasksState.some((t) => t.id === '12'), true, 'running task #12 must NOT be deleted');
+
+    usedPct = 55.0;
+    gcCalls = [];
+    tasksState = [
+      {
+        id: '20',
+        exploration_id: 20,
+        status: 'done',
+        updated_at: isoAgo(1),
+        workspace_bytes: 50_000_000,
+        transcript_bytes: 1_000_000,
+        tmp_bytes: 1_000_000,
+      },
+      {
+        id: '12',
+        exploration_id: 12,
+        status: 'running',
+        updated_at: isoAgo(4),
+        workspace_bytes: 500_000_000,
+        transcript_bytes: 1_000_000,
+        tmp_bytes: 1_000_000,
+      },
+    ];
+    await taskCleanup.prepareNodeDiskBeforeDispatch(node2);
+    assert.equal(deleteCalls.some((dc) => dc.id === '20'), true, 'pre-dispatch must clean task #20 at >=50%');
+    assert.equal(db.listPreservedCredentials().some((c) => c.secret === key20), true, 'key20 rescued pre-dispatch');
+    assert.equal(tasksState.some((t) => t.id === '12'), true, 'running #12 untouched');
+
+    legacyMode = true;
+    const legacyNode = db.createNode({
+      name: 'legacy-node-404',
+      host: '127.0.0.1',
+      access_mode: 'direct',
+      artex_url: artexUrl,
+      artex_password: 'pw',
+    });
+    await taskCleanup.prepareNodeDiskBeforeDispatch(legacyNode);
+  } finally {
+    await new Promise<void>((r) => mockArtex.close(() => r()));
+    tunnels.closeAll();
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

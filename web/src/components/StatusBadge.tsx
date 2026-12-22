@@ -1,48 +1,50 @@
 import React from 'react';
 
+/*
+ * Status capsule — soft semantic fill + text-safe semantic label + dot.
+ * Status is never conveyed by color alone: dot + text (accessibility.md › Vision).
+ * Text colors use the contrast-checked tokens (text-success / text-warning /
+ * text-danger / text-brand-fg ≥ 4.5:1 in light and dark).
+ */
+
+const TONE = {
+  success: 'bg-success-soft text-success',
+  warning: 'bg-warning-soft text-warning',
+  danger: 'bg-danger-soft text-danger',
+  accent: 'bg-brand-soft text-brand-fg',
+  neutral: 'bg-fill-3 text-ink-secondary',
+} as const;
+
+const DOT = {
+  green: 'bg-[var(--apple-green)]',
+  orange: 'bg-[var(--apple-orange)]',
+  red: 'bg-[var(--apple-red)]',
+  blue: 'bg-[var(--apple-blue)]',
+  gray: 'bg-[#aeaeb2] dark:bg-[#8e8e93]',
+} as const;
+
 const STYLE_MAP: Record<string, string> = {
-  running:
-    'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-500/15 dark:text-emerald-300 dark:border-emerald-500/30',
-  completed:
-    'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-500/15 dark:text-emerald-300 dark:border-emerald-500/30',
-  done:
-    'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-500/15 dark:text-emerald-300 dark:border-emerald-500/30',
-  paused:
-    'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-500/15 dark:text-amber-300 dark:border-amber-500/30',
-  queued:
-    'bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-500/15 dark:text-sky-300 dark:border-sky-500/30',
-  timeout:
-    'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-500/15 dark:text-rose-300 dark:border-rose-500/30',
-  success:
-    'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-500/15 dark:text-emerald-300 dark:border-emerald-500/30',
-  online:
-    'bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-500/15 dark:text-sky-300 dark:border-sky-500/30',
-  deploying:
-    'bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-500/15 dark:text-blue-300 dark:border-blue-500/30 animate-pulse',
-  partial:
-    'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-500/15 dark:text-amber-300 dark:border-amber-500/30',
-  stopped:
-    'bg-zinc-100 text-zinc-700 border-zinc-200 dark:bg-zinc-700/25 dark:text-zinc-300 dark:border-zinc-600/40',
-  pending:
-    'bg-zinc-100 text-zinc-600 border-zinc-200 dark:bg-zinc-800/60 dark:text-zinc-400 dark:border-zinc-700/60',
-  unknown:
-    'bg-zinc-100 text-zinc-600 border-zinc-200 dark:bg-zinc-800/60 dark:text-zinc-400 dark:border-zinc-700/60',
-  skipped:
-    'bg-zinc-100 text-zinc-600 border-zinc-200 dark:bg-zinc-800/60 dark:text-zinc-400 dark:border-zinc-700/60',
-  error:
-    'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-500/15 dark:text-rose-300 dark:border-rose-500/30',
-  failed:
-    'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-500/15 dark:text-rose-300 dark:border-rose-500/30',
-  critical:
-    'bg-rose-100 text-rose-800 border-rose-300 dark:bg-rose-600/20 dark:text-rose-300 dark:border-rose-500/40',
-  high:
-    'bg-orange-50 text-orange-700 border-orange-200 dark:bg-orange-500/15 dark:text-orange-300 dark:border-orange-500/30',
-  medium:
-    'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-500/15 dark:text-amber-300 dark:border-amber-500/30',
-  low:
-    'bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-500/15 dark:text-sky-300 dark:border-sky-500/30',
-  info:
-    'bg-zinc-100 text-zinc-700 border-zinc-200 dark:bg-zinc-700/25 dark:text-zinc-300 dark:border-zinc-600/40',
+  running: TONE.success,
+  completed: TONE.success,
+  done: TONE.success,
+  paused: TONE.warning,
+  queued: TONE.accent,
+  timeout: TONE.danger,
+  success: TONE.success,
+  online: TONE.accent,
+  deploying: `${TONE.accent} animate-pulse`,
+  partial: TONE.warning,
+  stopped: TONE.neutral,
+  pending: TONE.neutral,
+  unknown: TONE.neutral,
+  skipped: TONE.neutral,
+  error: TONE.danger,
+  failed: TONE.danger,
+  critical: 'bg-danger-fill text-white',
+  high: TONE.danger,
+  medium: TONE.warning,
+  low: TONE.accent,
+  info: TONE.neutral,
 };
 
 const LABEL_MAP: Record<string, string> = {
@@ -64,12 +66,40 @@ const LABEL_MAP: Record<string, string> = {
   failed: '失败',
 };
 
+const DOT_MAP: Record<string, string> = {
+  running: DOT.green,
+  completed: DOT.green,
+  done: DOT.green,
+  success: DOT.green,
+  online: DOT.blue,
+  deploying: DOT.blue,
+  paused: DOT.orange,
+  partial: DOT.orange,
+  medium: DOT.orange,
+  queued: DOT.blue,
+  low: DOT.blue,
+  timeout: DOT.red,
+  error: DOT.red,
+  failed: DOT.red,
+  critical: 'bg-white',
+  high: DOT.red,
+  stopped: DOT.gray,
+  pending: DOT.gray,
+  unknown: DOT.gray,
+  skipped: DOT.gray,
+  info: DOT.gray,
+};
+
 export const StatusBadge: React.FC<{ status: string; label?: string }> = ({ status, label }) => {
   const key = status.toLowerCase();
   const cls = STYLE_MAP[key] || STYLE_MAP.unknown;
+  const dot = DOT_MAP[key] || DOT_MAP.unknown;
   const text = label || LABEL_MAP[key] || status;
   return (
-    <span className={`inline-flex items-center px-2 py-0.5 text-xs font-medium rounded-md border whitespace-nowrap ${cls}`}>
+    <span
+      className={`inline-flex items-center gap-1.5 h-[20px] px-2 text-[11.5px] leading-none font-medium rounded-full whitespace-nowrap tabular-nums ${cls}`}
+    >
+      <span aria-hidden="true" className={`w-1.5 h-1.5 rounded-full shrink-0 ${dot}`} />
       {text}
     </span>
   );

@@ -12,6 +12,7 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  FileSpreadsheet,
   FolderSync,
   GripVertical,
   Loader2,
@@ -35,7 +36,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { apiFetch, apiUploadRawFile, openNodeSessionStream, withTokenQuery } from '../api';
+import { apiFetch, apiUploadRawFile, openNodeSessionStream, readApiCache, withTokenQuery } from '../api';
 import { AccountPoolPanel } from '../components/AccountPoolPanel';
 import { ConfirmModal } from '../components/ConfirmModal';
 import { Modal } from '../components/Modal';
@@ -46,18 +47,22 @@ import { MarkdownContent } from '../components/MarkdownContent';
 import { SafeDeleteTasksModal, type SafeDeleteModalTarget } from '../components/SafeDeleteTasksModal';
 import { SlackTokenPanel } from '../components/SlackTokenPanel';
 import { StatusBadge } from '../components/StatusBadge';
+import { TaskReportDrawer } from '../components/TaskReportDrawer';
 import { BTN_ACCENT, BTN_PRIMARY, BTN_SECONDARY, INPUT_CLS, SELECT_CLS, TEXTAREA_CLS } from '../components/ui';
 import { formatBytes } from '../taskTemplates';
 import { formatTaskCreatedAt, formatTaskRuntime, taskRuntimeSeconds } from '../taskTime';
 import {
+  ALWAYS_VISIBLE_PROVIDER_TAB_SET,
   CORE_SUPPLY_GROUP_SET,
   OPENAI_CREDITS_BONUS_NOTICE,
+  PURE_SINGLE_KEY_GROUPS,
   SUPPLY_PROVIDER_META,
   SUPPLY_PROVIDER_ORDER,
   assessOpenAiCreditsRisk,
   buildSupplyBatchPayload,
   deduplicateVertexSaCredentials,
   estimateProviderTierAdvice,
+  extractPrefixedCredentialParts,
   formatCompactRateLimit,
   formatSupplyLine,
   inferSupplyProviderKey,
@@ -92,6 +97,7 @@ import type {
 } from '../types';
 
 interface AgentSessionsPageProps {
+  isActive?: boolean;
   nodes: NodePublic[];
   cluster: ClusterSummary | null;
   onRefresh: () => Promise<void>;
@@ -100,6 +106,7 @@ interface AgentSessionsPageProps {
   onClearFocusTarget: () => void;
   onEnterNodePanel: (node: NodePublic, nextPath?: string) => void;
   onQuickCreateTask?: () => void;
+  onOpenProbeModels?: () => void;
   notify: (type: 'success' | 'error', msg: string) => void;
 }
 
@@ -260,6 +267,7 @@ function prettyMaybeJson(raw?: string): string {
 }
 
 export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
+  isActive = true,
   nodes,
   cluster,
   onRefresh,
@@ -268,6 +276,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
   onClearFocusTarget,
   onEnterNodePanel,
   onQuickCreateTask,
+  onOpenProbeModels,
   notify,
 }) => {
   const [tab, setTab] = useState<HubTab>('chat');
@@ -294,8 +303,12 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
       // ignore storage quota errors
     }
   };
-  const [indexRows, setSessionsIndex] = useState<SessionIndexRecord[]>([]);
-  const [intel, setIntel] = useState<ClusterHighlightsResponse | null>(null);
+  const [indexRows, setSessionsIndex] = useState<SessionIndexRecord[]>(
+    () => readApiCache<{ sessions: SessionIndexRecord[] }>('/api/sessions/index?summary=1')?.sessions ?? [],
+  );
+  const [intel, setIntel] = useState<ClusterHighlightsResponse | null>(
+    () => readApiCache<ClusterHighlightsResponse>('/api/sessions/highlights'),
+  );
   const [loadingIntel, setLoadingIntel] = useState(false);
   const [collecting, setCollecting] = useState(false);
   const [archiving, setArchiving] = useState(false);
@@ -373,6 +386,9 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
   const [confirmStop, setConfirmStop] = useState(false);
   const [confirmForceComplete, setConfirmForceComplete] = useState(false);
   const [forceCompleting, setForceCompleting] = useState(false);
+  const [confirmDrainClose, setConfirmDrainClose] = useState(false);
+  const [drainClosing, setDrainClosing] = useState(false);
+  const [drainTimeoutMin, setDrainTimeoutMin] = useState<number>(15);
   const [onlyTables, setOnlyTables] = useState(false);
   // Always display credentials & accounts in plaintext by default per user preference
   const [revealSecrets, setRevealSecrets] = useState<boolean>(true);
@@ -466,7 +482,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     }
     return 'all';
   });
-  const [credTierFilter, setCredTierFilter] = useState<'all' | 'paid' | 'free' | 'unverified' | 'invalid'>('all');
+  const [credTierFilter, setCredTierFilter] = useState<'all' | 'paid' | 'low_tier' | 'free' | 'unverified' | 'invalid'>('all');
   const [aiClassifyStatus, setAiClassifyStatus] = useState<ClusterHighlightsResponse['credential_ai_status'] | null>(
     null,
   );
@@ -488,13 +504,13 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
   });
   const [onlySupplyProviders, setOnlySupplyProviders] = useState<boolean>(() => {
     try {
-      const saved = window.localStorage.getItem('artex_cred_only_core_v2');
+      const saved = window.localStorage.getItem('artex_cred_only_core_v3');
       if (saved === '0') return false;
       if (saved === '1') return true;
     } catch {
       // ignore storage access issues
     }
-    return true;
+    return false;
   });
   const [credCopyWithHeaders, setCredCopyWithHeaders] = useState<boolean>(() => {
     try {
@@ -521,6 +537,8 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
   const [rotationPoolStatus, setRotationPoolStatus] = useState<CredentialRotationPoolStatus | null>(null);
   const [rotationSubmitting, setRotationSubmitting] = useState<boolean>(false);
   const [syncingRotationPool, setSyncingRotationPool] = useState<boolean>(false);
+  const [savingAutoPoolCfg, setSavingAutoPoolCfg] = useState<boolean>(false);
+  const [enlistingAutoPool, setEnlistingAutoPool] = useState<boolean>(false);
   const [credVaultMode, setCredVaultMode] = useState<'active' | 'archived'>('active');
   const [archivedCredentials, setArchivedCredentials] = useState<NonNullable<ClusterHighlightsResponse['credentials']>>(
     [],
@@ -592,7 +610,12 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     initialSession?: SessionChannel;
   } | null>(null);
   const [taskViewTab, setTaskViewTab] = useState<TaskViewTab>('chat');
+  const [reportDrawerOpen, setReportDrawerOpen] = useState(false);
   const activeTaskKey = activeTask ? `${activeTask.nodeId}:${activeTask.taskId}` : '';
+
+  useEffect(() => {
+    setReportDrawerOpen(false);
+  }, [activeTaskKey]);
 
   // Monotonic request epochs prevent stale async responses from leaking across tasks
   const activeTaskRef = useRef(activeTask);
@@ -731,7 +754,6 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
   }, []);
 
   useEffect(() => {
-    void refreshIndex();
     void apiFetch<{ templates: BroadcastTemplateRecord[] }>('/api/sessions/broadcast-templates')
       .then((res) => {
         const list = res.templates || [];
@@ -752,19 +774,27 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
         setStatusHookLogs(res.logs || []);
       })
       .catch(() => {});
-    const timer = window.setInterval(() => {
-      setNow(Date.now());
-      if (!document.hidden) void refreshIndex();
-    }, 15000);
     return () => {
-      window.clearInterval(timer);
       if (delayedCollectTimerRef.current !== null) {
         window.clearTimeout(delayedCollectTimerRef.current);
         delayedCollectTimerRef.current = null;
       }
       indexReq.current++;
     };
-  }, [refreshIndex]);
+  }, []);
+
+  useEffect(() => {
+    if (!isActive) return;
+    setNow(Date.now());
+    void refreshIndex();
+    const timer = window.setInterval(() => {
+      setNow(Date.now());
+      if (!document.hidden) void refreshIndex();
+    }, 15000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [isActive, refreshIndex]);
 
   const loadHubData = useCallback(async () => {
     const reqId = ++hubReqRef.current;
@@ -1329,7 +1359,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
   }, [activeTask, taskViewTab, loadLlmRecords, loadTaskIntel]);
 
   useEffect(() => {
-    if (!historyView || loadedView !== historyView || !liveStreamEnabled || histSource !== 'live') return;
+    if (!isActive || !historyView || loadedView !== historyView || !liveStreamEnabled || histSource !== 'live') return;
     let closed = false;
     const { nodeId, taskId } = historyView.task;
     const close = openNodeSessionStream(nodeId, taskId, snapshotCursor, (incoming) => {
@@ -1349,11 +1379,11 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
       closed = true;
       close();
     };
-  }, [historyView, loadedView, liveStreamEnabled, histSource, snapshotCursor, activeSession, currentMainSeg]);
+  }, [isActive, historyView, loadedView, liveStreamEnabled, histSource, snapshotCursor, activeSession, currentMainSeg]);
 
   // Keep chatRunning synced with live ARTEX chat/status while a main-agent turn is active
   useEffect(() => {
-    if (!chatRunning || !activeTask) return;
+    if (!isActive || !chatRunning || !activeTask) return;
     let cancelled = false;
     const { nodeId, taskId } = activeTask;
     const timer = window.setInterval(async () => {
@@ -1374,7 +1404,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [chatRunning, activeTask]);
+  }, [isActive, chatRunning, activeTask]);
 
   const toggleToolDetail = async (act: AgentActivityItem) => {
     const cur = expandedTools[act.seq];
@@ -1916,7 +1946,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
       setCredProviderFilter('all');
     }
     try {
-      window.localStorage.setItem('artex_cred_only_core_v2', next ? '1' : '0');
+      window.localStorage.setItem('artex_cred_only_core_v3', next ? '1' : '0');
     } catch {
       // ignore storage access issues
     }
@@ -2066,7 +2096,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
   const loadArchivedCredentialsRef = useRef<() => Promise<void>>(async () => {});
 
   useEffect(() => {
-    if (!aiClassifyStatus?.running) return;
+    if (!isActive || !aiClassifyStatus?.running) return;
     const t = window.setInterval(async () => {
       try {
         const qs = nodeFilter ? `?node_id=${encodeURIComponent(nodeFilter)}` : '';
@@ -2082,7 +2112,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
       }
     }, 2200);
     return () => window.clearInterval(t);
-  }, [aiClassifyStatus?.running, loadHubData, nodeFilter]);
+  }, [isActive, aiClassifyStatus?.running, loadHubData, nodeFilter]);
 
   const handleRunAiClassify = async (opts?: {
     force?: boolean;
@@ -2229,6 +2259,18 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     }
   };
 
+  const isGoogleLowTierCandidate = (
+    c: NonNullable<ClusterHighlightsResponse['credentials']>[number],
+  ): boolean => {
+    const sec = c.secret || '';
+    return (
+      c.kind === 'gemini_key' ||
+      c.kind === 'vertex_api_key' ||
+      sec.startsWith('AIza') ||
+      sec.startsWith('AQ.Ab8')
+    );
+  };
+
   const handleProbeCredentialsSubset = async (
     items: NonNullable<ClusterHighlightsResponse['credentials']>[number][],
     label: string,
@@ -2284,6 +2326,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
       }
       const tierLabels: Record<string, string> = {
         paid: '付费可用',
+        low_tier: '仅低阶可用',
         free: '免费/受限',
         invalid: '已失效',
         mock: '测试桩假Key',
@@ -2298,23 +2341,41 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
           const r = res.results[0];
           const tierLabel = tierLabels[r.tier] || r.tier;
           const archivedReviveNote =
-            credVaultMode === 'archived' && r.tier === 'paid' ? '，可移回活跃池使用' : '';
+            credVaultMode === 'archived' && r.tier === 'paid'
+              ? '，可移回活跃池使用'
+              : opts?.deepAudit && credVaultMode !== 'archived' && credTierFilter === 'low_tier' && r.tier === 'paid'
+                ? '，已复活回付费可用'
+                : '';
           notify(
             'success',
             `${opts?.deepAudit ? '深度体检完成' : '单条验活完成'}：${tierLabel}${r.summary ? `（${r.summary}）` : ''}${archivedReviveNote}${autoArchivedNote}`,
           );
         } else {
           const counts = res.tier_counts || {};
-          const parts = (['paid', 'free', 'invalid', 'unverified', 'mock'] as const)
+          const parts = (['paid', 'low_tier', 'free', 'invalid', 'unverified', 'mock'] as const)
             .filter((k) => Number(counts[k] || 0) > 0)
             .map((k) => `${counts[k]} ${tierLabels[k]}`);
+          const revivedFromLow =
+            opts?.deepAudit && credVaultMode !== 'archived' && credTierFilter === 'low_tier'
+              ? Number(counts.paid || 0)
+              : 0;
+          const verified38Or4h =
+            opts?.deepAudit && credVaultMode !== 'archived'
+              ? (res.results || []).filter(
+                  (r) => r.tier === 'low_tier' && /可跑(?:3\.8-flash|4H)/.test(r.summary || ''),
+                ).length
+              : 0;
           const revivedNote =
             credVaultMode === 'archived' && (res.revived_paid_count ?? 0) > 0
               ? `，发现 ${res.revived_paid_count} 条付费可用可复活`
-              : '';
+              : revivedFromLow > 0
+                ? `，已复活 ${revivedFromLow} 条回付费可用`
+                : '';
+          const verified38Note =
+            verified38Or4h > 0 ? `（其中 ${verified38Or4h} 条实测可跑 3.8-flash/4H）` : '';
           notify(
             'success',
-            `${label}验活完成（${res.processed ?? items.length} 条）：${parts.join(' · ') || '已完成'}${revivedNote}${autoArchivedNote}`,
+            `${label}验活完成（${res.processed ?? items.length} 条）：${parts.join(' · ') || '已完成'}${verified38Note}${revivedNote}${autoArchivedNote}`,
           );
         }
         await Promise.all([loadHubData(), loadArchivedCredentialsRef.current()]);
@@ -2378,9 +2439,9 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
   );
 
   const getEffectiveCredTier = useCallback(
-    (c: NonNullable<ClusterHighlightsResponse['credentials']>[number]): 'paid' | 'free' | 'invalid' | 'unverified' => {
+    (c: NonNullable<ClusterHighlightsResponse['credentials']>[number]): 'paid' | 'low_tier' | 'free' | 'invalid' | 'unverified' => {
       const t = c.ai_tag?.tier;
-      if (t === 'paid' || t === 'free' || t === 'invalid') return t;
+      if (t === 'paid' || t === 'low_tier' || t === 'free' || t === 'invalid') return t;
       return 'unverified';
     },
     [],
@@ -2584,7 +2645,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
   // Tier counts are ALWAYS scoped to the full current vault + node + search + read filter (NEVER narrowed by provider)
   // so Row 2 totals are rock-solid and Row 3 (Providers) sums up cleanly to the selected Row 2 pill.
   const credTierCounts = useMemo(() => {
-    const counts = { all: 0, paid: 0, free: 0, unverified: 0, invalid: 0 };
+    const counts = { all: 0, paid: 0, low_tier: 0, free: 0, unverified: 0, invalid: 0 };
     for (const c of hygieneScopedBeforeTier) {
       if (effectiveCredReadFilter === 'unread' && c.is_harvested) continue;
       if (effectiveCredReadFilter === 'read' && !c.is_harvested) continue;
@@ -2636,13 +2697,10 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     return counts;
   }, [baseCredentials]);
 
-  const providerScopedCredentials = useMemo(
-    () =>
-      credProviderFilter === 'all'
-        ? baseCredentials
-        : baseCredentials.filter((c) => inferProviderKey(c) === credProviderFilter),
-    [baseCredentials, credProviderFilter],
-  );
+  const providerScopedCredentials = useMemo(() => {
+    if (credProviderFilter === 'all') return baseCredentials;
+    return baseCredentials.filter((c) => inferProviderKey(c) === credProviderFilter);
+  }, [baseCredentials, credProviderFilter]);
 
   const visibleCredentials = useMemo(() => {
     if (azureDomainFilter === 'all') return providerScopedCredentials;
@@ -2708,7 +2766,17 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
           : maskSecretValue(c.secret);
       }
     }
-    const val = forcePlain || revealSecrets ? c.secret : maskSecretValue(c.secret);
+    const prefixed = extractPrefixedCredentialParts(c.secret);
+    const providerKey = inferProviderKey(c);
+    const isPureOfficialKeyGroup = PURE_SINGLE_KEY_GROUPS.has(providerKey);
+    const displaySecret =
+      (prefixed.prefix === 'token' || prefixed.prefix === 'relay') && isPureOfficialKeyGroup
+        ? prefixed.rawKey
+        : c.secret;
+    const val = forcePlain || revealSecrets ? displaySecret : maskSecretValue(displaySecret);
+    if (isPureOfficialKeyGroup) {
+      return val;
+    }
     if (c.domain || c.username) {
       return `${c.domain ? `${c.domain} ` : ''}${c.username ? `${c.username}:` : ''}${val}`.trim();
     }
@@ -2722,7 +2790,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
         return true;
       }
     } catch {
-      // Fallback below for plain HTTP origins (e.g. http://198.51.100.10:9090)
+      // Fallback below for plain HTTP origins (e.g. http://203.0.113.47:9090)
     }
     const sel = window.getSelection();
     const savedRanges: Range[] = [];
@@ -3061,20 +3129,71 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
         active: number;
         disabled: number;
         deleted: number;
+        cleaned_exhausted?: number;
+        invalidated?: number;
+        archived?: number;
         status: CredentialRotationPoolStatus;
       }>('/api/sessions/credentials/rotation-pool/sync', {
         method: 'POST',
       });
       setRotationPoolStatus(res.status);
+      const extra =
+        (res.cleaned_exhausted || 0) > 0
+          ? ` · 已清耗尽死渠道 ${res.cleaned_exhausted}（标失效 ${res.invalidated || 0}）`
+          : '';
       notify(
         'success',
-        `轮转池状态已同步：活跃 ${res.active} · 禁用/熔断 ${res.disabled} · 已删 ${res.deleted}`,
+        `轮转池状态已同步：活跃 ${res.active} · 禁用 ${res.disabled} · 已删 ${res.deleted}${extra}`,
       );
       await Promise.all([loadHubData(), onRefresh()]);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : String(err));
     } finally {
       setSyncingRotationPool(false);
+    }
+  };
+
+  const handleUpdateAutoPoolConfig = async (
+    patch: Partial<NonNullable<CredentialRotationPoolStatus['auto_pool_config']>>,
+  ) => {
+    setSavingAutoPoolCfg(true);
+    try {
+      const next = await apiFetch<CredentialRotationPoolStatus>('/api/sessions/credentials/rotation-pool/auto-config', {
+        method: 'PUT',
+        body: JSON.stringify(patch),
+      });
+      setRotationPoolStatus(next);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingAutoPoolCfg(false);
+    }
+  };
+
+  const handleTriggerAutoEnlist = async () => {
+    setEnlistingAutoPool(true);
+    try {
+      const res = await apiFetch<{
+        added: unknown[];
+        skipped: Array<{ cred_key_hash: string; reason: string }>;
+        failed: Array<{ cred_key_hash: string; error: string }>;
+        cleaned_exhausted?: number;
+        invalidated?: number;
+        status: CredentialRotationPoolStatus;
+      }>('/api/sessions/credentials/rotation-pool/auto-enlist', {
+        method: 'POST',
+        body: JSON.stringify({ max_per_run: 30, ignore_enabled: true }),
+      });
+      setRotationPoolStatus(res.status);
+      notify(
+        'success',
+        `官方 DeepSeek 扫池完成：新增 ${res.added.length} · 跳过 ${res.skipped.length} · 失败 ${res.failed.length}${(res.cleaned_exhausted || 0) > 0 ? ` · 清死渠道 ${res.cleaned_exhausted}` : ''}`,
+      );
+      await Promise.all([loadHubData(), onRefresh()]);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setEnlistingAutoPool(false);
     }
   };
 
@@ -3501,6 +3620,48 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     }
   };
 
+  const handleDrainClose = async () => {
+    if (!activeTask || drainClosing) return;
+    const { nodeId, taskId } = activeTask;
+    setDrainClosing(true);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        mode: 'native_drain' | 'legacy_api_drain';
+        status: string;
+        draining: boolean;
+        completed: boolean;
+        cancelled_intents: number;
+        deleted_open_goals: number;
+        active_intents_remaining: number;
+        timeout_minutes: number;
+        message?: string;
+      }>(`/api/nodes/${encodeURIComponent(nodeId)}/tasks/${encodeURIComponent(taskId)}/drain-close`, {
+        method: 'POST',
+        body: JSON.stringify({ timeout_minutes: drainTimeoutMin }),
+      });
+      const taskLabel = `${activeNodeName} · ${activeIndex?.task_name || taskId}`;
+      if (res.completed) {
+        notify(
+          'success',
+          `${taskLabel} 当前无在跑意图，已直接完成结单（作废排队 ${res.cancelled_intents} 条 · 移除目标 ${res.deleted_open_goals} 条）`,
+        );
+      } else {
+        const timeoutTip = res.timeout_minutes > 0 ? `，兜底超时 ${res.timeout_minutes} 分钟` : '，不设超时直至自然结束';
+        notify(
+          'success',
+          `${taskLabel} 已进入「收尾排水模式」：作废排队 ${res.cancelled_intents} 条，等待剩余 ${res.active_intents_remaining} 条在跑意图跑完即自动转「已完成」${timeoutTip}`,
+        );
+      }
+      setConfirmDrainClose(false);
+      void Promise.all([refreshIndex(), onRefresh()]);
+    } catch (error) {
+      notify('error', error instanceof Error ? error.message : String(error));
+    } finally {
+      setDrainClosing(false);
+    }
+  };
+
   const machineSlots = useMemo(() => {
     const activeByNode = new Map<string, TaskSummary[]>();
     const allByNode = new Map<string, TaskSummary[]>();
@@ -3878,6 +4039,17 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
               className={`px-3 py-1.5 inline-flex items-center gap-1.5 ${BTN_SECONDARY}`}
             >
               <Megaphone className="w-3.5 h-3.5" /> 群发
+            </button>
+          )}
+
+          {tab === 'credentials' && onOpenProbeModels && (
+            <button
+              type="button"
+              onClick={onOpenProbeModels}
+              className={`h-8 min-w-[88px] px-2.5 inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 ${BTN_SECONDARY}`}
+              title="前往设置各平台验活模型"
+            >
+              <Cpu className="w-3.5 h-3.5" /> 验活模型
             </button>
           )}
 
@@ -4696,6 +4868,15 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
 
                     <button
                       type="button"
+                      onClick={() => setReportDrawerOpen(true)}
+                      className={`h-8 min-w-[72px] px-2.5 inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 ${BTN_SECONDARY}`}
+                      title="查看当前任务报告"
+                    >
+                      <FileSpreadsheet className="w-3.5 h-3.5" /> 报告
+                    </button>
+
+                    <button
+                      type="button"
                       onClick={() => jumpNativeTaskPanel(activeTask.nodeId, activeTask.taskId)}
                       className={`px-2.5 py-1.5 inline-flex items-center gap-1.5 whitespace-nowrap ${BTN_SECONDARY}`}
                     >
@@ -4747,9 +4928,20 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                         )}
                         {activeIndex && ['running', 'paused', 'queued', 'pending'].includes(activeIndex.task_status) && (
                           <>
+                            {activeIndex.task_status === 'running' && (
+                              <button
+                                type="button"
+                                disabled={Boolean(pendingAction) || forceCompleting || drainClosing}
+                                onClick={() => setConfirmDrainClose(true)}
+                                className="block w-full text-left px-3 py-2 rounded-lg hover:bg-subtle text-sky-600 dark:text-sky-400 disabled:opacity-40"
+                                title="作废排队中的低价值意图并禁止 Planner 新派任务，放行当前在跑 Worker 跑完后自动落为已完成"
+                              >
+                                {drainClosing ? '启动收尾中…' : '跑完当前即结单'}
+                              </button>
+                            )}
                             <button
                               type="button"
-                              disabled={Boolean(pendingAction) || forceCompleting}
+                              disabled={Boolean(pendingAction) || forceCompleting || drainClosing}
                               onClick={() => setConfirmForceComplete(true)}
                               className="block w-full text-left px-3 py-2 rounded-lg hover:bg-subtle text-amber-600 dark:text-amber-400 disabled:opacity-40"
                             >
@@ -6195,13 +6387,16 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                   >
                     <Sliders className="w-3.5 h-3.5" />
                     <span>筛选</span>
-                    {(!onlySupplyProviders || !hideNonAiMisc || !hideMockCredentials || !hideInvalidCredentials || hideOpenAiBonusRisk || credSelectMode) && (
+                    {(onlySupplyProviders || !hideNonAiMisc || !hideMockCredentials || !hideInvalidCredentials || hideOpenAiBonusRisk || credSelectMode) && (
                       <span className="w-1.5 h-1.5 rounded-full bg-brand" />
                     )}
                   </summary>
                   <div className="absolute z-30 right-0 mt-1.5 w-60 rounded-xl border border-line bg-surface shadow-xl p-2 text-xs text-ink space-y-1">
-                    <label className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg hover:bg-subtle cursor-pointer select-none">
-                      <span>仅看核心厂商</span>
+                    <label
+                      className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg hover:bg-subtle cursor-pointer select-none"
+                      title="仅显示 AWS / Anthropic / OpenAI / Azure / Gemini / Vertex / OpenRouter 共 8 个供货主力厂商，临时隐藏 DeepSeek / Zhipu / Moonshot / 其他官方 AI 与可用中转"
+                    >
+                      <span>仅看供货 8 厂</span>
                       <div className="flex items-center gap-1.5">
                         {hiddenNonSupplyCount > 0 && (
                           <span className="text-[10px] font-mono text-ink-muted">{hiddenNonSupplyCount}</span>
@@ -6215,9 +6410,9 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                     </label>
                     <label
                       className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg hover:bg-subtle cursor-pointer select-none"
-                      title="隔离 platform_token / 后台账号等非 LLM API 杂项，不参与 AI 验活与待核验计数"
+                      title="折叠非 LLM 站点账号/平台令牌、免费或未验明上游的免密网关、以及无配对 URL 的孤儿 sk-；保留全部官方 AI、有 URL 中转及已实测付费网关"
                     >
-                      <span>隐藏非 AI 杂项</span>
+                      <span>隐藏杂项与弱网关</span>
                       <div className="flex items-center gap-1.5">
                         {hiddenNonAiMiscCount > 0 && (
                           <span className="text-[10px] font-mono text-ink-muted">{hiddenNonAiMiscCount}</span>
@@ -6463,6 +6658,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                   [
                     { id: 'all', label: '全部分级', cnt: credTierCounts.all, dot: '' },
                     { id: 'paid', label: '付费可用', cnt: credTierCounts.paid, dot: 'bg-emerald-500' },
+                    { id: 'low_tier', label: '仅低阶可用', cnt: credTierCounts.low_tier, dot: 'bg-cyan-500' },
                     { id: 'free', label: '免费受限', cnt: credTierCounts.free, dot: 'bg-amber-500' },
                     { id: 'unverified', label: '待核验', cnt: credTierCounts.unverified, dot: 'bg-zinc-400' },
                     { id: 'invalid', label: '已失效', cnt: credTierCounts.invalid, dot: 'bg-rose-500' },
@@ -6502,10 +6698,10 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                         ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/40'
                         : 'bg-subtle/70 border-line/70 text-ink-muted hover:text-ink'
                     }`}
-                    title="非 LLM 平台 Token / 后台账号等已隔离出核心 AI 凭据计数，点此展开查看或一键彻底清理"
+                    title="非 LLM 站点账号/平台令牌、免费/未验明上游的免密网关、以及无 URL 孤儿 sk- 已折叠隔离，点此展开查看或一键清理"
                   >
                     {nonAiMiscDrawerOpen ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
-                    <span>非 AI 杂项</span>
+                    <span>杂项与弱网关</span>
                     <span className="font-mono text-[10.5px] opacity-85">{nonAiMiscItems.length}</span>
                   </button>
                 )}
@@ -6563,9 +6759,10 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
               </button>
               {PROVIDER_ORDER.map((p) => {
                 const isCore = CORE_SUPPLY_GROUP_SET.has(p as SupplyProviderKey);
+                const alwaysVisible = ALWAYS_VISIBLE_PROVIDER_TAB_SET.has(p as SupplyProviderKey);
                 if (onlySupplyProviders && !isCore && credProviderFilter !== p) return null;
                 const cnt = providerCounts[p] || 0;
-                if (cnt === 0 && !isCore && credProviderFilter !== p) return null;
+                if (cnt === 0 && !alwaysVisible && credProviderFilter !== p) return null;
                 const active = credProviderFilter === p;
                 const meta = SUPPLY_PROVIDER_META[p as SupplyProviderKey];
                 return (
@@ -6594,13 +6791,13 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="space-y-0.5">
                   <div className="font-medium text-ink flex items-center gap-2">
-                    <span>非 AI 杂项折叠区 ({nonAiMiscItems.length})</span>
+                    <span>杂项与弱网关折叠区 ({nonAiMiscItems.length})</span>
                     <span className="px-1.5 py-0.5 rounded bg-subtle border border-line text-[10px] text-ink-muted font-normal">
-                      已隔离出 AI 待核验计数
+                      已隔离出主凭据池
                     </span>
                   </div>
                   <div className="text-[11px] text-ink-muted">
-                    包含 platform_token / 后台账号 / task_credentials 等非 LLM 接口凭据（彻底清理仅保留去重哈希，不占历史归档区）
+                    包含非 LLM 站点账号/平台令牌、免费或未验明上游模型的免密网关、以及无配对 URL 的孤儿 sk-（彻底清理仅保留去重哈希，不占历史归档区）
                   </div>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
@@ -6608,12 +6805,12 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                     type="button"
                     disabled={dismissingCredentials}
                     onClick={() =>
-                      void handleDismissCredentials(nonAiMiscItems, '非 AI 杂项凭据', { purgeOnly: true })
+                      void handleDismissCredentials(nonAiMiscItems, '杂项与弱网关凭据', { purgeOnly: true })
                     }
                     className="px-2.5 py-1 rounded-lg border border-rose-500/35 bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-400 text-[11px] font-medium inline-flex items-center gap-1.5 disabled:opacity-40"
                   >
                     <Trash2 className="w-3 h-3" />
-                    <span>一键彻底清理杂项 ({nonAiMiscItems.length})</span>
+                    <span>一键彻底清理 ({nonAiMiscItems.length})</span>
                   </button>
                   <button
                     type="button"
@@ -6839,6 +7036,38 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                       </button>
                     )}
 
+                    {credTierFilter === 'low_tier' && (() => {
+                      const lowTierGoogleItems = visibleCredentials.filter(
+                        (c) => getEffectiveCredTier(c) === 'low_tier' && isGoogleLowTierCandidate(c),
+                      );
+                      if (lowTierGoogleItems.length === 0) return null;
+                      const busyDeep = probingGroupKey === '__low_tier_google_deep__';
+                      return (
+                        <button
+                          type="button"
+                          disabled={busyDeep}
+                          onClick={() =>
+                            void handleProbeCredentialsSubset(
+                              lowTierGoogleItems,
+                              '低阶 Google 深测 3.8/4H/4N',
+                              { groupKey: '__low_tier_google_deep__', deepAudit: true },
+                            )
+                          }
+                          title="强制深测当前可见低阶 Google 凭据：复查 gemini-4-neon 能否复活回付费，并实测区分可跑 3.8-flash / 4-hydrogen"
+                          className="px-2.5 py-1 text-[11px] font-medium rounded-lg border border-violet-500/40 bg-violet-500/15 hover:bg-violet-500/25 text-violet-700 dark:text-violet-300 inline-flex items-center gap-1 disabled:opacity-50"
+                        >
+                          {busyDeep ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <Sparkles className="w-3 h-3" />
+                          )}
+                          <span>
+                            {busyDeep ? '深测中…' : `一键深测 3.8/4H/4N (${lowTierGoogleItems.length})`}
+                          </span>
+                        </button>
+                      );
+                    })()}
+
                     <button
                       type="button"
                       disabled={visibleCredentials.length === 0}
@@ -6882,12 +7111,19 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                     : items;
                   const unreadInGroup = visibleItems.filter((c) => !c.is_harvested).length;
                   const paidItems = visibleItems.filter((c) => getEffectiveCredTier(c) === 'paid');
+                  const lowTierInGroup = visibleItems.filter((c) => getEffectiveCredTier(c) === 'low_tier');
+                  const verified38PlusInGroup = visibleItems.filter((c) =>
+                    /可跑(?:3\.8-flash|4H)/.test(c.ai_tag?.summary || ''),
+                  );
+                  const keylessGatewayCount =
+                    group === 'sk'
+                      ? visibleItems.filter((c) => c.kind === 'llm_gateway' || /^gateway\|/i.test(c.secret)).length
+                      : 0;
                   const awsStats =
                     group === 'aws'
                       ? {
                           absk: items.filter((c) => parseAwsCredential(c).subtype === 'absk'),
-                          akiaCount: items.filter((c) => parseAwsCredential(c).subtype === 'akia').length,
-                          asiaCount: items.filter((c) => parseAwsCredential(c).subtype === 'asia').length,
+                          akia: items.filter((c) => parseAwsCredential(c).subtype === 'akia'),
                         }
                       : null;
                   const vertexStats =
@@ -6952,9 +7188,10 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                           >
                             ({visibleItems.length} 条{isAzureGroup && azureDomainFilter !== 'all' ? ` / 共 ${items.length}` : ''} · 未读 {unreadInGroup}
                             {group === 'aws' && awsStats
-                              ? ` · ABSK ${awsStats.absk.length} / AKIA ${awsStats.akiaCount}${awsStats.asiaCount > 0 ? ` / 临时ASIA ${awsStats.asiaCount}` : ''}`
+                              ? ` · ABSK ${awsStats.absk.length}${awsStats.akia.length > 0 ? ` · AKIA+SK ${awsStats.akia.length}` : ''}`
                               : ''}
                             {group === 'azure_oai' && legacyAzureCount > 0 ? ` · 旧openai域名 ${legacyAzureCount}` : ''}
+                            {group === 'sk' && keylessGatewayCount > 0 ? ` · 免密网关 ${keylessGatewayCount}` : ''}
                             {isGroupCollapsed ? ' · 已折叠' : ''})
                           </span>
                           {isAzureGroup && (legacyAzureCount > 0 || compliantAzureItems.length > 0) && (
@@ -7032,20 +7269,40 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                                   </button>
                                 </>
                               ) : (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    void copyCredentialsBatch(
-                                      items,
-                                      `${meta.label} (${items.length} 条)`,
-                                      { mode: credCopyMode, strictSupply: credCopyMode === 'supply' },
-                                    )
-                                  }
-                                  className="px-2 py-0.5 rounded border border-emerald-500/40 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-700 dark:text-emerald-300 font-medium inline-flex items-center gap-1"
-                                >
-                                  <Copy className="w-2.5 h-2.5" />{' '}
-                                  {credCopyMode === 'supply' ? `复制纯 Key (${items.length})` : `复制本组 (${items.length})`}
-                                </button>
+                                <>
+                                  {group === 'gemini' &&
+                                    credTierFilter === 'low_tier' &&
+                                    verified38PlusInGroup.length > 0 && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          void copyCredentialsBatch(
+                                            verified38PlusInGroup,
+                                            `Google AI Studio 可跑 3.8/4H 纯 Key (${verified38PlusInGroup.length} 条)`,
+                                            { mode: 'supply', strictSupply: true },
+                                          )
+                                        }
+                                        title="仅复制本组已深测可跑 gemini-3.8-flash / gemini-4-hydrogen 的纯 Key（一行一个）"
+                                        className="px-2 py-0.5 rounded border border-cyan-500/40 bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-700 dark:text-cyan-300 font-medium inline-flex items-center gap-1"
+                                      >
+                                        <Copy className="w-2.5 h-2.5" /> 复制可跑 3.8/4H ({verified38PlusInGroup.length})
+                                      </button>
+                                    )}
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void copyCredentialsBatch(
+                                        items,
+                                        `${meta.label} (${items.length} 条)`,
+                                        { mode: credCopyMode, strictSupply: credCopyMode === 'supply' },
+                                      )
+                                    }
+                                    className="px-2 py-0.5 rounded border border-emerald-500/40 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-700 dark:text-emerald-300 font-medium inline-flex items-center gap-1"
+                                  >
+                                    <Copy className="w-2.5 h-2.5" />{' '}
+                                    {credCopyMode === 'supply' ? `复制纯 Key (${items.length})` : `复制本组 (${items.length})`}
+                                  </button>
+                                </>
                               )}
                             </>
                           ) : group === 'azure_oai' || group === 'azure_claude' ? (
@@ -7104,6 +7361,22 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                                   className="px-2 py-0.5 rounded border border-emerald-500/40 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-700 dark:text-emerald-300 font-medium inline-flex items-center gap-1"
                                 >
                                   <Copy className="w-2.5 h-2.5" /> 复制纯 ABSK ({awsStats.absk.length})
+                                </button>
+                              )}
+                              {awsStats.akia.length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void copyCredentialsBatch(
+                                      awsStats.akia,
+                                      `${meta.label} AKIA+SK (${awsStats.akia.length} 条)`,
+                                      { mode: 'supply', strictSupply: false },
+                                    )
+                                  }
+                                  title="复制本组实测可调 Bedrock 的 AKIA|SecretKey|Region 列表（单条也可用行内 复制 AK / 复制 SK 分栏贴入表单）"
+                                  className="px-2 py-0.5 rounded border border-sky-500/40 bg-sky-500/15 hover:bg-sky-500/25 text-sky-700 dark:text-sky-300 font-medium inline-flex items-center gap-1"
+                                >
+                                  <Copy className="w-2.5 h-2.5" /> 复制 AKIA+SK ({awsStats.akia.length})
                                 </button>
                               )}
                               {credCopyMode === 'audit' && (
@@ -7200,6 +7473,36 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                               {probingGroupKey === group ? '验活中…' : `验活本组 (${visibleItems.length})`}
                             </span>
                           </button>
+                          {group === 'gemini' && lowTierInGroup.length > 0 && (
+                            <button
+                              type="button"
+                              disabled={
+                                probingGroupKey === group ||
+                                probingGroupKey === `${group}:deep` ||
+                                probingGroupKey === '__low_tier_google_deep__'
+                              }
+                              onClick={() =>
+                                void handleProbeCredentialsSubset(
+                                  lowTierInGroup,
+                                  'Google AI Studio 低阶深测 3.8/4H/4N',
+                                  { groupKey: `${group}:deep`, deepAudit: true },
+                                )
+                              }
+                              title="强制深测本组低阶 Key：复查 gemini-4-neon 能否复活回付费，并实测区分可跑 3.8-flash / 4-hydrogen"
+                              className="px-2 py-0.5 rounded border border-violet-500/40 bg-violet-500/10 hover:bg-violet-500/20 text-violet-700 dark:text-violet-300 font-medium inline-flex items-center gap-1 disabled:opacity-40"
+                            >
+                              {probingGroupKey === `${group}:deep` ? (
+                                <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                              ) : (
+                                <Sparkles className="w-2.5 h-2.5" />
+                              )}
+                              <span>
+                                {probingGroupKey === `${group}:deep`
+                                  ? '深测中…'
+                                  : `深测 3.8/4H/4N (${lowTierInGroup.length})`}
+                              </span>
+                            </button>
+                          )}
                           {credVaultMode === 'active' && unreadInGroup > 0 && (
                             <button
                               type="button"
@@ -7335,6 +7638,34 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                                       level: 'big_candidate' as const,
                                       badge: '含 4-neon',
                                       hint: '模型列表含 gemini-4-neon，建议深度验活确认',
+                                    };
+                                  }
+                                  if (/可跑3\.8-flash\+4H/.test(s)) {
+                                    return {
+                                      level: 'low_38' as const,
+                                      badge: '可跑 3.8+4H',
+                                      hint: '无 4-neon，但实测支持 gemini-3.8-flash 与 gemini-4-hydrogen',
+                                    };
+                                  }
+                                  if (/可跑3\.8-flash/.test(s)) {
+                                    return {
+                                      level: 'low_38' as const,
+                                      badge: '可跑 3.8-flash',
+                                      hint: '无 4-neon，但实测支持 gemini-3.8-flash',
+                                    };
+                                  }
+                                  if (/可跑4H/.test(s)) {
+                                    return {
+                                      level: 'low_38' as const,
+                                      badge: '可跑 4H',
+                                      hint: '无 4-neon，但实测支持 gemini-4-hydrogen',
+                                    };
+                                  }
+                                  if (/无4-neon\/3\.8-flash\/4H/.test(s)) {
+                                    return {
+                                      level: 'small' as const,
+                                      badge: '仅 3.5-lite',
+                                      hint: '无 4-neon/3.8-flash/4H，仅低阶保活模型可用',
                                     };
                                   }
                                   if (/小额|无4-neon/i.test(s)) {
@@ -7519,6 +7850,14 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                                 {c.rotation_entry.status !== 'active' ? ` (${c.rotation_entry.status})` : ''}
                               </span>
                             )}
+                            {group === 'sk' && (c.kind === 'llm_gateway' || /^gateway\|/i.test(c.secret)) && (
+                              <span
+                                className="px-1.5 py-0.5 rounded bg-teal-500/15 border border-teal-500/35 text-[10px] font-medium text-teal-700 dark:text-teal-300"
+                                title="已实测可用的免密网关（归入中转/网关区，含已验明付费或低阶模型）"
+                              >
+                                免密网关
+                              </span>
+                            )}
                             {c.ai_tag && (
                               <>
                                 <span
@@ -7527,11 +7866,13 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                                       ? 'bg-indigo-500/15 border-indigo-500/30 text-indigo-700 dark:text-indigo-300'
                                       : c.ai_tag.tier === 'paid'
                                         ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
-                                        : c.ai_tag.tier === 'free'
-                                          ? 'bg-amber-500/15 border-amber-500/30 text-amber-700 dark:text-amber-300'
-                                          : c.ai_tag.tier === 'invalid'
-                                            ? 'bg-rose-500/15 border-rose-500/30 text-rose-600 dark:text-rose-300'
-                                            : 'bg-subtle border-line text-ink-muted'
+                                        : c.ai_tag.tier === 'low_tier'
+                                          ? 'bg-cyan-500/15 border-cyan-500/30 text-cyan-700 dark:text-cyan-300'
+                                          : c.ai_tag.tier === 'free'
+                                            ? 'bg-amber-500/15 border-amber-500/30 text-amber-700 dark:text-amber-300'
+                                            : c.ai_tag.tier === 'invalid'
+                                              ? 'bg-rose-500/15 border-rose-500/30 text-rose-600 dark:text-rose-300'
+                                              : 'bg-subtle border-line text-ink-muted'
                                   }`}
                                   title={
                                     [
@@ -7558,14 +7899,20 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                                     ? '免探直通'
                                     : c.ai_tag.tier === 'paid'
                                       ? '付费'
-                                      : c.ai_tag.tier === 'free'
-                                        ? '免费受限'
-                                        : c.ai_tag.tier === 'invalid'
-                                          ? '已失效'
-                                          : c.ai_tag.tier === 'mock'
-                                            ? '假 Key'
-                                            : '待核验'}
-                                  {c.ai_tag.sub_provider && (group === 'sk' || group === 'other')
+                                      : c.ai_tag.tier === 'low_tier'
+                                        ? '仅低阶'
+                                        : c.ai_tag.tier === 'free'
+                                          ? '免费受限'
+                                          : c.ai_tag.tier === 'invalid'
+                                            ? '已失效'
+                                            : c.ai_tag.tier === 'mock'
+                                              ? '假 Key'
+                                              : '待核验'}
+                                  {c.ai_tag.sub_provider &&
+                                  (group === 'sk' ||
+                                    group === 'other_ai' ||
+                                    group === 'other' ||
+                                    c.ai_tag.sub_provider !== (SUPPLY_PROVIDER_META[group]?.label || ''))
                                     ? ` · ${c.ai_tag.sub_provider}`
                                     : ''}
                                 </span>
@@ -7615,6 +7962,11 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                                 {c.ai_tag.base_url &&
                                   group !== 'azure_oai' &&
                                   group !== 'azure_claude' &&
+                                  group !== 'xai' &&
+                                  group !== 'oai' &&
+                                  group !== 'ant' &&
+                                  group !== 'gemini' &&
+                                  group !== 'or' &&
                                   !c.secret.startsWith(`${c.ai_tag.base_url}|`) &&
                                   !c.secret.startsWith(`gateway|${c.ai_tag.base_url}|`) &&
                                   !c.secret.startsWith(`relay|${c.ai_tag.base_url}|`) && (
@@ -7658,7 +8010,9 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                                       ? 'bg-amber-500/15 border-amber-500/40 text-amber-700 dark:text-amber-300 font-medium'
                                       : googleScaleBadge.level === 'big_candidate'
                                         ? 'bg-violet-500/15 border-violet-500/40 text-violet-700 dark:text-violet-300'
-                                        : 'bg-sky-500/10 border-sky-500/30 text-sky-700 dark:text-sky-300 font-medium'
+                                        : googleScaleBadge.level === 'low_38'
+                                          ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-700 dark:text-cyan-300 font-semibold'
+                                          : 'bg-sky-500/10 border-sky-500/30 text-sky-700 dark:text-sky-300 font-medium'
                                 }`}
                                 title={googleScaleBadge.hint}
                               >
@@ -7820,7 +8174,11 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                                     </button>
                                     <button
                                       type="button"
-                                      onClick={() => void copySingleCredentialField(awsInfo.secretKey, 'Secret Key (SK)')}
+                                      onClick={() =>
+                                        void copySingleCredentialField(awsInfo.secretKey, 'Secret Key (SK)', {
+                                          itemForMarkRead: c,
+                                        })
+                                      }
                                       className="px-1.5 py-0.5 rounded border border-line bg-subtle hover:bg-muted-bg text-[10px] text-ink-secondary hover:text-ink"
                                     >
                                       复制 SK
@@ -7964,6 +8322,22 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                                 className="px-1.5 py-0.5 rounded border border-violet-500/40 bg-violet-500/10 text-violet-700 dark:text-violet-300 hover:bg-violet-500/20 inline-flex items-center gap-0.5 disabled:opacity-50"
                               >
                                 <span>深度体检</span>
+                              </button>
+                            )}
+                            {c.ai_tag?.tier === 'low_tier' && isGoogleLowTierCandidate(c) && (
+                              <button
+                                type="button"
+                                disabled={Boolean(probingCredIds[c.id])}
+                                onClick={() =>
+                                  void handleProbeCredentialsSubset([c], 'Gemini 深度体检', {
+                                    rowId: c.id,
+                                    deepAudit: true,
+                                  })
+                                }
+                                title="显式深度体检：优先复查 gemini-4-neon 能否复活回付费，并实测是否支持 gemini-3.8-flash / gemini-4-hydrogen"
+                                className="px-1.5 py-0.5 rounded border border-violet-500/40 bg-violet-500/10 text-violet-700 dark:text-violet-300 hover:bg-violet-500/20 inline-flex items-center gap-0.5 disabled:opacity-50"
+                              >
+                                <span>深测 3.8/4H</span>
                               </button>
                             )}
                             {c.secret && (
@@ -8424,26 +8798,42 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                                 已读
                               </span>
                             )}
+                            {group === 'sk' && (c.kind === 'llm_gateway' || /^gateway\|/i.test(c.secret)) && (
+                              <span
+                                className="px-1.5 py-0.5 rounded bg-teal-500/15 border border-teal-500/35 text-[10px] font-medium text-teal-700 dark:text-teal-300 shrink-0"
+                                title="已实测可用的免密网关（归入中转/网关区，含已验明付费或低阶模型）"
+                              >
+                                免密网关
+                              </span>
+                            )}
                             {c.ai_tag && (
                               <span
                                 className={`px-1.5 py-0.5 rounded text-[10px] font-medium border shrink-0 ${
                                   c.ai_tag.tier === 'paid'
                                     ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
-                                    : c.ai_tag.tier === 'free'
-                                      ? 'bg-amber-500/15 border-amber-500/30 text-amber-700 dark:text-amber-300'
-                                      : c.ai_tag.tier === 'invalid'
-                                        ? 'bg-rose-500/15 border-rose-500/30 text-rose-600 dark:text-rose-300'
-                                        : 'bg-subtle border-line text-ink-muted'
+                                    : c.ai_tag.tier === 'low_tier'
+                                      ? 'bg-cyan-500/15 border-cyan-500/30 text-cyan-700 dark:text-cyan-300'
+                                      : c.ai_tag.tier === 'free'
+                                        ? 'bg-amber-500/15 border-amber-500/30 text-amber-700 dark:text-amber-300'
+                                        : c.ai_tag.tier === 'invalid'
+                                          ? 'bg-rose-500/15 border-rose-500/30 text-rose-600 dark:text-rose-300'
+                                          : 'bg-subtle border-line text-ink-muted'
                                 }`}
                               >
                                 {c.ai_tag.tier === 'paid'
                                   ? '付费'
-                                  : c.ai_tag.tier === 'free'
-                                    ? '免费受限'
-                                    : c.ai_tag.tier === 'invalid'
-                                      ? '已失效'
-                                      : '待核验'}
-                                {c.ai_tag.sub_provider && (group === 'sk' || group === 'other')
+                                  : c.ai_tag.tier === 'low_tier'
+                                    ? '仅低阶'
+                                    : c.ai_tag.tier === 'free'
+                                      ? '免费受限'
+                                      : c.ai_tag.tier === 'invalid'
+                                        ? '已失效'
+                                        : '待核验'}
+                                {c.ai_tag.sub_provider &&
+                                (group === 'sk' ||
+                                  group === 'other_ai' ||
+                                  group === 'other' ||
+                                  c.ai_tag.sub_provider !== (SUPPLY_PROVIDER_META[group]?.label || ''))
                                   ? ` · ${c.ai_tag.sub_provider}`
                                   : ''}
                               </span>
@@ -8687,6 +9077,62 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
         message={`确认强制结单 ${activeNodeName} 的任务「${activeIndex?.task_name || activeTask?.taskName || activeTask?.taskId}」？将终止未完成意图并转为已完成，自动触发凭据提取。`}
         confirmLabel="确认结单"
       />
+      <Modal
+        open={confirmDrainClose}
+        onClose={() => !drainClosing && setConfirmDrainClose(false)}
+        maxWidth="max-w-md"
+        title="跑完当前即结单（收尾排水模式）"
+        subtitle={`${activeNodeName} · ${activeIndex?.task_name || activeTask?.taskName || activeTask?.taskId}`}
+      >
+        <div className="p-5 space-y-4 text-xs">
+          <p className="text-ink-secondary leading-relaxed">
+            开启后将立即作废队列中尚未开始的 <code className="font-mono">open/paused</code> 意图并禁止 Planner 再派新任务，
+            <strong className="text-ink">不打断当前正在运行的收尾 Worker</strong>；待它们执行完毕（或超过下方兜底时限）后，引擎自动转为「已完成」并触发凭据收获与自动补弹，无需人工回来二次确认。
+          </p>
+          <div className="space-y-1.5">
+            <label className="block font-medium text-ink">兜底收尾超时（防止单个 Worker 无限卡死）</label>
+            <div className="grid grid-cols-4 gap-2">
+              {[
+                { label: '10 分钟', value: 10 },
+                { label: '15 分钟', value: 15 },
+                { label: '30 分钟', value: 30 },
+                { label: '不限时', value: 0 },
+              ].map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => setDrainTimeoutMin(opt.value)}
+                  className={`px-2 py-1.5 rounded-lg border text-center transition ${
+                    drainTimeoutMin === opt.value
+                      ? 'border-sky-500 bg-sky-500/15 text-sky-600 dark:text-sky-300 font-medium'
+                      : 'border-line bg-subtle text-ink-secondary hover:text-ink'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              disabled={drainClosing}
+              onClick={() => setConfirmDrainClose(false)}
+              className={`px-3 py-1.5 ${BTN_SECONDARY}`}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              disabled={drainClosing}
+              onClick={() => void handleDrainClose()}
+              className="px-3.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-medium disabled:opacity-50"
+            >
+              {drainClosing ? '正在启动…' : '启动收尾结单'}
+            </button>
+          </div>
+        </div>
+      </Modal>
       <ConfirmModal
         open={clearLlmRecConfirmOpen}
         onClose={() => setClearLlmRecConfirmOpen(false)}
@@ -9653,6 +10099,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
               'zhipu',
               'moonshot',
               'deepseek',
+              'xai',
             ] as const;
             const draft: Record<string, string> = {};
             for (const k of keys) {
@@ -9835,30 +10282,175 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                 </div>
               </div>
 
-              {rotationPoolStatus && (
-                <div className="rounded-xl border border-line bg-subtle/40 p-3.5 flex flex-wrap items-center justify-between gap-2">
-                  <div className="space-y-1 min-w-0">
-                    <div className="font-medium text-ink">
-                      New API 隔离轮转池 ({rotationPoolStatus.group})
+              {rotationPoolStatus && (() => {
+                const autoCfg = rotationPoolStatus.auto_pool_config ?? {
+                  enabled: true,
+                  target_groups: 'fleet-pool,default',
+                  preferred_model: 'deepseek-flash' as const,
+                  include_ds_relays: false,
+                  include_flagship_relays: false,
+                  min_balance_usd: 2,
+                  min_balance_cny: 15,
+                  high_balance_usd: 200,
+                  high_balance_cny: 1500,
+                  auto_cleanup_exhausted: true,
+                  sync_interval_minutes: 15,
+                };
+                return (
+                  <div className="rounded-xl border border-line bg-subtle/40 p-3.5 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="space-y-1 min-w-0">
+                        <div className="font-medium text-ink">
+                          New API 隔离轮转池 ({rotationPoolStatus.group})
+                        </div>
+                        <div className="text-[11px] text-ink-muted tabular-nums">
+                          OAI {rotationPoolStatus.summary.by_family.oai || 0} · Claude {rotationPoolStatus.summary.by_family.claude || 0} · Gemini {rotationPoolStatus.summary.by_family.gemini || 0}
+                          {typeof rotationPoolStatus.opt_out_count === 'number' && rotationPoolStatus.opt_out_count > 0
+                            ? ` · 已忽略 ${rotationPoolStatus.opt_out_count}`
+                            : ''}
+                          {!rotationPoolStatus.admin_auth_ready ? ' · 需在「模型 → 高级选项」配置管理员 Token' : ''}
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={enlistingAutoPool || !rotationPoolStatus.admin_auth_ready}
+                          onClick={() => void handleTriggerAutoEnlist()}
+                          className={`px-2.5 py-1.5 inline-flex items-center gap-1.5 disabled:opacity-40 ${BTN_SECONDARY}`}
+                        >
+                          <RefreshCw className={`w-3.5 h-3.5 ${enlistingAutoPool ? 'animate-spin' : ''}`} />
+                          立即扫池入列
+                        </button>
+                        {rotationPoolStatus.summary.total > 0 && (
+                          <button
+                            type="button"
+                            disabled={syncingRotationPool || !rotationPoolStatus.admin_auth_ready}
+                            onClick={() => void handleSyncRotationPool()}
+                            className={`px-2.5 py-1.5 inline-flex items-center gap-1.5 disabled:opacity-40 ${BTN_SECONDARY}`}
+                          >
+                            <RefreshCw className={`w-3.5 h-3.5 ${syncingRotationPool ? 'animate-spin' : ''}`} />
+                            同步渠道状态
+                          </button>
+                        )}
+                      </div>
                     </div>
-                    <div className="text-[11px] text-ink-muted tabular-nums">
-                      OAI {rotationPoolStatus.summary.by_family.oai || 0} · Claude {rotationPoolStatus.summary.by_family.claude || 0} · Gemini {rotationPoolStatus.summary.by_family.gemini || 0}
-                      {!rotationPoolStatus.admin_auth_ready ? ' · 需在「模型 → 高级选项」配置管理员 Token' : ''}
+
+                    <div className="pt-2.5 border-t border-line/60 space-y-2.5">
+                      <div className="text-[11px] font-medium text-ink-secondary">
+                        官方 DeepSeek 自动入池与清理（优先级：中小额官方 110 &gt; 大户官方 100；中转站仅支持手动加入）
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                        <label className="flex items-center gap-2 rounded-lg border border-line/80 bg-surface/60 px-2.5 py-1.5 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            className="rounded border-line"
+                            checked={autoCfg.enabled}
+                            disabled={savingAutoPoolCfg}
+                            onChange={(e) => void handleUpdateAutoPoolConfig({ enabled: e.target.checked })}
+                          />
+                          <span className="text-[11px] text-ink">官方 DeepSeek 自动加入轮转池</span>
+                        </label>
+                        <label className="flex items-center gap-2 rounded-lg border border-line/80 bg-surface/60 px-2.5 py-1.5 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            className="rounded border-line"
+                            checked={autoCfg.auto_cleanup_exhausted}
+                            disabled={savingAutoPoolCfg}
+                            onChange={(e) =>
+                              void handleUpdateAutoPoolConfig({ auto_cleanup_exhausted: e.target.checked })
+                            }
+                          />
+                          <span className="text-[11px] text-ink">耗尽熔断后删渠道并标失效</span>
+                        </label>
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+                        <label className="space-y-1">
+                          <span className="block text-ink-muted">入池分组</span>
+                          <select
+                            className={`${SELECT_CLS} w-full py-1 text-[11px]`}
+                            value={autoCfg.target_groups}
+                            disabled={savingAutoPoolCfg}
+                            onChange={(e) => void handleUpdateAutoPoolConfig({ target_groups: e.target.value })}
+                          >
+                            <option value="fleet-pool,default">fleet-pool,default (共享)</option>
+                            <option value="fleet-pool">fleet-pool (仅本集群)</option>
+                          </select>
+                        </label>
+                        <label className="space-y-1">
+                          <span className="block text-ink-muted">默认映射模型</span>
+                          <select
+                            className={`${SELECT_CLS} w-full py-1 text-[11px]`}
+                            value={autoCfg.preferred_model}
+                            disabled={savingAutoPoolCfg}
+                            onChange={(e) =>
+                              void handleUpdateAutoPoolConfig({
+                                preferred_model: e.target.value === 'deepseek-v4-pro' ? 'deepseek-v4-pro' : 'deepseek-flash',
+                              })
+                            }
+                          >
+                            <option value="deepseek-flash">deepseek-flash (省余额)</option>
+                            <option value="deepseek-v4-pro">deepseek-v4-pro</option>
+                          </select>
+                        </label>
+                        <label className="space-y-1">
+                          <span className="block text-ink-muted">最低余额 ($ / ¥)</span>
+                          <div className="flex items-center gap-1">
+                            <input
+                              type="number"
+                              min={0}
+                              step="0.5"
+                              className={`${INPUT_CLS} w-full py-1 px-1.5 text-[11px]`}
+                              value={autoCfg.min_balance_usd}
+                              disabled={savingAutoPoolCfg}
+                              onChange={(e) =>
+                                void handleUpdateAutoPoolConfig({ min_balance_usd: Math.max(0, Number(e.target.value) || 0) })
+                              }
+                            />
+                            <input
+                              type="number"
+                              min={0}
+                              step="1"
+                              className={`${INPUT_CLS} w-full py-1 px-1.5 text-[11px]`}
+                              value={autoCfg.min_balance_cny}
+                              disabled={savingAutoPoolCfg}
+                              onChange={(e) =>
+                                void handleUpdateAutoPoolConfig({ min_balance_cny: Math.max(0, Number(e.target.value) || 0) })
+                              }
+                            />
+                          </div>
+                        </label>
+                        <label className="space-y-1">
+                          <span className="block text-ink-muted">大户分界 ($ / ¥)</span>
+                          <div className="flex items-center gap-1">
+                            <input
+                              type="number"
+                              min={0}
+                              step="10"
+                              className={`${INPUT_CLS} w-full py-1 px-1.5 text-[11px]`}
+                              value={autoCfg.high_balance_usd}
+                              disabled={savingAutoPoolCfg}
+                              onChange={(e) =>
+                                void handleUpdateAutoPoolConfig({ high_balance_usd: Math.max(0, Number(e.target.value) || 0) })
+                              }
+                            />
+                            <input
+                              type="number"
+                              min={0}
+                              step="50"
+                              className={`${INPUT_CLS} w-full py-1 px-1.5 text-[11px]`}
+                              value={autoCfg.high_balance_cny}
+                              disabled={savingAutoPoolCfg}
+                              onChange={(e) =>
+                                void handleUpdateAutoPoolConfig({ high_balance_cny: Math.max(0, Number(e.target.value) || 0) })
+                              }
+                            />
+                          </div>
+                        </label>
+                      </div>
                     </div>
                   </div>
-                  {rotationPoolStatus.summary.total > 0 && (
-                    <button
-                      type="button"
-                      disabled={syncingRotationPool || !rotationPoolStatus.admin_auth_ready}
-                      onClick={() => void handleSyncRotationPool()}
-                      className={`px-3 py-1.5 inline-flex items-center gap-1.5 disabled:opacity-40 ${BTN_SECONDARY}`}
-                    >
-                      <RefreshCw className={`w-3.5 h-3.5 ${syncingRotationPool ? 'animate-spin' : ''}`} />
-                      同步渠道状态
-                    </button>
-                  )}
-                </div>
-              )}
+                );
+              })()}
             </div>
           );
         })()}
@@ -9881,11 +10473,12 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
               { key: 'azure_openai', label: 'Azure OpenAI', placeholder: 'gpt-6.3-astra, gpt-6.2-astra, gpt-6-astra, gpt-6-luna' },
               { key: 'azure_claude', label: 'Azure Claude', placeholder: 'claude-fable-5-2, claude-opus-5-5' },
               { key: 'aws_bedrock', label: 'AWS Bedrock', placeholder: 'openai.gpt-6.2-astra, amazon.nova-pro-v1:0' },
-              { key: 'aws_claude', label: 'Claude on AWS', placeholder: 'anthropic.claude-opus-5-5, anthropic.claude-fable-5' },
+              { key: 'aws_claude', label: 'Claude on AWS', placeholder: 'anthropic.claude-opus-5-5, anthropic.claude-sonnet-5-5, anthropic.claude-opus-4-8, anthropic.claude-opus-4-7, anthropic.claude-opus-4-6' },
               { key: 'openrouter', label: 'OpenRouter', placeholder: 'openai/gpt-6.3-astra, anthropic/claude-opus-5-5' },
               { key: 'zhipu', label: '智谱 Zhipu', placeholder: 'glm-5.4' },
               { key: 'moonshot', label: 'Moonshot (Kimi)', placeholder: 'kimi-k3.1-pro-highspeed' },
               { key: 'deepseek', label: 'DeepSeek (V4.1 Flash)', placeholder: 'deepseek-flash' },
+              { key: 'xai', label: 'xAI (Grok)', placeholder: 'grok-4.7, grok-4.5, grok-imagine-video' },
             ] as const).map((row) => (
               <div key={row.key} className="space-y-1">
                 <label className="block text-[11px] font-medium text-ink-secondary">{row.label}</label>
@@ -9954,6 +10547,18 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
           </div>
         </div>
       </Modal>
+
+      {activeTask && (
+        <TaskReportDrawer
+          open={reportDrawerOpen}
+          onClose={() => setReportDrawerOpen(false)}
+          nodeId={activeTask.nodeId}
+          nodeName={activeNodeName}
+          taskId={activeTask.taskId}
+          taskName={activeIndex?.task_name || activeTask.taskName}
+          notify={notify}
+        />
+      )}
 
       <SafeDeleteTasksModal
         open={safeDeleteTargets.length > 0}

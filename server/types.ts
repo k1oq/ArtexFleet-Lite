@@ -445,7 +445,7 @@ export interface SessionHighlightItem {
   content: string;
 }
 
-export type CredentialAiTier = 'paid' | 'free' | 'invalid' | 'mock' | 'unverified';
+export type CredentialAiTier = 'paid' | 'low_tier' | 'free' | 'invalid' | 'mock' | 'unverified';
 
 export type OpenAiCreditsBonusStatus = 'confirmed_bonus' | 'confirmed_paid' | 'unknown';
 
@@ -489,6 +489,34 @@ export interface CredentialRotationEntry {
   updated_at: string;
 }
 
+export interface DeepSeekAutoPoolConfig {
+  enabled: boolean;
+  target_groups: string;
+  preferred_model: 'deepseek-flash' | 'deepseek-v4-pro';
+  include_ds_relays: boolean;
+  include_flagship_relays: boolean;
+  min_balance_usd: number;
+  min_balance_cny: number;
+  high_balance_usd: number;
+  high_balance_cny: number;
+  auto_cleanup_exhausted: boolean;
+  sync_interval_minutes: number;
+}
+
+export const DEFAULT_DEEPSEEK_AUTO_POOL_CONFIG: DeepSeekAutoPoolConfig = {
+  enabled: true,
+  target_groups: 'fleet-pool,default',
+  preferred_model: 'deepseek-flash',
+  include_ds_relays: false,
+  include_flagship_relays: false,
+  min_balance_usd: 2,
+  min_balance_cny: 15,
+  high_balance_usd: 200,
+  high_balance_cny: 1500,
+  auto_cleanup_exhausted: true,
+  sync_interval_minutes: 15,
+};
+
 export interface CredentialRotationPoolStatus {
   group: string;
   gateway_configured: boolean;
@@ -503,6 +531,8 @@ export interface CredentialRotationPoolStatus {
     by_family: Record<RotationPoolFamily, number>;
   };
   templates: Array<{ id: string; name: string; model: string; priority: number }>;
+  auto_pool_config?: DeepSeekAutoPoolConfig;
+  opt_out_count?: number;
 }
 
 export type CredentialProbeAutoTiming = 'after_task_done' | 'realtime';
@@ -519,7 +549,8 @@ export type CredentialProbeTargetProvider =
   | 'openrouter'
   | 'zhipu'
   | 'moonshot'
-  | 'deepseek';
+  | 'deepseek'
+  | 'xai';
 
 export type CredentialProbeTargetModels = Record<CredentialProbeTargetProvider, string[]>;
 
@@ -795,6 +826,8 @@ export interface NodeDiskHealthItem {
   alert_level: 'ok' | 'warn' | 'critical';
   tasks_bytes: number;
   tasks_dir_count: number;
+  tasks_reclaimable_bytes: number;
+  tasks_reclaimable_count: number;
   sessions_bytes: number;
   sessions_old_bytes: number;
   sessions_old_count: number;
@@ -803,6 +836,40 @@ export interface NodeDiskHealthItem {
   docker_images_reclaimable_bytes: number;
   docker_unused_volumes: string[];
   docker_unused_volumes_bytes: number;
+}
+
+export interface SystemDiskTaskUsage {
+  id: string;
+  exploration_id: number;
+  status: string;
+  updated_at: string;
+  workspace_bytes: number;
+  transcript_bytes: number;
+  noa_bytes?: number;
+  tmp_bytes: number;
+}
+
+export interface SystemDiskResponse {
+  total_bytes: number;
+  used_bytes: number;
+  avail_bytes: number;
+  used_pct: number;
+  staging_sessions_bytes: number;
+  tasks: SystemDiskTaskUsage[];
+}
+
+export interface SystemDiskGCRequest {
+  clean_os_tmp_older_than_sec?: number;
+  clean_staging_older_than_sec?: number;
+  trim_running_tasks?: boolean;
+  running_idle_age_sec?: number;
+}
+
+export interface SystemDiskGCResponse {
+  ok: boolean;
+  reclaimed_bytes: number;
+  before_used_pct: number;
+  after_used_pct: number;
 }
 
 export interface NodeDiskCleanupResult {
@@ -818,6 +885,40 @@ export interface NodeDiskCleanupResult {
   docker_images_pruned: boolean;
   docker_volumes_removed: string[];
   expired_sessions_removed: number;
+  finished_tasks_removed: string[];
+  high_watermark_triggered?: boolean;
+  running_gc_triggered?: boolean;
+  via_http_api?: boolean;
+}
+
+export interface DiskAutoCleanupConfig {
+  enabled: boolean;
+  finished_task_retention_hours: number;
+  check_interval_minutes: number;
+  high_watermark_pct: number;
+  critical_gc_watermark_pct?: number;
+  pre_dispatch_cleanup?: boolean;
+  pre_dispatch_watermark_pct?: number;
+  pre_dispatch_max_finished_tasks?: number;
+  prune_expired_sessions: boolean;
+  session_expire_days: number;
+  prune_docker_cache: boolean;
+}
+
+export interface DiskAutoCleanupRunSummary {
+  ran_at: string;
+  trigger: 'scheduler' | 'manual';
+  retention_hours: number;
+  high_watermark_pct: number;
+  nodes_total: number;
+  nodes_ok: number;
+  nodes_failed: number;
+  nodes_cleaned: number;
+  reclaimed_bytes: number;
+  finished_tasks_removed: number;
+  expired_sessions_removed: number;
+  high_watermark_triggered_nodes: string[];
+  results: NodeDiskCleanupResult[];
 }
 
 export interface TaskAutoCompleteGuardConfig {
@@ -838,6 +939,7 @@ export interface FleetSettings {
   pending_scope_auto_notify_agent?: boolean;
   task_auto_complete_guard?: TaskAutoCompleteGuardConfig;
   kb_sync?: KBSyncConfig;
+  disk_auto_cleanup?: DiskAutoCleanupConfig;
   notify_webhook_url: string;
   ui_mode?: FleetUiMode;
   enabled_modules: FleetEnabledModules;
@@ -859,12 +961,13 @@ export interface FleetSettings {
 export interface FleetSettingsPatch
   extends Omit<
     Partial<FleetSettings>,
-    'enabled_modules' | 'auto_sync_scope' | 'task_auto_complete_guard' | 'kb_sync'
+    'enabled_modules' | 'auto_sync_scope' | 'task_auto_complete_guard' | 'kb_sync' | 'disk_auto_cleanup'
   > {
   enabled_modules?: Partial<FleetEnabledModules>;
   auto_sync_scope?: Partial<AutoSyncScopeConfig>;
   task_auto_complete_guard?: Partial<TaskAutoCompleteGuardConfig>;
   kb_sync?: Partial<KBSyncConfig>;
+  disk_auto_cleanup?: Partial<DiskAutoCleanupConfig>;
   custom_registry_password?: string;
   custom_git_token?: string;
   artex_license_code?: string;
@@ -1346,19 +1449,19 @@ export interface XlsxSheetSummary {
   sample_headers: string[];
 }
 
-export interface SplitXlsxPartItem {
-  attachment: TemplateAttachmentRecord;
-  targets_count: number;
-  credentials_count: number;
-}
+export type HostBlockCategory = 'honeypot' | 'pure_sso' | 'manual_block';
 
-export interface SplitXlsxResponse {
-  parts: SplitXlsxPartItem[];
-  total_targets: number;
-  fresh_targets: number;
-  skipped_duplicates: number;
-  truncated_targets: number;
-  selected_sheets: string[];
+export interface GlobalHostProfileRecord {
+  host_key: string;
+  category: HostBlockCategory;
+  reason: string;
+  source_node_name: string;
+  source_task_id: string;
+  source_task_name: string;
+  evidence: string;
+  hit_count: number;
+  first_seen_at: string;
+  last_seen_at: string;
 }
 
 export type CanonicalTaskStatus = 'running' | 'done' | 'paused' | 'stopped' | 'failed' | 'queued' | 'any';

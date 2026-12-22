@@ -1302,6 +1302,8 @@ export interface NewApiChannelSummary {
   models: string;
   group: string;
   tag: string;
+  other_info?: string;
+  base_url?: string;
 }
 
 export function hasNewApiAdminCredentials(secrets: Sub2ApiSecrets): boolean {
@@ -1375,6 +1377,8 @@ function mapNewApiChannelSummary(ch: Record<string, unknown>): NewApiChannelSumm
     models: asStr(ch.models),
     group: asStr(ch.group),
     tag: asStr(ch.tag),
+    other_info: asStr(ch.other_info),
+    base_url: asStr(ch.base_url),
   };
 }
 
@@ -1464,14 +1468,19 @@ export async function createNewApiChannel(
   input: NewApiChannelCreateInput,
 ): Promise<{ id: number; name: string; status: number }> {
   const { origin, headers } = await resolveNewApiAdminAuth(secrets);
+  const groupList = input.group
+    .split(',')
+    .map((g) => g.trim())
+    .filter(Boolean);
+  const normalizedGroup = groupList.join(',') || input.group;
   const channelBody = {
     name: input.name,
     type: input.type,
     key: input.key,
     base_url: input.base_url || '',
     models: input.models,
-    group: input.group,
-    groups: [input.group],
+    group: normalizedGroup,
+    groups: groupList.length > 0 ? groupList : [normalizedGroup],
     model_mapping: input.model_mapping || '',
     priority: input.priority ?? 100,
     weight: input.weight ?? 1,

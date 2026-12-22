@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { probeDirectArtexUrl, type ArtexClient } from './artex-client.js';
+import { formatConflictOwnersSummary, type AssetHubSyncService } from './asset-hub-sync.js';
 import type { FleetConfig } from './config.js';
 import { ROTATION_POOL_TEMPLATE_ORDER } from './credential-rotation-pool.js';
 import { generateArtexPassword, generateRandomSecret, sha256File } from './crypto.js';
@@ -13,6 +14,7 @@ import {
   normalizeTargetGatePair,
   normalizeTaskLifecycleStatus,
   type FleetDB,
+  matchBlockedHostProfileInMap,
 } from './db.js';
 import {
   appendSandboxAttachmentHints,
@@ -28,6 +30,65 @@ import { countFindingsFromReportMarkdown } from './reports.js';
 import { taskTiming } from './task-time.js';
 import { SSHConnection, shellQuote } from './ssh.js';
 import { buildRemoteTaskDiskScanScript, parseRemoteTaskDiskScanOutput } from './task-cleanup.js';
+
+export const CURATED_SKILL_VISIBILITY_V2: Readonly<Record<string, readonly string[]>> = {};
+
+export const RETIRED_SKILL_NAMES: readonly string[] = [
+  'api-recon',
+  'api-security',
+  'bbot-recon',
+  'codeaudit',
+  'edr-bypass-re',
+  'ghidra',
+  'patch-diff',
+  'rea',
+  'scopesentry',
+  'third-party-code-review',
+];
+
+export function buildSkillVisibilitySyncCommand(): string {
+  const activeSkills = Object.keys(CURATED_SKILL_VISIBILITY_V2).sort();
+  const retiredSql = RETIRED_SKILL_NAMES.map((s) => `'${s.replace(/'/g, "''")}'`).join(', ');
+  const activeClause =
+    activeSkills.length > 0
+      ? ` OR skill_name NOT IN (${activeSkills.map((s) => `'${s.replace(/'/g, "''")}'`).join(', ')})`
+      : '';
+  const insertLines: string[] = [];
+  for (const skillName of activeSkills) {
+    const roles = CURATED_SKILL_VISIBILITY_V2[skillName];
+    const rolesSql = roles.map((r) => `'${r.replace(/'/g, "''")}'`).join(', ');
+    insertLines.push(
+      `INSERT INTO agent_skill_visibility(agent_id, skill_name, enabled) SELECT id, '${skillName}', true FROM agents WHERE key IN (${rolesSql}) ON CONFLICT (agent_id, skill_name) DO NOTHING;`,
+    );
+  }
+  const sql = [
+    'BEGIN;',
+    `DELETE FROM agent_skill_visibility WHERE skill_name IN (${retiredSql})${activeClause};`,
+    ...insertLines,
+    `INSERT INTO settings(key, value) VALUES ('artexstar_skill_visibility_v2', 'true') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now();`,
+    'COMMIT;',
+  ].join('\n');
+
+  const retiredRmArgs = RETIRED_SKILL_NAMES.map((s) => shellQuote(`/app/builtin-skills/${s}`)).join(' ');
+  return [
+    `PGC=$(docker ps --format '{{.Names}}' 2>/dev/null | grep -i postgres | head -n 1 || true)`,
+    `if [ -n "$PGC" ]; then`,
+    `  HAS_TBL=$(docker exec "$PGC" psql -U artex -d artex -tAc "SELECT to_regclass('public.agent_skill_visibility') IS NOT NULL" 2>/dev/null | tr -d '[:space:]' || true)`,
+    `  if [ "$HAS_TBL" = "t" ]; then`,
+    `    docker exec -i "$PGC" psql -U artex -d artex -v ON_ERROR_STOP=1 <<'EOSQL' >/dev/null`,
+    sql,
+    `EOSQL`,
+    `    echo "SKILL_VISIBILITY_V2=synced"`,
+    `  fi`,
+    `fi`,
+    `APPC=$(docker ps --format '{{.Names}}' 2>/dev/null | grep -i artex | grep -viE 'postgres|redis|nginx|sandbox' | head -n 1 || true)`,
+    `if [ -n "$APPC" ]; then`,
+    `  docker exec "$APPC" sh -c ${shellQuote(
+      `rm -rf ${retiredRmArgs} 2>/dev/null || true; if [ -f /app/skills/ai-platform-fast-audit/wordlists/api.txt ]; then mkdir -p /opt/wordlists && ln -sfn /app/skills/ai-platform-fast-audit/wordlists/api.txt /opt/wordlists/api.txt; fi; if [ -f /app/skills/ai-platform-fast-audit/scripts/artex-ai-fastcheck.py ]; then sed -i 's/\\r$//' /app/skills/ai-platform-fast-audit/scripts/artex-ai-fastcheck.py 2>/dev/null || true; chmod +x /app/skills/ai-platform-fast-audit/scripts/artex-ai-fastcheck.py; mkdir -p /app/data/tools; ln -sfn /app/skills/ai-platform-fast-audit/scripts/artex-ai-fastcheck.py /app/data/tools/artex-ai-fastcheck; ln -sfn /app/skills/ai-platform-fast-audit/scripts/artex-ai-fastcheck.py /usr/local/bin/artex-ai-fastcheck; fi`,
+    )} >/dev/null 2>&1 || true`,
+    `fi`,
+  ].join('\n');
+}
 import {
   composeArgs,
   extractSetupToken,
@@ -49,6 +110,7 @@ import {
   validateNginxOptions,
 } from './templates.js';
 import type { TunnelManager } from './tunnel.js';
+import type { TaskCleanupManager } from './task-cleanup.js';
 import type {
   ArchivedActivityRecord,
   BatchDispatchParams,
@@ -74,8 +136,10 @@ import type {
   TaskCredentialInput,
 } from './types.js';
 import {
+  buildDeduplicatedAssetFile,
   ensureGoalPassesArtexGate,
   extractCredentialsFromBuffer,
+  extractCanonicalTargetsFromBuffer,
   extractScopesFromAttachmentBuffer,
 } from './xlsx-scope.js';
 
@@ -866,20 +930,17 @@ export class FleetOrchestrator {
   private readonly config: FleetConfig;
   private readonly tunnels: TunnelManager;
   private readonly artexClient: ArtexClient;
+  private readonly assetHub?: AssetHubSyncService;
   private readonly emitter = new EventEmitter();
   private readonly inFlightFileNodes = new Set<string>();
-  /**
-   * Short visibility-lag guard per node after createTask returns a remote task ID.
-   * Automatically clears as soon as listTasks(node) reflects that task ID, or after TTL.
-   */
-  private readonly recentDispatchedTasks = new Map<string, { taskId: string; expiresAt: number }>();
-  private recentDispatchGuardTtlMs = 15_000;
   private readonly lastNodeDispatchMs = new Map<string, number>();
   private readonly lastNodeTopDispatchMs = new Map<string, number>();
   private dispatchFairCursor = 0;
   private dispatchMonoMs = 0;
   private fileBatchQueue: Promise<unknown> = Promise.resolve();
   private autoWatchRunning = false;
+  private readonly recentDispatchedTasks = new Map<string, { taskId: string; expiresAt: number }>();
+  private recentDispatchGuardTtlMs = 15_000;
   private readonly pendingSnapshots = new Map<string, symbol>();
   private lastPendingScopesCache: PendingScopeItem[] = [];
   private lastPendingScopesAt = 0;
@@ -931,11 +992,16 @@ export class FleetOrchestrator {
   private readonly sessionReads = new Set<Set<string>>();
   private readonly modelWrites = new Map<string, Promise<unknown>>();
   private afterCredentialCollectHook?: (nodeIds?: string[]) => void;
+  private taskCleanup?: TaskCleanupManager;
   private multiNodeDispatchStaggerMs =
     process.execArgv.includes('--test') || process.argv.some((a) => a.includes('.test.')) ? 0 : 60_000;
 
   setMultiNodeDispatchStaggerMs(ms: number): void {
     this.multiNodeDispatchStaggerMs = Math.max(0, Math.floor(ms));
+  }
+
+  setTaskCleanup(tc: TaskCleanupManager): void {
+    this.taskCleanup = tc;
   }
 
   private async sleepDispatchStagger(ms: number): Promise<void> {
@@ -1154,11 +1220,13 @@ export class FleetOrchestrator {
     config: FleetConfig,
     tunnels: TunnelManager,
     artexClient: ArtexClient,
+    opts?: { assetHub?: AssetHubSyncService },
   ) {
     this.db = db;
     this.config = config;
     this.tunnels = tunnels;
     this.artexClient = artexClient;
+    this.assetHub = opts?.assetHub;
     this.emitter.setMaxListeners(100);
   }
 
@@ -2203,6 +2271,13 @@ fi
             prune: true,
             onPrune: (name) => pruned.push(name),
           });
+          await conn
+            .exec(buildSkillVisibilitySyncCommand(), {
+              sudo: useSudo,
+              sudoPassword: secrets.sudo_password,
+              timeoutMs: 25000,
+            })
+            .catch(() => undefined);
           postDetails.push(`Skills:${count} files`);
           this.log(
             jobId,
@@ -2617,7 +2692,19 @@ fi
             onFile: (rel) => this.log(jobId, node.id, `  -> ${rel}`),
           });
           const pruneNote = pruned.length > 0 ? `，清理冗余 ${pruned.length} 项 (${pruned.join(', ')})` : '';
-          this.log(jobId, node.id, `[sync_skills] 共同步 ${count} 个文件到 ${targetDir}${pruneNote}`);
+          const visRes = await conn
+            .exec(buildSkillVisibilitySyncCommand(), {
+              sudo: useSudo,
+              sudoPassword: secrets.sudo_password,
+              timeoutMs: 25000,
+            })
+            .catch(() => ({ code: 1, stdout: '', stderr: '' }));
+          const visSynced = visRes.stdout.includes('SKILL_VISIBILITY_V2=synced');
+          this.log(
+            jobId,
+            node.id,
+            `[sync_skills] 共同步 ${count} 个文件到 ${targetDir}${pruneNote}${visSynced ? '，已同步角色可见性 v2' : ''}`,
+          );
           this.updateStep(
             jobId,
             node.id,
@@ -2774,6 +2861,7 @@ fi
       const hydratedFindings = await this.hydrateSnapshotFindingDetails(node, snap.findings, prev?.findings ?? []);
       const enrichedSnap = { ...snap, findings: hydratedFindings };
       if (this.pendingSnapshots.get(node.id) === request) {
+        const latestNode = this.db.getNode(node.id) ?? node;
         const syncedAt = nowIso();
         this.db.upsertSnapshot({ ...enrichedSnap, node_id: node.id, synced_at: syncedAt, sync_error: '' });
         this.db.updateNodeRuntime(node.id, {
@@ -2781,12 +2869,25 @@ fi
           last_seen_at: syncedAt,
           last_error: '',
         });
+        if (latestNode.status === 'error') {
+          this.db.addLog({
+            level: 'info',
+            category: 'node',
+            node_id: node.id,
+            node_name: latestNode.name,
+            title: '节点同步已恢复正常',
+            detail: latestNode.last_error
+              ? `已从异常状态恢复（上次错误: ${latestNode.last_error}）`
+              : '节点连接与快照同步已恢复',
+          });
+        }
         this.evaluateTaskStatusTransitions(node, enrichedSnap.tasks);
       }
       return enrichedSnap;
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
       if (this.pendingSnapshots.get(node.id) === request) {
+        const latestNode = this.db.getNode(node.id) ?? node;
         const prev = this.db.listSnapshots().find((s) => s.node_id === node.id);
         this.db.upsertSnapshot({
           node_id: node.id,
@@ -2800,9 +2901,21 @@ fi
           llm_pool: prev?.llm_pool ?? {},
           sync_error: errMsg,
         });
-        if (node.status === 'running') {
+        if (latestNode.status === 'running') {
           this.db.updateNodeRuntime(node.id, {
             status: 'error',
+            last_error: errMsg,
+          });
+          this.db.addLog({
+            level: 'warn',
+            category: 'node',
+            node_id: node.id,
+            node_name: latestNode.name,
+            title: '节点快照同步失败（已标记异常）',
+            detail: errMsg,
+          });
+        } else if (latestNode.status === 'error' && latestNode.last_error !== errMsg) {
+          this.db.updateNodeRuntime(node.id, {
             last_error: errMsg,
           });
         }
@@ -3631,6 +3744,7 @@ fi
             }
             const ids = await profiles;
             if (ids.length) body.llm_profile_ids = ids;
+            await this.taskCleanup?.prepareNodeDiskBeforeDispatch(node);
             const created = await this.artexClient.createTask(node, body);
             const remoteId = String(created.id ?? '');
             const groupFiles = groupAttachmentFilesCache.get(item.groupIndex) || [];
@@ -4284,6 +4398,9 @@ fi
     goals_met: number;
     open_goals_count: number;
     in_flight: number;
+    draining: boolean;
+    drain_deadline_unix: number;
+    llm_failover_state: string;
   }> {
     const [taskRes, chatRes, intentsRes, goalsRes] = await Promise.allSettled([
       this.artexClient.getTask(node, taskId),
@@ -4303,6 +4420,9 @@ fi
         goals_met: 0,
         open_goals_count: 0,
         in_flight: 0,
+        draining: false,
+        drain_deadline_unix: 0,
+        llm_failover_state: '',
       };
     }
     const t = taskRes.value;
@@ -4326,6 +4446,9 @@ fi
       goals_met: Number(t.goals_met ?? 0) || 0,
       open_goals_count: openGoalsCount,
       in_flight: Number(t.in_flight ?? 0) || 0,
+      draining: Boolean((t as Record<string, unknown>).draining),
+      drain_deadline_unix: Number((t as Record<string, unknown>).drain_deadline_unix || 0) || 0,
+      llm_failover_state: String((t as Record<string, unknown>).llm_failover_state || '').trim().toLowerCase(),
     };
   }
 
@@ -4498,6 +4621,164 @@ fi
     } finally {
       conn?.close();
     }
+  }
+
+  async drainCloseTask(
+    node: NodePublic,
+    taskId: string,
+    opts?: { reason?: string; keepIntentIds?: number[]; timeoutMinutes?: number },
+  ): Promise<{
+    ok: true;
+    mode: 'native_drain' | 'legacy_api_drain';
+    status: string;
+    draining: boolean;
+    completed: boolean;
+    cancelled_intents: number;
+    deleted_open_goals: number;
+    active_intents_remaining: number;
+    timeout_minutes: number;
+    drain_deadline_unix: number;
+    cancel_errors: string[];
+    message: string;
+  }> {
+    const baseline = this.db.getTaskStatusBaseline(node.id, taskId);
+    if (!baseline || baseline.manual_target_status === 'done' || baseline.last_status === 'paused') {
+      this.db.setTaskStatusBaseline(node.id, taskId, 'running', '');
+    }
+    const reason = (opts?.reason || '').trim() || '操作员启动收尾排水结单：待当前在跑意图完成后自动转为已完成';
+    const timeoutMinutes =
+      typeof opts?.timeoutMinutes === 'number' && Number.isFinite(opts.timeoutMinutes)
+        ? Math.max(0, Math.min(120, Math.round(opts.timeoutMinutes)))
+        : 15;
+
+    const nativeRes = await this.artexClient
+      .drainCloseTaskNative(node, taskId, {
+        reason,
+        keep_intent_ids: opts?.keepIntentIds,
+        timeout_minutes: timeoutMinutes,
+      })
+      .catch(() => null);
+
+    if (nativeRes?.supported) {
+      const doneNow = normalizeTaskLifecycleStatus(nativeRes.status) === 'done';
+      if (doneNow) {
+        const tasks = await this.artexClient.listTasks(node).catch(() => null);
+        this.evaluateTaskStatusTransitions(node, tasks || [{ id: taskId, status: 'done' }]);
+        this.syncTerminalTaskState(node, taskId, 'done');
+      }
+      this.pendingSnapshots.delete(node.id);
+      this.db.addLog({
+        level: 'info',
+        category: 'system',
+        node_id: node.id,
+        node_name: node.name,
+        title: `收尾排水结单 ${node.name} #${taskId}`,
+        detail: doneNow
+          ? `模式=子机原生排水结单(ArtexStar) · 作废排队意图=${nativeRes.cancelled_intents} · 移除目标=${nativeRes.deleted_open_goals} · 无在跑意图已立即转完成`
+          : `模式=子机原生排水结单(ArtexStar) · 作废排队意图=${nativeRes.cancelled_intents} · 移除目标=${nativeRes.deleted_open_goals} · 剩余在跑=${nativeRes.active_intents_remaining}（跑完自动落done · 兜底超时=${nativeRes.timeout_minutes}m）`,
+      });
+      return {
+        ok: true,
+        mode: 'native_drain',
+        status: doneNow ? 'done' : nativeRes.status,
+        draining: nativeRes.draining,
+        completed: doneNow,
+        cancelled_intents: nativeRes.cancelled_intents,
+        deleted_open_goals: nativeRes.deleted_open_goals,
+        active_intents_remaining: nativeRes.active_intents_remaining,
+        timeout_minutes: nativeRes.timeout_minutes,
+        drain_deadline_unix: nativeRes.drain_deadline_unix,
+        cancel_errors: nativeRes.cancel_errors,
+        message: nativeRes.message,
+      };
+    }
+
+    // Legacy fallback: cancel queued open/paused intents + delete open goals (goalless drain).
+    const keepSet = new Set((opts?.keepIntentIds || []).map((x) => Number(x)).filter((x) => x > 0));
+    await this.artexClient
+      .addTaskConstraint(
+        node,
+        taskId,
+        '本任务已进入收尾排水模式，禁止新增任何探索或探测意图，待在跑意图完成后自动结单',
+        'deny',
+      )
+      .catch(() => undefined);
+    const intentsRes = await this.artexClient.listTaskIntents(node, taskId, 0, 200).catch(() => ({ items: [] }));
+    let cancelled = 0;
+    let activeRemaining = 0;
+    const cancelErrors: string[] = [];
+    for (const it of intentsRes.items || []) {
+      const iid = Number(it.id ?? it.intent_id ?? 0);
+      const st = String(it.state || it.status || '').trim().toLowerCase();
+      if (st === 'running') {
+        activeRemaining++;
+      } else if (st === 'open' || st === 'paused') {
+        if (keepSet.has(iid)) {
+          activeRemaining++;
+          continue;
+        }
+        try {
+          await this.artexClient.controlTaskIntent(node, taskId, iid, 'cancel', reason);
+          cancelled++;
+        } catch (err) {
+          cancelErrors.push(`#${iid}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    }
+    const goals = await this.artexClient.listTaskGoals(node, taskId).catch(() => []);
+    let deletedGoals = 0;
+    for (const g of goals) {
+      const gid = Number(g.id ?? 0);
+      const gst = String(g.state || g.status || '').trim().toLowerCase();
+      if (gid > 0 && (!gst || gst === 'open')) {
+        await this.artexClient
+          .deleteTaskGoal(node, taskId, gid)
+          .then(() => {
+            deletedGoals++;
+          })
+          .catch(() => undefined);
+      }
+    }
+    if (activeRemaining === 0) {
+      const fc = await this.forceCompleteTask(node, taskId, { reason, backgroundWakeup: true });
+      return {
+        ok: true,
+        mode: 'legacy_api_drain',
+        status: fc.completed ? 'done' : 'running',
+        draining: false,
+        completed: fc.completed,
+        cancelled_intents: cancelled + fc.cancelled_intents,
+        deleted_open_goals: deletedGoals + fc.deleted_open_goals,
+        active_intents_remaining: 0,
+        timeout_minutes: timeoutMinutes,
+        drain_deadline_unix: 0,
+        cancel_errors: [...cancelErrors, ...fc.cancel_errors],
+        message: '无在跑意图，已通过兼容模式直接结单完成',
+      };
+    }
+    this.pendingSnapshots.delete(node.id);
+    this.db.addLog({
+      level: 'info',
+      category: 'system',
+      node_id: node.id,
+      node_name: node.name,
+      title: `收尾排水结单 ${node.name} #${taskId}`,
+      detail: `模式=兼容API排水结单 · 作废排队意图=${cancelled} · 移除目标=${deletedGoals} · 剩余在跑=${activeRemaining}`,
+    });
+    return {
+      ok: true,
+      mode: 'legacy_api_drain',
+      status: 'running',
+      draining: true,
+      completed: false,
+      cancelled_intents: cancelled,
+      deleted_open_goals: deletedGoals,
+      active_intents_remaining: activeRemaining,
+      timeout_minutes: timeoutMinutes,
+      drain_deadline_unix: 0,
+      cancel_errors: cancelErrors,
+      message: `已作废 ${cancelled} 条排队意图并移除 ${deletedGoals} 条未达成目标，待剩余 ${activeRemaining} 条在跑意图结束后自动结单`,
+    };
   }
 
   async forceCompleteTask(
@@ -5486,8 +5767,67 @@ fi
       async (jobId, node, steps) => {
         this.updateStep(jobId, node.id, steps, 'llm_pool_reset', 'running');
         await this.artexClient.resetLLMPool(node, 0);
-        this.log(jobId, node.id, '[llm_pool_reset] 已清空所有 LLM Profile 熔断状态');
-        this.updateStep(jobId, node.id, steps, 'llm_pool_reset', 'success', 'reset');
+        let resetTaskCount = 0;
+        try {
+          const tasks = await this.artexClient.listTasks(node);
+          const exhausted = tasks.filter((t) => {
+            if (String(t.llm_failover_state || '').trim() !== 'chain_exhausted') return false;
+            const rawIds = Array.isArray(t.llm_profile_ids) ? (t.llm_profile_ids as Array<number | string>) : [];
+            const ids = rawIds.map((x) => Number(x)).filter((n) => Number.isSafeInteger(n) && n > 0);
+            return ids.length > 0;
+          });
+          const activeExhausted = exhausted.filter((t) => {
+            const st = String(t.status || '').toLowerCase();
+            return st === 'running' || st === 'paused';
+          });
+          const doneExhausted = exhausted
+            .filter((t) => String(t.status || '').toLowerCase() === 'done')
+            .sort((a, b) => Number(b.id || 0) - Number(a.id || 0))
+            .slice(0, 5);
+          const toReset = [...activeExhausted, ...doneExhausted];
+          for (const task of toReset) {
+            const taskId = String(task.id ?? '').trim();
+            if (!taskId) continue;
+            const ids = (task.llm_profile_ids as Array<number | string>)
+              .map((x) => Number(x))
+              .filter((n) => Number.isSafeInteger(n) && n > 0);
+            if (ids.length === 0) continue;
+            try {
+              await this.updateTaskModel(node, taskId, {
+                llm_profile_ids: ids,
+                active_llm_profile_id: ids[0],
+              });
+              resetTaskCount += 1;
+            } catch (taskErr) {
+              this.log(
+                jobId,
+                node.id,
+                `[llm_pool_reset] 重置任务 #${taskId} 模型链失败: ${taskErr instanceof Error ? taskErr.message : String(taskErr)}`,
+              );
+            }
+          }
+        } catch (listErr) {
+          this.log(
+            jobId,
+            node.id,
+            `[llm_pool_reset] 拉取任务列表检查 chain_exhausted 失败（已保留节点熔断重置）: ${listErr instanceof Error ? listErr.message : String(listErr)}`,
+          );
+        }
+        this.log(
+          jobId,
+          node.id,
+          resetTaskCount > 0
+            ? `[llm_pool_reset] 已清空节点熔断并重置 ${resetTaskCount} 个 chain_exhausted 任务模型链`
+            : '[llm_pool_reset] 已清空所有 LLM Profile 熔断状态',
+        );
+        this.updateStep(
+          jobId,
+          node.id,
+          steps,
+          'llm_pool_reset',
+          'success',
+          resetTaskCount > 0 ? `reset + ${resetTaskCount} tasks` : 'reset',
+        );
         void this.syncClusterQuiet([node.id]);
       },
     );
@@ -5725,7 +6065,6 @@ fi
         else if (runningCount > 0 || queuedCount > 0) reason = `忙碌 (运行 ${runningCount} / 排队 ${queuedCount})`;
         else if (!pausedAsIdle && pausedCount > 0) reason = `存在暂停任务 (${pausedCount})`;
         else if (pausedAsIdle && pausedCount > 0) reason = `空闲 (忽略 ${pausedCount} 个暂停任务)`;
-
         out[idx] = {
           node_id: node.id,
           node_name: node.name,
@@ -5779,6 +6118,47 @@ fi
     return this.enqueueDispatch(() =>
       this.runFileDispatchBatchInternal(batchId, Boolean(opts?.respectRecentDispatchGuard)),
     );
+  }
+
+  private filterScopesByGlobalBlocklist<T extends { value: string }>(
+    scopes: T[],
+    sourceName: string,
+    nodeId: string,
+    nodeName: string,
+  ): T[] {
+    if (scopes.length === 0) return scopes;
+    const blockedMap = this.db.loadBlockedHostMap({ includePureSso: false });
+    if (blockedMap.size === 0) return scopes;
+
+    const kept: T[] = [];
+    const blockedSamples: string[] = [];
+    for (const sc of scopes) {
+      const matched = matchBlockedHostProfileInMap(sc.value, blockedMap);
+      if (matched) {
+        if (blockedSamples.length < 6) {
+          blockedSamples.push(`${sc.value}(${matched.category})`);
+        }
+        continue;
+      }
+      kept.push(sc);
+    }
+    const dropped = scopes.length - kept.length;
+    if (dropped > 0) {
+      this.db.addLog({
+        level: 'warn',
+        category: 'dispatch',
+        node_id: nodeId,
+        node_name: nodeName,
+        title: `派发前拦截 ${dropped} 个全局蜜罐/黑名单目标 (${sourceName})`,
+        detail: `已过滤目标: ${blockedSamples.join(', ')}${dropped > blockedSamples.length ? ` 等共 ${dropped} 个` : ''}`,
+      });
+    }
+    if (kept.length === 0) {
+      throw new Error(
+        `全部 ${scopes.length} 个目标已命中全局蜜罐/黑名单库 (${blockedSamples.join(', ')})，跳过创建空任务`,
+      );
+    }
+    return kept;
   }
 
   private async runFileDispatchBatchInternal(
@@ -5963,8 +6343,10 @@ fi
             body.llm_profile_ids = llmProfileIds;
           }
 
-          // Final pre-flight live re-check right before createTask: guarantees we NEVER
-          // dispatch to a node that became busy during upload/stagger.
+          if (parsed.scopes.length > 0) {
+            parsed.scopes = this.filterScopesByGlobalBlocklist(parsed.scopes, item.file_name, node.id, node.name);
+          }
+          await this.taskCleanup?.prepareNodeDiskBeforeDispatch(node);
           const preflight = await this.verifyNodeStillIdleBeforeCreateTask(
             node,
             batch.paused_as_idle,
@@ -5982,7 +6364,6 @@ fi
             });
             return;
           }
-
           const created = await this.artexClient.createTask(node, body);
           remoteId = String(created.id ?? '');
           if (!remoteId) throw new Error('节点未返回任务 ID，请核对远端任务');
@@ -6050,6 +6431,40 @@ fi
             error: '',
             dispatched_at: new Date().toISOString(),
           });
+          try {
+            const canon = extractCanonicalTargetsFromBuffer(
+              item.file_name,
+              file.buffer,
+              batch.config.scope_mode || 'auto',
+              { respectSmartSheetFilter: true },
+            );
+            if (canon.targets.length > 0) {
+              this.db.recordAssetTargets(
+                canon.targets.map((t) => ({
+                  target_key: t.key,
+                  display_value: t.display,
+                  scope_kind: t.scope_kind,
+                  source_file: item.file_name,
+                  batch_id: batch.id,
+                  item_id: item.id,
+                })),
+                { ttlDays: this.assetHub?.getTtlDays() },
+              );
+              if (this.assetHub?.isEnabled()) {
+                void this.assetHub.confirmDispatchedTargets(
+                  canon.targets.map((t) => t.key),
+                  {
+                    batchId: batch.id,
+                    sourceFile: item.file_name,
+                    nodeName: node.name,
+                    remoteTaskId: remoteId,
+                  },
+                );
+              }
+            }
+          } catch {
+            // Best-effort dedup registry recording after successful dispatch
+          }
           this.db.addDispatchRecord({
             job_id: `file-batch:${batch.id}`,
             node_id: node.id,
@@ -6218,7 +6633,8 @@ fi
     next_seq: number;
     idle_nodes_count: number;
   }> {
-    const tpl = opts.template_id ? this.db.getTaskTemplate(opts.template_id) : null;
+    const resolvedTemplateId = opts.template_id || this.db.listTaskTemplates()[0]?.id || undefined;
+    const tpl = resolvedTemplateId ? this.db.getTaskTemplate(resolvedTemplateId) : null;
     const allLlmTpls = this.db.listLLMTemplates();
     const poolNameSet = new Set<string>(ROTATION_POOL_TEMPLATE_ORDER);
     const poolTpls = ROTATION_POOL_TEMPLATE_ORDER
@@ -6255,7 +6671,6 @@ fi
 
     type ResolvedSource = { attachmentId: string; fileName: string };
     const sources: ResolvedSource[] = [];
-
     if (!opts.attachment_id || !opts.attachment_id.trim()) {
       throw new Error('请先上传任务附件文件');
     }
@@ -6273,12 +6688,7 @@ fi
       scopes_count: number;
     }> = [];
     const touchedNodeIds: string[] = [];
-
-    const plannedPairs: Array<{
-      src: ResolvedSource;
-      status: NodeIdleStatus;
-      node: NodePublic;
-    }> = [];
+    const plannedPairs: Array<{ src: ResolvedSource; status: NodeIdleStatus; node: NodePublic }> = [];
     const reservedNodeIds: string[] = [];
 
     try {
@@ -6315,12 +6725,45 @@ fi
           }
           const files = this.readStoredAttachmentFiles([src.attachmentId]);
           if (files.length === 0) {
-            throw new Error(`工作表附件文件不存在 (${src.fileName})`);
+            throw new Error(`任务附件文件不存在 (${src.fileName})`);
           }
-          const file = files[0];
+          let file = files[0];
           const scopeMode = tpl?.scope_mode || 'auto';
-          const parsed = extractScopesFromAttachmentBuffer(src.fileName, file.buffer, scopeMode);
+          let parsed = extractScopesFromAttachmentBuffer(src.fileName, file.buffer, scopeMode);
           const fileCredentials = extractCredentialsFromBuffer(src.fileName, file.buffer);
+
+          if (this.assetHub?.isEnabled()) {
+            const preScopeMode = this.assetHub.getMatchMode() === 'root_domain' ? 'root_domain' : 'auto';
+            const preCanon = extractCanonicalTargetsFromBuffer(src.fileName, file.buffer, preScopeMode, {
+              respectSmartSheetFilter: true,
+            });
+            if (preCanon.parsed && preCanon.targets.length > 0) {
+              const preBatchId = `att-dispatch:${src.attachmentId}`;
+              const preClaim = await this.assetHub.claimAcquiredTargets(
+                preCanon.targets.map((t) => ({
+                  target_key: t.key,
+                  display_value: t.display,
+                  scope_kind: t.scope_kind,
+                  source_file: src.fileName,
+                  batch_id: preBatchId,
+                  item_id: src.attachmentId,
+                })),
+                { batchId: preBatchId, sourceFile: src.fileName, mode: 'claimed' },
+              );
+              if (preClaim.usedRemote && preClaim.conflictKeys.size > 0) {
+                const freshTargets = preCanon.targets.filter((t) => !preClaim.conflictKeys.has(t.key));
+                const ownerNote = formatConflictOwnersSummary(preClaim.conflictDetails.values());
+                if (freshTargets.length === 0) {
+                  throw new Error(`所选清单全部目标已被资产去重中心拦截 (${ownerNote || "已命中"})`);
+                }
+                if (freshTargets.length < preCanon.targets.length) {
+                  const rebuilt = buildDeduplicatedAssetFile(src.fileName, freshTargets, fileCredentials);
+                  file = { ...file, name: rebuilt.fileName, buffer: rebuilt.buffer };
+                  parsed = extractScopesFromAttachmentBuffer(file.name, file.buffer, scopeMode);
+                }
+              }
+            }
+          }
 
           const seq = status.next_seq || this.db.computeNextSeqForNode(node.id);
           this.db.allocateNextDispatchSeq();
@@ -6420,15 +6863,51 @@ fi
           if (mergedCredentials.length > 0) body.credentials = mergedCredentials;
           if (llmProfileIds.length > 0) body.llm_profile_ids = llmProfileIds;
 
+          if (parsed.scopes.length > 0) {
+            parsed.scopes = this.filterScopesByGlobalBlocklist(parsed.scopes, src.fileName, node.id, node.name);
+          }
+          await this.taskCleanup?.prepareNodeDiskBeforeDispatch(node);
           const preflight = await this.verifyNodeStillIdleBeforeCreateTask(node, true);
           if (!preflight.idle) {
             throw new Error(`节点已忙碌，已取消下发 (${preflight.reason})`);
           }
-
           const created = await this.artexClient.createTask(node, body);
           const remoteId = String(created.id ?? '');
           if (!remoteId) throw new Error('节点未返回有效任务 ID');
           this.recordRecentDispatchedTask(node.id, remoteId);
+
+          try {
+            const stackScopeMode = this.assetHub?.getMatchMode() === 'root_domain' ? 'root_domain' : 'auto';
+            const rootCanon = extractCanonicalTargetsFromBuffer(src.fileName, file.buffer, stackScopeMode, {
+              respectSmartSheetFilter: true,
+            });
+            if (rootCanon.targets.length > 0) {
+              this.db.recordAssetTargets(
+                rootCanon.targets.map((t) => ({
+                  target_key: t.key,
+                  display_value: t.display,
+                  scope_kind: t.scope_kind,
+                  source_file: src.fileName,
+                  batch_id: `att-dispatch:${src.attachmentId}`,
+                  item_id: src.attachmentId,
+                })),
+                { ttlDays: this.assetHub?.getTtlDays() },
+              );
+              if (this.assetHub?.isEnabled()) {
+                void this.assetHub.confirmDispatchedTargets(
+                  rootCanon.targets.map((t) => t.key),
+                  {
+                    batchId: `att-dispatch:${src.attachmentId}`,
+                    sourceFile: src.fileName,
+                    nodeName: node.name,
+                    remoteTaskId: remoteId,
+                  },
+                );
+              }
+            }
+          } catch {
+            // Best-effort dedup registry recording after successful dispatch
+          }
 
           await this.mirrorAttachmentsToTaskWorkspace(node, remoteId, [file]);
           const createdTs = nowIso();

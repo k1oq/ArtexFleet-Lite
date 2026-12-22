@@ -40,6 +40,7 @@ import type {
 interface LLMHubPageProps {
   nodes: NodePublic[];
   templates: LLMTemplatePublic[];
+  embedded?: boolean;
   onOpenSession?: (nodeId: string, taskId?: string) => void;
   onRefresh: () => Promise<void>;
   notify: (type: 'success' | 'error', msg: string) => void;
@@ -85,7 +86,7 @@ function renderLatencyPill(res: LatencyResult) {
   if (!res.ok) {
     return (
       <span
-        className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] bg-rose-500/10 border border-rose-500/30 text-rose-600 dark:text-rose-400 max-w-[260px] truncate"
+        className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] bg-rose-500/10 border border-rose-500/30 text-rose-600 dark:text-rose-400 max-w-full min-w-0"
         title={res.error || '连接失败'}
       >
         <span className="w-1.5 h-1.5 rounded-full bg-rose-500 shrink-0" />
@@ -113,6 +114,7 @@ function renderLatencyPill(res: LatencyResult) {
 export const LLMHubPage: React.FC<LLMHubPageProps> = ({
   nodes,
   templates,
+  embedded = false,
   onOpenSession,
   onRefresh,
   notify,
@@ -130,6 +132,9 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
   const [quickFetchMeta, setQuickFetchMeta] = useState<string>('');
   const [quickTesting, setQuickTesting] = useState(false);
   const [quickLatency, setQuickLatency] = useState<LatencyResult | null>(null);
+  const [quickMultiMode, setQuickMultiMode] = useState(false);
+  const [quickBatchModels, setQuickBatchModels] = useState<string[]>([]);
+  const [batchImporting, setBatchImporting] = useState(false);
 
   // Saved-row latency map
   const [rowTestingId, setRowTestingId] = useState<string | null>(null);
@@ -166,6 +171,8 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
   const [modalFetchMeta, setModalFetchMeta] = useState('');
   const [modalTesting, setModalTesting] = useState(false);
   const [modalLatency, setModalLatency] = useState<LatencyResult | null>(null);
+  const [modalMultiMode, setModalMultiMode] = useState(false);
+  const [modalBatchModels, setModalBatchModels] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
 
   // Delete confirm & legacy cleanup
@@ -487,6 +494,76 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
     }
   };
 
+  const handleBatchImportModels = async (
+    selectedModels: string[],
+    form: typeof EMPTY_TPL,
+    opts: { isModal: boolean; onClear: () => void },
+  ) => {
+    if (selectedModels.length === 0) {
+      notify('error', '请先选择要导入的模型');
+      return;
+    }
+    if (!form.api_key.trim()) {
+      notify('error', '批量导入为工作模型模板时请填写 API 密钥');
+      return;
+    }
+    setBatchImporting(true);
+    try {
+      const baseNormalized = form.base_url.trim().replace(/\/+$/, '');
+      const existingSet = new Set(
+        templates.map((t) => `${t.format}|${t.base_url.trim().replace(/\/+$/, '')}|${t.model.trim()}`),
+      );
+      let createdCount = 0;
+      let skippedCount = 0;
+      let firstCreated = templates.length === 0;
+      for (const rawModel of selectedModels) {
+        const m = rawModel.trim();
+        if (!m) continue;
+        const dedupKey = `${form.format}|${baseNormalized}|${m}`;
+        if (existingSet.has(dedupKey)) {
+          skippedCount += 1;
+          continue;
+        }
+        await apiFetch('/api/llm-templates', {
+          method: 'POST',
+          body: JSON.stringify({
+            name: m,
+            format: form.format,
+            base_url: form.base_url.trim(),
+            proxy: form.proxy.trim(),
+            model: m,
+            api_key: form.api_key.trim(),
+            is_default: firstCreated,
+            priority: form.priority,
+            streaming: form.streaming,
+            context_window_k: form.context_window_k,
+            max_tokens: form.max_tokens,
+          }),
+        });
+        existingSet.add(dedupKey);
+        firstCreated = false;
+        createdCount += 1;
+      }
+      await onRefresh();
+      opts.onClear();
+      if (opts.isModal && createdCount > 0) {
+        setTplOpen(false);
+      }
+      if (createdCount === 0 && skippedCount > 0) {
+        notify('error', `所选 ${skippedCount} 个模型均已存在，未重复导入`);
+      } else {
+        notify(
+          'success',
+          `已批量导入 ${createdCount} 个工作模型模板${skippedCount > 0 ? `（跳过 ${skippedCount} 个已存在）` : ''}`,
+        );
+      }
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setBatchImporting(false);
+    }
+  };
+
   const handleDelete = async () => {
     if (!confirmDelete) return;
     setDeleting(true);
@@ -583,6 +660,8 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
     setModalModelQuery('');
     setModalFetchMeta('');
     setModalLatency(null);
+    setModalMultiMode(false);
+    setModalBatchModels([]);
     setTplOpen(true);
   };
 
@@ -606,6 +685,8 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
     setModalModelQuery('');
     setModalFetchMeta('');
     setModalLatency(rowLatencyMap[t.id] ?? null);
+    setModalMultiMode(false);
+    setModalBatchModels([]);
     setTplOpen(true);
   };
 
@@ -619,18 +700,24 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
     meta: string;
     selectedModel: string;
     onPick: (m: string) => void;
+    multiMode: boolean;
+    onToggleMultiMode: () => void;
+    batchModels: string[];
+    setBatchModels: React.Dispatch<React.SetStateAction<string[]>>;
+    onBatchImport: () => void;
     onClose: () => void;
   }) => {
     if (opts.models.length === 0) return null;
     const q = opts.query.trim().toLowerCase();
     const filtered = q ? opts.models.filter((m) => m.toLowerCase().includes(q)) : opts.models;
+    const batchSet = new Set(opts.batchModels);
     return (
       <div className="rounded-lg border border-line bg-subtle/60 p-3 space-y-2.5 text-xs">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="text-ink-secondary font-medium">
             可用模型{opts.meta ? <span className="ml-1.5 font-mono text-ink-muted">({opts.meta})</span> : null}
           </span>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {opts.models.length > 6 && (
               <div className="relative w-40">
                 <Search className="w-3 h-3 text-ink-muted absolute left-2 top-1/2 -translate-y-1/2" />
@@ -644,35 +731,92 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
             )}
             <button
               type="button"
+              onClick={opts.onToggleMultiMode}
+              className={`h-7 min-w-[82px] px-2.5 rounded-md border inline-flex items-center justify-center whitespace-nowrap shrink-0 transition-colors ${
+                opts.multiMode
+                  ? 'border-brand bg-brand-soft text-brand-fg font-medium'
+                  : 'border-line bg-surface text-ink-secondary hover:text-ink'
+              }`}
+            >
+              {opts.multiMode ? '退出多选' : '多选导入'}
+            </button>
+            <button
+              type="button"
               onClick={opts.onClose}
-              className="p-1 text-ink-muted hover:text-ink"
+              className="p-1 text-ink-muted hover:text-ink shrink-0"
               title="收起"
             >
               <X className="w-3.5 h-3.5" />
             </button>
           </div>
         </div>
-        <div className="flex flex-wrap gap-1.5 max-h-40 overflow-y-auto">
+        <div className="flex flex-wrap gap-1.5 max-h-44 overflow-y-auto">
           {filtered.map((m) => {
-            const active = opts.selectedModel === m;
+            const active = opts.multiMode ? batchSet.has(m) : opts.selectedModel === m;
             return (
               <button
                 key={m}
                 type="button"
-                onClick={() => opts.onPick(m)}
-                className={`px-2.5 py-1 rounded-md font-mono text-[11px] border inline-flex items-center gap-1 transition-colors ${
+                onClick={() => {
+                  if (opts.multiMode) {
+                    opts.setBatchModels((prev) =>
+                      prev.includes(m) ? prev.filter((x) => x !== m) : [...prev, m],
+                    );
+                  } else {
+                    opts.onPick(m);
+                  }
+                }}
+                className={`px-2.5 py-1 rounded-md font-mono text-[11px] border inline-flex items-center gap-1 transition-colors whitespace-nowrap ${
                   active
                     ? 'bg-primary text-primary-ink border-primary font-medium'
                     : 'bg-surface border-line text-ink-secondary hover:border-brand hover:text-ink'
                 }`}
               >
-                {active && <Check className="w-3 h-3" />}
+                {active && <Check className="w-3 h-3 shrink-0" />}
                 <span>{m}</span>
               </button>
             );
           })}
           {filtered.length === 0 && <span className="text-ink-muted py-1">无匹配模型</span>}
         </div>
+        {opts.multiMode && (
+          <div className="pt-2 border-t border-line flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5 text-[11px] text-ink-muted tabular-nums">
+              <span>已选 {opts.batchModels.length} 个</span>
+              <button
+                type="button"
+                onClick={() => opts.setBatchModels(filtered)}
+                className="text-brand-fg hover:underline whitespace-nowrap"
+              >
+                全选当前 ({filtered.length})
+              </button>
+              {opts.batchModels.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => opts.setBatchModels([])}
+                  className="text-ink-muted hover:text-ink whitespace-nowrap"
+                >
+                  清空
+                </button>
+              )}
+            </div>
+            <button
+              type="button"
+              disabled={batchImporting || opts.batchModels.length === 0}
+              onClick={opts.onBatchImport}
+              className={`h-7 min-w-[132px] px-3 text-xs inline-flex items-center justify-center gap-1.5 whitespace-nowrap tabular-nums shrink-0 ${BTN_PRIMARY}`}
+            >
+              {batchImporting ? (
+                <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+              ) : (
+                <Plus className="w-3 h-3 shrink-0" />
+              )}
+              <span>
+                {batchImporting ? '导入中…' : `一键导入 (${opts.batchModels.length})`}
+              </span>
+            </button>
+          </div>
+        )}
       </div>
     );
   };
@@ -682,8 +826,8 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
       {/* Clean Minimal Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3">
-          <h2 className="text-base font-semibold text-ink">模型</h2>
-          {templates.length > 0 && (
+          {!embedded && <h2 className="text-base font-semibold text-ink">模型</h2>}
+          {(templates.length > 0 || embedded) && (
             <span className="text-xs text-ink-muted tabular-nums">
               已配置 {templates.length} 项 · 在线节点 {readyNodes.length} 台
             </span>
@@ -701,16 +845,16 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
                 void loadTaskLLMs();
               }
             }}
-            className={`px-3 py-2 text-xs inline-flex items-center gap-1.5 ${
+            className={`h-8 min-w-[100px] px-3 text-xs inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 ${
               advancedOpen
                 ? 'rounded-lg border border-brand bg-brand-soft text-brand-fg font-medium'
                 : BTN_SECONDARY
             }`}
           >
-            <SlidersHorizontal className="w-3.5 h-3.5" />
+            <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
             <span>高级选项</span>
             {trippedCount > 0 && (
-              <span className="w-2 h-2 rounded-full bg-amber-500" title={`${trippedCount} 项熔断或降级`} />
+              <span className="w-2 h-2 rounded-full bg-amber-500 shrink-0" title={`${trippedCount} 项熔断或降级`} />
             )}
           </button>
 
@@ -720,17 +864,18 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
                 type="button"
                 disabled={readyNodes.length === 0}
                 onClick={() => void handleBatchSync()}
-                className={`px-3.5 py-2 text-xs inline-flex items-center gap-1.5 ${BTN_SECONDARY}`}
+                className={`h-8 min-w-[148px] px-3 text-xs inline-flex items-center justify-center gap-1.5 whitespace-nowrap tabular-nums shrink-0 ${BTN_SECONDARY}`}
               >
-                <Send className="w-3.5 h-3.5" />
-                同步至全部节点 ({readyNodes.length})
+                <Send className="w-3.5 h-3.5 shrink-0" />
+                <span>同步至全部 ({readyNodes.length})</span>
               </button>
               <button
                 type="button"
                 onClick={openCreateModal}
-                className={`px-3.5 py-2 text-xs inline-flex items-center gap-1.5 ${BTN_PRIMARY}`}
+                className={`h-8 min-w-[96px] px-3 text-xs inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 ${BTN_PRIMARY}`}
               >
-                <Plus className="w-3.5 h-3.5" /> 添加模型
+                <Plus className="w-3.5 h-3.5 shrink-0" />
+                <span>添加模型</span>
               </button>
             </>
           )}
@@ -823,19 +968,22 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
                       void discoverModelsForForm({
                         form: quickForm,
                         setFetching: setQuickFetchingModels,
-                        setModels: setQuickModels,
+                        setModels: (m) => {
+                          setQuickModels(m);
+                          setQuickBatchModels([]);
+                        },
                         setMeta: setQuickFetchMeta,
                         onAutoPick: (m) => setQuickForm((prev) => ({ ...prev, model: m })),
                       })
                     }
-                    className={`px-3 py-2 text-xs inline-flex items-center gap-1.5 shrink-0 ${BTN_SECONDARY}`}
+                    className={`h-9 min-w-[96px] px-3 text-xs inline-flex items-center justify-center gap-1.5 whitespace-nowrap tabular-nums shrink-0 ${BTN_SECONDARY}`}
                   >
                     {quickFetchingModels ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
                     ) : (
-                      <Download className="w-3.5 h-3.5" />
+                      <Download className="w-3.5 h-3.5 shrink-0" />
                     )}
-                    {quickFetchingModels ? '获取中…' : '获取模型'}
+                    <span>{quickFetchingModels ? '拉取中…' : '拉取模型'}</span>
                   </button>
                 </div>
 
@@ -849,6 +997,18 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
                     setQuickForm((prev) => ({ ...prev, model: m }));
                     setQuickLatency(null);
                   },
+                  multiMode: quickMultiMode,
+                  onToggleMultiMode: () => setQuickMultiMode((v) => !v),
+                  batchModels: quickBatchModels,
+                  setBatchModels: setQuickBatchModels,
+                  onBatchImport: () =>
+                    void handleBatchImportModels(quickBatchModels, quickForm, {
+                      isModal: false,
+                      onClear: () => {
+                        setQuickBatchModels([]);
+                        setQuickMultiMode(false);
+                      },
+                    }),
                   onClose: () => setQuickModels([]),
                 })}
               </div>
@@ -944,10 +1104,14 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
                         setResult: setQuickLatency,
                       })
                     }
-                    className={`px-3.5 py-2 text-xs inline-flex items-center gap-1.5 ${BTN_SECONDARY}`}
+                    className={`h-9 min-w-[96px] px-3 text-xs inline-flex items-center justify-center gap-1.5 whitespace-nowrap tabular-nums shrink-0 ${BTN_SECONDARY}`}
                   >
-                    {quickTesting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Gauge className="w-3.5 h-3.5" />}
-                    {quickTesting ? '检测中…' : '测试延迟'}
+                    {quickTesting ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                    ) : (
+                      <Gauge className="w-3.5 h-3.5 shrink-0" />
+                    )}
+                    <span>{quickTesting ? '检测中…' : '测试延迟'}</span>
                   </button>
                   {quickLatency && renderLatencyPill(quickLatency)}
                 </div>
@@ -958,7 +1122,7 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
                       type="button"
                       disabled={saving}
                       onClick={(e) => void handleQuickSave(e, false)}
-                      className={`px-3.5 py-2 text-xs ${BTN_SECONDARY}`}
+                      className={`h-9 min-w-[84px] px-3 text-xs inline-flex items-center justify-center whitespace-nowrap shrink-0 ${BTN_SECONDARY}`}
                     >
                       仅保存
                     </button>
@@ -966,14 +1130,16 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
                   <button
                     type="submit"
                     disabled={saving}
-                    className={`px-4 py-2 text-xs inline-flex items-center gap-1.5 ${BTN_PRIMARY}`}
+                    className={`h-9 ${readyNodes.length > 0 ? 'min-w-[132px]' : 'min-w-[84px]'} px-3.5 text-xs inline-flex items-center justify-center gap-1.5 whitespace-nowrap tabular-nums shrink-0 ${BTN_PRIMARY}`}
                   >
-                    <Send className="w-3.5 h-3.5" />
-                    {saving
-                      ? '保存中…'
-                      : readyNodes.length > 0
-                        ? `保存并同步 (${readyNodes.length})`
-                        : '保存'}
+                    <Send className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      {saving
+                        ? '保存中…'
+                        : readyNodes.length > 0
+                          ? `保存并同步 (${readyNodes.length})`
+                          : '保存'}
+                    </span>
                   </button>
                 </div>
               </div>
@@ -1038,20 +1204,24 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
                               type="button"
                               disabled={testingThis}
                               onClick={() => void handleRowLatencyTest(t)}
-                              className={`px-2.5 py-1 text-xs inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+                              className={`h-7 min-w-[76px] px-2.5 text-xs inline-flex items-center justify-center gap-1 whitespace-nowrap tabular-nums shrink-0 ${BTN_SECONDARY}`}
                               title="测试模型响应延迟"
                             >
-                              {testingThis ? <Loader2 className="w-3 h-3 animate-spin" /> : <Gauge className="w-3 h-3" />}
-                              测速
+                              {testingThis ? (
+                                <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                              ) : (
+                                <Gauge className="w-3 h-3 shrink-0" />
+                              )}
+                              <span>{testingThis ? '检测中…' : '测速'}</span>
                             </button>
                             <button
                               type="button"
                               disabled={readyNodes.length === 0}
                               onClick={() => void handleBatchSync([t.id])}
-                              className={`px-2.5 py-1 text-xs inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+                              className={`h-7 min-w-[68px] px-2.5 text-xs inline-flex items-center justify-center gap-1 whitespace-nowrap shrink-0 ${BTN_SECONDARY}`}
                               title="同步至全部在线节点"
                             >
-                              <Send className="w-3 h-3" /> 同步
+                              <Send className="w-3 h-3 shrink-0" /> 同步
                             </button>
                             <button
                               type="button"
@@ -1232,16 +1402,16 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
               <button
                 type="button"
                 onClick={() => void previewCleanup()}
-                className={`px-3 py-1.5 text-xs inline-flex items-center gap-1.5 ${BTN_SECONDARY}`}
+                className={`h-8 min-w-[96px] px-3 text-xs inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 ${BTN_SECONDARY}`}
               >
-                <Trash2 className="w-3.5 h-3.5" /> 清理旧模板
+                <Trash2 className="w-3.5 h-3.5 shrink-0" /> 清理旧模板
               </button>
               <button
                 type="button"
                 onClick={() => void loadTelemetry()}
-                className={`px-3 py-1.5 text-xs inline-flex items-center gap-1.5 ${BTN_SECONDARY}`}
+                className={`h-8 min-w-[92px] px-3 text-xs inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 ${BTN_SECONDARY}`}
               >
-                <RefreshCw className={`w-3.5 h-3.5 ${loadingTelemetry ? 'animate-spin' : ''}`} /> 刷新状态
+                <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${loadingTelemetry ? 'animate-spin' : ''}`} /> 刷新状态
               </button>
             </div>
           </div>
@@ -1380,9 +1550,9 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
                     <button
                       type="button"
                       onClick={() => void loadTaskLLMs()}
-                      className={`px-3 py-1.5 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+                      className={`h-8 min-w-[76px] px-3 inline-flex items-center justify-center gap-1 whitespace-nowrap shrink-0 ${BTN_SECONDARY}`}
                     >
-                      <RefreshCw className={`w-3.5 h-3.5 ${loadingTasks ? 'animate-spin' : ''}`} /> 刷新
+                      <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${loadingTasks ? 'animate-spin' : ''}`} /> 刷新
                     </button>
                   </div>
                 </div>
@@ -1437,14 +1607,16 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
                       type="button"
                       disabled={switchingTasks || selectedTaskList.length === 0}
                       onClick={() => void handleBatchSwitchTaskLLMs()}
-                      className={`px-3.5 py-1.5 inline-flex items-center gap-1.5 ${BTN_PRIMARY}`}
+                      className={`h-8 min-w-[120px] px-3.5 inline-flex items-center justify-center gap-1.5 whitespace-nowrap tabular-nums shrink-0 ${BTN_PRIMARY}`}
                     >
-                      <Send className="w-3.5 h-3.5" />
-                      {switchingTasks
-                        ? '切换中...'
-                        : batchTaskTplIds.length === 0
-                          ? `恢复默认 (${selectedTaskList.length})`
-                          : `切换模型 (${selectedTaskList.length})`}
+                      <Send className="w-3.5 h-3.5 shrink-0" />
+                      <span>
+                        {switchingTasks
+                          ? '切换中…'
+                          : batchTaskTplIds.length === 0
+                            ? `恢复默认 (${selectedTaskList.length})`
+                            : `切换模型 (${selectedTaskList.length})`}
+                      </span>
                     </button>
                   </div>
                 </div>
@@ -1601,8 +1773,69 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
         open={tplOpen}
         onClose={() => setTplOpen(false)}
         title={editingId ? '编辑模型' : '添加模型'}
+        fixedHeight="h-[76vh] max-h-[680px]"
+        footer={
+          <div className="flex flex-nowrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2 min-w-0 flex-1 overflow-hidden">
+              <button
+                type="button"
+                disabled={modalTesting}
+                onClick={() =>
+                  void testLatencyForForm({
+                    form: tplForm,
+                    templateId: editingId,
+                    setTesting: setModalTesting,
+                    setResult: setModalLatency,
+                  })
+                }
+                className={`h-9 min-w-[96px] px-3 text-xs inline-flex items-center justify-center gap-1.5 whitespace-nowrap tabular-nums shrink-0 ${BTN_SECONDARY}`}
+              >
+                {modalTesting ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                ) : (
+                  <Gauge className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span>{modalTesting ? '检测中…' : '测试延迟'}</span>
+              </button>
+              {modalLatency && (
+                <div className="min-w-0 flex-1 flex items-center overflow-hidden">
+                  {renderLatencyPill(modalLatency)}
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setTplOpen(false)}
+                className={`h-9 min-w-[68px] px-3 text-xs inline-flex items-center justify-center whitespace-nowrap shrink-0 ${BTN_SECONDARY}`}
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                form="llm-tpl-form"
+                disabled={saving}
+                className={`h-9 min-w-[84px] px-3 text-xs inline-flex items-center justify-center whitespace-nowrap tabular-nums shrink-0 ${readyNodes.length > 0 ? BTN_SECONDARY : BTN_PRIMARY}`}
+              >
+                {saving ? '保存中…' : '保存'}
+              </button>
+              {readyNodes.length > 0 && (
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={(e) => void handleModalSave(e, true)}
+                  className={`h-9 min-w-[116px] px-3 text-xs inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 ${BTN_PRIMARY}`}
+                >
+                  <Send className="w-3.5 h-3.5 shrink-0" />
+                  <span>保存并同步</span>
+                </button>
+              )}
+            </div>
+          </div>
+        }
       >
-        <form onSubmit={(e) => void handleModalSave(e, false)} className="space-y-3.5 text-sm">
+        <form id="llm-tpl-form" onSubmit={(e) => void handleModalSave(e, false)} className="space-y-3.5 text-sm">
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div className="sm:col-span-2">
               <label className="block text-xs text-ink-muted mb-1">API 地址</label>
@@ -1672,19 +1905,22 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
                     form: tplForm,
                     templateId: editingId,
                     setFetching: setModalFetchingModels,
-                    setModels: setModalModels,
+                    setModels: (m) => {
+                      setModalModels(m);
+                      setModalBatchModels([]);
+                    },
                     setMeta: setModalFetchMeta,
                     onAutoPick: (m) => setTplForm((prev) => ({ ...prev, model: m })),
                   })
                 }
-                className={`px-3 py-2 text-xs inline-flex items-center gap-1.5 shrink-0 ${BTN_SECONDARY}`}
+                className={`h-9 min-w-[96px] px-3 text-xs inline-flex items-center justify-center gap-1.5 whitespace-nowrap tabular-nums shrink-0 ${BTN_SECONDARY}`}
               >
                 {modalFetchingModels ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
                 ) : (
-                  <Download className="w-3.5 h-3.5" />
+                  <Download className="w-3.5 h-3.5 shrink-0" />
                 )}
-                {modalFetchingModels ? '获取中…' : '获取模型'}
+                <span>{modalFetchingModels ? '拉取中…' : '拉取模型'}</span>
               </button>
             </div>
 
@@ -1698,6 +1934,18 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
                 setTplForm((prev) => ({ ...prev, model: m }));
                 setModalLatency(null);
               },
+              multiMode: modalMultiMode,
+              onToggleMultiMode: () => setModalMultiMode((v) => !v),
+              batchModels: modalBatchModels,
+              setBatchModels: setModalBatchModels,
+              onBatchImport: () =>
+                void handleBatchImportModels(modalBatchModels, tplForm, {
+                  isModal: true,
+                  onClear: () => {
+                    setModalBatchModels([]);
+                    setModalMultiMode(false);
+                  },
+                }),
               onClose: () => setModalModels([]),
             })}
           </div>
@@ -1779,67 +2027,19 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
               </div>
             )}
           </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-line">
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                disabled={modalTesting}
-                onClick={() =>
-                  void testLatencyForForm({
-                    form: tplForm,
-                    templateId: editingId,
-                    setTesting: setModalTesting,
-                    setResult: setModalLatency,
-                  })
-                }
-                className={`px-3 py-2 text-xs inline-flex items-center gap-1.5 ${BTN_SECONDARY}`}
-              >
-                {modalTesting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Gauge className="w-3.5 h-3.5" />}
-                {modalTesting ? '检测中…' : '测试延迟'}
-              </button>
-              {modalLatency && renderLatencyPill(modalLatency)}
-            </div>
-
-            <div className="flex items-center gap-2">
-              <button type="button" onClick={() => setTplOpen(false)} className={`px-3.5 py-2 text-xs ${BTN_SECONDARY}`}>
-                取消
-              </button>
-              <button
-                type="submit"
-                disabled={saving}
-                className={`px-3.5 py-2 text-xs ${readyNodes.length > 0 ? BTN_SECONDARY : BTN_PRIMARY}`}
-              >
-                {saving ? '保存中…' : '保存'}
-              </button>
-              {readyNodes.length > 0 && (
-                <button
-                  type="button"
-                  disabled={saving}
-                  onClick={(e) => void handleModalSave(e, true)}
-                  className={`px-3.5 py-2 text-xs inline-flex items-center gap-1.5 ${BTN_PRIMARY}`}
-                >
-                  <Send className="w-3.5 h-3.5" /> 保存并同步
-                </button>
-              )}
-            </div>
-          </div>
         </form>
       </Modal>
 
-      <Modal open={Boolean(cleanup)} onClose={() => { if (!cleaning) setCleanup(null); }} title="清理旧模板">
-        {cleanup && (
-          <div className="space-y-4 text-sm">
-            <p className="break-all">保留网关 {cleanup.gateway} 下的模板，以下 {cleanup.legacy.length} 个旧模板将被删除：</p>
-            <ul className="max-h-64 overflow-y-auto list-disc pl-5 break-all">
-              {cleanup.legacy.map((template) => (
-                <li key={template.id}>{template.name}</li>
-              ))}
-            </ul>
+      <Modal
+        open={Boolean(cleanup)}
+        onClose={() => { if (!cleaning) setCleanup(null); }}
+        title="清理旧模板"
+        footer={
+          cleanup ? (
             <div className="flex justify-end gap-2">
               <button
                 type="button"
-                className={`px-4 py-2 ${BTN_SECONDARY}`}
+                className={`h-9 min-w-[80px] px-4 inline-flex items-center justify-center whitespace-nowrap shrink-0 ${BTN_SECONDARY}`}
                 disabled={cleaning}
                 onClick={() => setCleanup(null)}
               >
@@ -1847,13 +2047,24 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
               </button>
               <button
                 type="button"
-                className="px-4 py-2 rounded-lg bg-rose-600 text-white disabled:opacity-50"
+                className="h-9 min-w-[96px] px-4 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-medium inline-flex items-center justify-center whitespace-nowrap shrink-0 disabled:opacity-50"
                 disabled={cleaning}
                 onClick={() => void confirmCleanup()}
               >
                 {cleaning ? '清理中…' : '确认删除'}
               </button>
             </div>
+          ) : undefined
+        }
+      >
+        {cleanup && (
+          <div className="space-y-4 text-sm">
+            <p className="break-all">保留网关 {cleanup.gateway} 下的模板，以下 {cleanup.legacy.length} 个旧模板将被删除：</p>
+            <ul className="max-h-64 overflow-y-auto list-disc pl-5 break-all scrollbar-stable">
+              {cleanup.legacy.map((template) => (
+                <li key={template.id}>{template.name}</li>
+              ))}
+            </ul>
           </div>
         )}
       </Modal>

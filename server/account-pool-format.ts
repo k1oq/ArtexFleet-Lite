@@ -90,14 +90,43 @@ function normalizePlanBadge(raw: unknown): string {
   const s = String(raw || '').trim();
   if (!s) return '';
   const low = s.toLowerCase();
-  if (low === 'pro' || low === 'chatgpt_pro') return 'Pro';
-  if (low === 'plus' || low === 'chatgpt_plus') return 'Plus';
-  if (low === 'team' || low === 'chatgpt_team') return 'Team';
-  if (low === 'enterprise') return 'Enterprise';
-  if (low === 'max' || low === 'claude_max' || low === 'max_5x' || low === 'max_20x') {
-    return low.includes('20x') ? 'Max 20x' : low.includes('5x') ? 'Max 5x' : 'Max';
+  if (low === 'default_claude_max_20x' || low === 'claude_max_20x' || low === 'max_20x' || low === 'max 20x') {
+    return 'Max 20x';
   }
-  if (low === 'free') return 'Free';
+  if (low === 'default_claude_max_5x' || low === 'claude_max_5x' || low === 'max_5x' || low === 'max 5x') {
+    return 'Max 5x';
+  }
+  if (low === 'default_claude_max' || low === 'claude_max' || low === 'max') return 'Max';
+  if (low === 'default_claude_pro' || low === 'claude_pro' || low === 'pro' || low === 'chatgpt_pro') return 'Pro';
+  if (low === 'plus' || low === 'chatgpt_plus') return 'Plus';
+  if (low === 'go' || low === 'chatgpt_go') return 'Go';
+  if (low === 'edu' || low === 'chatgpt_edu') return 'Edu';
+  if (low === 'claude_team' || low === 'team' || low === 'chatgpt_team') return 'Team';
+  if (low === 'claude_enterprise' || low === 'enterprise' || low === 'enterprise-tier') return 'Enterprise';
+  if (
+    low === 'g1-ultra-tier' ||
+    low === 'ai_ultra' ||
+    low === 'ai ultra' ||
+    low === 'google_ai_ultra' ||
+    low === 'ultra'
+  ) {
+    return 'AI Ultra';
+  }
+  if (low === 'g1-pro-tier' || low === 'ai_pro' || low === 'ai pro' || low === 'google_ai_pro') {
+    return 'AI Pro';
+  }
+  if (low === 'standard-tier' || low === 'gcp standard' || low === 'gcp_standard') {
+    return 'GCP Standard';
+  }
+  if (
+    low === 'free' ||
+    low === 'free-tier' ||
+    low === 'legacy-tier' ||
+    low === 'claude_free' ||
+    low === 'default_claude_free'
+  ) {
+    return 'Free';
+  }
   if (low === 'consumer') return 'consumer';
   return s;
 }
@@ -305,7 +334,16 @@ export function parseAccountCredential(c: SupplyCredentialLike): ParsedAccountCr
       accountId = String(obj.account_uuid || oauth.account_uuid || obj.organization_uuid || '').trim();
       planType =
         planType ||
-        normalizePlanBadge(oauth.subscriptionType || oauth.subscription_type || obj.subscriptionType || '');
+        normalizePlanBadge(
+          oauth.rateLimitTier ||
+            oauth.rate_limit_tier ||
+            obj.rateLimitTier ||
+            obj.rate_limit_tier ||
+            oauth.subscriptionType ||
+            oauth.subscription_type ||
+            obj.subscriptionType ||
+            '',
+        );
       if (typeof oauth.expiresAt === 'number' && Number.isFinite(oauth.expiresAt) && oauth.expiresAt > 0) {
         const ms = oauth.expiresAt > 1e12 ? oauth.expiresAt : oauth.expiresAt * 1000;
         expiry = new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');

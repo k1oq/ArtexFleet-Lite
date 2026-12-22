@@ -1,11 +1,12 @@
 import type { ArtexClient } from './artex-client.js';
-import type { FleetDB } from './db.js';
+import { DEFAULT_DISK_AUTO_CLEANUP_CONFIG, type FleetDB } from './db.js';
 import { computeCredentialTagKey, extractCredentialsAndKeys } from './phase3.js';
 import { countFindingsFromReportMarkdown } from './reports.js';
 import { SSHConnection, shellQuote } from './ssh.js';
 import type {
   AggregatedCredentialItem,
   ArchivedActivityRecord,
+  DiskAutoCleanupRunSummary,
   NodeDiskCleanupResult,
   NodeDiskHealthItem,
   NodePublic,
@@ -14,6 +15,7 @@ import type {
   SafeDeleteRescuedCredential,
   SafeDeleteTaskPreflightItem,
   SafeDeleteTaskTarget,
+  SystemDiskResponse,
 } from './types.js';
 
 const ACTIVE_PROTECTED_STATUSES = new Set([
@@ -484,17 +486,30 @@ export function parseRemoteTaskDiskScanOutput(
   };
 }
 
-export function buildNodeDiskHealthScript(deployDir: string, sessionExpireDays = 2): string {
+export function buildNodeDiskHealthScript(
+  deployDir: string,
+  sessionExpireDays = 2,
+  finishedTaskRetentionHours = 24,
+  protectedTaskIds: string[] = [],
+): string {
   const safeDir = sanitizeRemoteDeployDir(deployDir);
   const days = Math.max(1, Math.min(90, Math.floor(sessionExpireDays)));
+  const retentionHours = Math.max(1, Math.min(720, Math.round(finishedTaskRetentionHours || 24)));
+  const cleanProtected = Array.from(
+    new Set((protectedTaskIds || []).map((id) => String(id).trim()).filter((id) => SAFE_NUMERIC_TASK_ID_RE.test(id))),
+  );
 
   const pyScript = `
-import json, os, re, shutil, subprocess, time
+import json, os, re, shutil, subprocess, sys, time
 
 base_dir = ${JSON.stringify(safeDir)}
 expire_days = ${days}
+retention_hours = ${retentionHours}
+master_protected = set(${JSON.stringify(cleanProtected)})
+ACTIVE_STATUSES = {"running", "in_progress", "active", "created", "starting", "queued", "pending", "paused", "pausing"}
 now = time.time()
 cutoff = now - expire_days * 86400
+task_cutoff = now - retention_hours * 3600
 
 def parse_size(raw):
     if not raw:
@@ -518,7 +533,17 @@ def du_bytes(path):
         out = subprocess.check_output(["du", "-sb", path], stderr=subprocess.DEVNULL, text=True, timeout=15)
         return int(out.split()[0])
     except Exception:
-        return 0
+        total = 0
+        try:
+            for r, _, fs in os.walk(path):
+                for fn in fs:
+                    try:
+                        total += os.lstat(os.path.join(r, fn)).st_size
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return total
 
 def disk_stats_root():
     if hasattr(os, "statvfs"):
@@ -551,6 +576,57 @@ def latest_mtime(path):
             pass
     return newest
 
+def load_pg_tasks():
+    pg_tasks = {}
+    pg_active = set()
+    if sys.platform == "win32" or not shutil.which("docker"):
+        return False, pg_tasks, pg_active
+    try:
+        pgc = subprocess.check_output(
+            "docker ps --format '{{.Names}}' | grep -i postgres | head -n 1",
+            shell=True, text=True, timeout=8, stderr=subprocess.DEVNULL
+        ).strip()
+        if not pgc:
+            return False, pg_tasks, pg_active
+        queries = [
+            'SELECT id, status, paused, queued, COALESCE(EXTRACT(EPOCH FROM COALESCE(completed_at, updated_at, created_at))::bigint, 0) FROM tasks;',
+            'SELECT id, status, false, false, COALESCE(EXTRACT(EPOCH FROM COALESCE(updated_at, created_at))::bigint, 0) FROM tasks;',
+        ]
+        raw = None
+        for q in queries:
+            try:
+                raw = subprocess.check_output(
+                    ["docker", "exec", pgc, "psql", "-U", "artex", "-d", "artex", "-At", "-F", "|", "-c", q],
+                    text=True, timeout=10, stderr=subprocess.DEVNULL
+                )
+                break
+            except Exception:
+                continue
+        if raw is None:
+            return False, pg_tasks, pg_active
+        for line in raw.splitlines():
+            parts = line.split("|")
+            if len(parts) < 2:
+                continue
+            tid = parts[0].strip()
+            if not tid.isdigit():
+                continue
+            st = parts[1].strip().lower()
+            is_paused = len(parts) > 2 and parts[2].strip().lower() in ("t", "true", "1")
+            is_queued = len(parts) > 3 and parts[3].strip().lower() in ("t", "true", "1")
+            ts_val = 0
+            if len(parts) > 4:
+                try:
+                    ts_val = int(float(parts[4].strip() or "0"))
+                except ValueError:
+                    ts_val = 0
+            pg_tasks[tid] = {"status": st, "ts": ts_val}
+            if st in ACTIVE_STATUSES or not st or is_paused or is_queued:
+                pg_active.add(tid)
+        return True, pg_tasks, pg_active
+    except Exception:
+        return False, pg_tasks, pg_active
+
 total_b, used_b, avail_b, used_pct = disk_stats_root()
 
 tasks_dir = os.path.join(base_dir, "data", "tasks")
@@ -560,9 +636,26 @@ trans_dir = os.path.join(base_dir, "data", "transcripts")
 
 tasks_bytes = du_bytes(tasks_dir)
 tasks_dir_count = 0
+tasks_reclaimable_bytes = 0
+tasks_reclaimable_count = 0
+pg_ok, pg_tasks, pg_active = load_pg_tasks()
+protected = master_protected | pg_active
+
 if os.path.isdir(tasks_dir):
     try:
-        tasks_dir_count = len([x for x in os.listdir(tasks_dir) if os.path.isdir(os.path.join(tasks_dir, x))])
+        for name in os.listdir(tasks_dir):
+            fp = os.path.join(tasks_dir, name)
+            if not os.path.isdir(fp) or os.path.islink(fp):
+                continue
+            tasks_dir_count += 1
+            if not pg_ok or not name.isdigit() or name in protected:
+                continue
+            dir_mt = latest_mtime(fp)
+            pg_ts = pg_tasks.get(name, {}).get("ts", 0)
+            ref_ts = max(dir_mt, pg_ts)
+            if ref_ts < task_cutoff and (now - dir_mt) >= 600:
+                tasks_reclaimable_count += 1
+                tasks_reclaimable_bytes += du_bytes(fp)
     except OSError:
         pass
 
@@ -572,7 +665,7 @@ sessions_old_count = 0
 if os.path.isdir(sessions_dir):
     try:
         for name in os.listdir(sessions_dir):
-            if not name.startswith("conv-"):
+            if not (name.startswith("conv-") or name.startswith("fleet-f-")):
                 continue
             fp = os.path.join(sessions_dir, name)
             try:
@@ -627,6 +720,8 @@ print(json.dumps({
     "disk_used_pct": used_pct,
     "tasks_bytes": tasks_bytes,
     "tasks_dir_count": tasks_dir_count,
+    "tasks_reclaimable_bytes": tasks_reclaimable_bytes,
+    "tasks_reclaimable_count": tasks_reclaimable_count,
     "sessions_bytes": sessions_bytes,
     "sessions_old_bytes": sessions_old_bytes,
     "sessions_old_count": sessions_old_count,
@@ -649,19 +744,40 @@ export function buildNodeDiskCleanupScript(
     pruneUnusedVolumes: boolean;
     pruneExpiredSessions: boolean;
     sessionExpireDays: number;
+    pruneFinishedTasks?: boolean;
+    finishedTaskRetentionHours?: number;
+    highWatermarkPct?: number;
+    protectedTaskIds?: string[];
   },
 ): string {
   const safeDir = sanitizeRemoteDeployDir(deployDir);
   const days = Math.max(1, Math.min(90, Math.floor(opts.sessionExpireDays || 2)));
+  const pruneFinishedTasks = Boolean(opts.pruneFinishedTasks);
+  const retentionHours = Math.max(1, Math.min(720, Math.round(opts.finishedTaskRetentionHours || 24)));
+  const rawWatermark = Number(opts.highWatermarkPct ?? 0);
+  const highWatermarkPct =
+    Number.isFinite(rawWatermark) && rawWatermark > 0 ? Math.max(50, Math.min(95, Math.round(rawWatermark))) : 0;
+  const cleanProtected = Array.from(
+    new Set(
+      (opts.protectedTaskIds || [])
+        .map((id) => String(id).trim())
+        .filter((id) => SAFE_NUMERIC_TASK_ID_RE.test(id)),
+    ),
+  );
 
   const pyScript = `
-import json, os, shutil, subprocess, time
+import json, os, shutil, subprocess, sys, time
 
 base_dir = ${JSON.stringify(safeDir)}
 prune_images = ${opts.pruneDockerImages ? 'True' : 'False'}
 prune_vols = ${opts.pruneUnusedVolumes ? 'True' : 'False'}
 prune_sessions = ${opts.pruneExpiredSessions ? 'True' : 'False'}
+prune_finished_tasks = ${pruneFinishedTasks ? 'True' : 'False'}
 expire_days = ${days}
+retention_hours = ${retentionHours}
+high_watermark_pct = ${highWatermarkPct}
+master_protected = set(${JSON.stringify(cleanProtected)})
+ACTIVE_STATUSES = {"running", "in_progress", "active", "created", "starting", "queued", "pending", "paused", "pausing"}
 
 def disk_stats():
     if hasattr(os, "statvfs"):
@@ -674,6 +790,25 @@ def disk_stats():
     denom = used_b + avail_b
     pct = round((used_b / denom) * 100, 1) if denom > 0 else 0.0
     return used_b, avail_b, pct
+
+def du_bytes(path):
+    if not os.path.exists(path):
+        return 0
+    try:
+        out = subprocess.check_output(["du", "-sb", path], stderr=subprocess.DEVNULL, text=True, timeout=15)
+        return int(out.split()[0])
+    except Exception:
+        total = 0
+        try:
+            for r, _, fs in os.walk(path):
+                for fn in fs:
+                    try:
+                        total += os.lstat(os.path.join(r, fn)).st_size
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return total
 
 def latest_mtime(path):
     try:
@@ -693,10 +828,108 @@ def latest_mtime(path):
             pass
     return newest
 
+def load_pg_tasks():
+    pg_tasks = {}
+    pg_active = set()
+    if sys.platform == "win32" or not shutil.which("docker"):
+        return False, pg_tasks, pg_active
+    try:
+        pgc = subprocess.check_output(
+            "docker ps --format '{{.Names}}' | grep -i postgres | head -n 1",
+            shell=True, text=True, timeout=8, stderr=subprocess.DEVNULL
+        ).strip()
+        if not pgc:
+            return False, pg_tasks, pg_active
+        queries = [
+            'SELECT id, status, paused, queued, COALESCE(EXTRACT(EPOCH FROM COALESCE(completed_at, updated_at, created_at))::bigint, 0) FROM tasks;',
+            'SELECT id, status, false, false, COALESCE(EXTRACT(EPOCH FROM COALESCE(updated_at, created_at))::bigint, 0) FROM tasks;',
+        ]
+        raw = None
+        for q in queries:
+            try:
+                raw = subprocess.check_output(
+                    ["docker", "exec", pgc, "psql", "-U", "artex", "-d", "artex", "-At", "-F", "|", "-c", q],
+                    text=True, timeout=10, stderr=subprocess.DEVNULL
+                )
+                break
+            except Exception:
+                continue
+        if raw is None:
+            return False, pg_tasks, pg_active
+        for line in raw.splitlines():
+            parts = line.split("|")
+            if len(parts) < 2:
+                continue
+            tid = parts[0].strip()
+            if not tid.isdigit():
+                continue
+            st = parts[1].strip().lower()
+            is_paused = len(parts) > 2 and parts[2].strip().lower() in ("t", "true", "1")
+            is_queued = len(parts) > 3 and parts[3].strip().lower() in ("t", "true", "1")
+            ts_val = 0
+            if len(parts) > 4:
+                try:
+                    ts_val = int(float(parts[4].strip() or "0"))
+                except ValueError:
+                    ts_val = 0
+            pg_tasks[tid] = {"status": st, "ts": ts_val}
+            if st in ACTIVE_STATUSES or not st or is_paused or is_queued:
+                pg_active.add(tid)
+        return True, pg_tasks, pg_active
+    except Exception:
+        return False, pg_tasks, pg_active
+
 before_used, before_avail, before_pct = disk_stats()
 docker_images_pruned = False
 removed_vols = []
 removed_sessions = 0
+removed_tasks = []
+high_watermark_triggered = False
+
+if prune_finished_tasks or high_watermark_pct >= 50:
+    tasks_dir = os.path.join(base_dir, "data", "tasks")
+    pg_ok, pg_tasks, pg_active = load_pg_tasks()
+    protected = master_protected | pg_active
+    now = time.time()
+    task_cutoff = now - retention_hours * 3600
+    remaining_candidates = []
+    if pg_ok and os.path.isdir(tasks_dir):
+        try:
+            for name in sorted(os.listdir(tasks_dir)):
+                if not name.isdigit() or name in protected:
+                    continue
+                fp = os.path.join(tasks_dir, name)
+                if not os.path.isdir(fp) or os.path.islink(fp):
+                    continue
+                dir_mt = latest_mtime(fp)
+                pg_ts = pg_tasks.get(name, {}).get("ts", 0)
+                ref_ts = max(dir_mt, pg_ts)
+                if prune_finished_tasks and ref_ts < task_cutoff and (now - dir_mt) >= 600:
+                    shutil.rmtree(fp, ignore_errors=True)
+                    removed_tasks.append(name)
+                elif (now - dir_mt) >= 900:
+                    remaining_candidates.append((name, fp, ref_ts))
+        except OSError:
+            pass
+
+    if pg_ok and high_watermark_pct >= 50 and remaining_candidates:
+        _, _, cur_pct = disk_stats()
+        if cur_pct >= high_watermark_pct:
+            target_pct = max(50, high_watermark_pct - 15)
+            scored = []
+            for name, fp, ref_ts in remaining_candidates:
+                sz = du_bytes(fp)
+                # Prefer evicting huge finished task dirs (>=200MB) first to drop watermark fast, then oldest
+                scored.append((0 if sz >= 200 * 1024 * 1024 else 1, -sz if sz >= 200 * 1024 * 1024 else ref_ts, name, fp))
+            scored.sort()
+            for _, _, name, fp in scored:
+                _, _, cur_pct = disk_stats()
+                if cur_pct < target_pct:
+                    break
+                if os.path.isdir(fp):
+                    shutil.rmtree(fp, ignore_errors=True)
+                    removed_tasks.append(name)
+                    high_watermark_triggered = True
 
 if prune_images:
     try:
@@ -729,20 +962,35 @@ if prune_vols:
 if prune_sessions:
     sessions_dir = os.path.join(base_dir, "data", "sessions")
     cutoff = time.time() - expire_days * 86400
+    staging_cutoff = time.time() - min(expire_days * 86400, 7200)
     if os.path.isdir(sessions_dir):
         try:
             for name in os.listdir(sessions_dir):
-                if not name.startswith("conv-"):
+                if not (name.startswith("conv-") or name.startswith("fleet-f-")):
                     continue
                 fp = os.path.join(sessions_dir, name)
+                c_ref = staging_cutoff if name.startswith("fleet-f-") else cutoff
                 try:
-                    if latest_mtime(fp) < cutoff:
+                    if latest_mtime(fp) < c_ref:
                         if os.path.isdir(fp) and not os.path.islink(fp):
                             shutil.rmtree(fp, ignore_errors=True)
                             removed_sessions += 1
                         elif os.path.isfile(fp):
                             os.unlink(fp)
                             removed_sessions += 1
+                except OSError:
+                    pass
+        except OSError:
+            pass
+    del_staging_dir = os.path.join(base_dir, "data", ".delete-staging")
+    if os.path.isdir(del_staging_dir):
+        del_cutoff = time.time() - 3600
+        try:
+            for name in os.listdir(del_staging_dir):
+                fp = os.path.join(del_staging_dir, name)
+                try:
+                    if latest_mtime(fp) < del_cutoff:
+                        shutil.rmtree(fp, ignore_errors=True)
                 except OSError:
                     pass
         except OSError:
@@ -759,7 +1007,9 @@ print(json.dumps({
     "reclaimed_bytes": reclaimed,
     "docker_images_pruned": docker_images_pruned,
     "docker_volumes_removed": removed_vols,
-    "expired_sessions_removed": removed_sessions
+    "expired_sessions_removed": removed_sessions,
+    "finished_tasks_removed": removed_tasks,
+    "high_watermark_triggered": high_watermark_triggered
 }, ensure_ascii=False))
 `.trim();
 
@@ -789,15 +1039,199 @@ export class TaskCleanupManager {
   private readonly db: FleetDB;
   private readonly artexClient: ArtexClient;
   private execOnNodeFn: RemoteSshExecFn;
+  private hasCustomExecRunner = false;
+  private defaultGetActiveCredentialsFn?: (nodeId?: string, taskId?: string) => Promise<AggregatedCredentialItem[]>;
+  private defaultAfterRescueSavedFn?: (nodeIds: string[]) => void;
+  private readonly preDispatchLastCheckMs = new Map<string, number>();
 
   constructor(db: FleetDB, artexClient: ArtexClient, execOnNodeFn?: RemoteSshExecFn) {
     this.db = db;
     this.artexClient = artexClient;
+    this.hasCustomExecRunner = Boolean(execOnNodeFn);
     this.execOnNodeFn = execOnNodeFn ?? ((node, cmd, timeoutMs) => this.defaultExecOnNode(node, cmd, timeoutMs));
   }
 
   setRemoteSshExecForTest(fn: RemoteSshExecFn): void {
+    this.hasCustomExecRunner = true;
     this.execOnNodeFn = fn;
+  }
+
+  setDefaultCredentialHooks(hooks: {
+    getActiveCredentials: (nodeId?: string, taskId?: string) => Promise<AggregatedCredentialItem[]>;
+    afterRescueSaved?: (nodeIds: string[]) => void;
+  }): void {
+    this.defaultGetActiveCredentialsFn = hooks.getActiveCredentials;
+    this.defaultAfterRescueSavedFn = hooks.afterRescueSaved;
+  }
+
+  private resolveGetActiveCredentials(): (nodeId?: string, taskId?: string) => Promise<AggregatedCredentialItem[]> {
+    if (this.defaultGetActiveCredentialsFn) {
+      return this.defaultGetActiveCredentialsFn;
+    }
+    return async (nodeId?: string, taskId?: string) => {
+      const sessions = this.db.listSessionIndex({ nodeId, taskId });
+      const activities = this.db.listCredentialCandidateActivities({ nodeId, taskId });
+      const reports = this.db
+        .listTaskReports({ nodeId })
+        .filter((r) => (!taskId || r.task_id === taskId) && Boolean(r.markdown?.trim()));
+      const findings: Array<Record<string, unknown>> = [];
+      for (const snap of this.db.listSnapshots()) {
+        if (nodeId && snap.node_id !== nodeId) continue;
+        for (const f of snap.findings || []) {
+          if (!f || typeof f !== 'object') continue;
+          const rec = f as Record<string, unknown>;
+          if (taskId && String(rec.task_id ?? '').trim() !== String(taskId)) continue;
+          findings.push({ ...rec, _node_id: snap.node_id });
+        }
+      }
+      return extractCredentialsAndKeys(sessions, activities, findings, reports);
+    };
+  }
+
+  async safeAutoDeleteTasks(
+    node: NodePublic,
+    taskIds: string[],
+  ): Promise<{ deletedTaskIds: string[]; preservedCount: number; rescuedCount: number }> {
+    const uniqueIds = Array.from(
+      new Set(taskIds.map((id) => String(id).trim()).filter((id) => SAFE_NUMERIC_TASK_ID_RE.test(id))),
+    );
+    if (uniqueIds.length === 0) {
+      return { deletedTaskIds: [], preservedCount: 0, rescuedCount: 0 };
+    }
+    const getActiveCredentials = this.resolveGetActiveCredentials();
+    const targets: SafeDeleteTaskTarget[] = uniqueIds.map((tid) => ({ node_id: node.id, task_id: tid }));
+    const scanRemoteDisk = Boolean(this.db.getNodeSecrets(node.id)) || this.hasCustomExecRunner;
+
+    const pre = await this.preflightSafeDelete({
+      targets,
+      scanRemoteDisk,
+      getActiveCredentials,
+    });
+    const deletableItems = pre.items.filter((i) => i.deletable);
+    if (deletableItems.length === 0) {
+      return { deletedTaskIds: [], preservedCount: 0, rescuedCount: 0 };
+    }
+    const rescuedToSave = deletableItems.flatMap((i) => i.rescued_candidates || []);
+    const delOut = await this.executeSafeDelete({
+      targets: deletableItems.map((i) => ({ node_id: i.node_id, task_id: i.task_id })),
+      rescuedCredentialsToSave: rescuedToSave,
+      deleteRemoteTask: true,
+      getActiveCredentials,
+      afterRescueSaved: this.defaultAfterRescueSavedFn,
+    });
+    return {
+      deletedTaskIds: delOut.results.filter((r) => r.ok).map((r) => r.task_id),
+      preservedCount: delOut.totals.preserved,
+      rescuedCount: delOut.totals.rescued,
+    };
+  }
+
+  private selectFinishedTaskCandidates(
+    sysDisk: SystemDiskResponse,
+    protectedIds: Set<string>,
+  ): Array<{ id: string; updatedMs: number; sizeBytes: number }> {
+    const nowMs = Date.now();
+    const graceMs = 10 * 60 * 1000;
+    const out: Array<{ id: string; updatedMs: number; sizeBytes: number }> = [];
+    for (const t of sysDisk.tasks || []) {
+      const tid = String(t?.id ?? '').trim();
+      if (!SAFE_NUMERIC_TASK_ID_RE.test(tid) || protectedIds.has(tid)) continue;
+      if (!isTaskStatusDeletable(t.status).deletable) continue;
+      const updatedMs = t.updated_at ? Date.parse(t.updated_at) : 0;
+      if (!Number.isFinite(updatedMs) || updatedMs <= 0) continue;
+      if (nowMs - updatedMs < graceMs) continue;
+      const sizeBytes =
+        Math.max(0, Number(t.workspace_bytes || 0)) +
+        Math.max(0, Number(t.transcript_bytes || 0)) +
+        Math.max(0, Number(t.noa_bytes || 0));
+      out.push({ id: tid, updatedMs, sizeBytes });
+    }
+    out.sort((a, b) => a.updatedMs - b.updatedMs);
+    return out;
+  }
+
+  async prepareNodeDiskBeforeDispatch(node: NodePublic): Promise<void> {
+    try {
+      const cfg = this.db.getFleetSettings().disk_auto_cleanup ?? DEFAULT_DISK_AUTO_CLEANUP_CONFIG;
+      if (cfg.enabled === false || cfg.pre_dispatch_cleanup === false) {
+        return;
+      }
+      const nowMs = Date.now();
+      const prevCheck = this.preDispatchLastCheckMs.get(node.id) ?? 0;
+      if (nowMs - prevCheck < 60_000) {
+        return;
+      }
+      this.preDispatchLastCheckMs.set(node.id, nowMs);
+
+      const sysDisk = await this.artexClient.getSystemDisk(node, { detail: true, timeoutMs: 8000 }).catch(() => null);
+      if (!sysDisk) {
+        return;
+      }
+
+      const protectedMap = this.collectMasterProtectedTaskIdsByNode();
+      const protectedSet = new Set(protectedMap.get(node.id) || []);
+      const candidates = this.selectFinishedTaskCandidates(sysDisk, protectedSet);
+
+      const preWm = Number(cfg.pre_dispatch_watermark_pct ?? 50);
+      const maxFinished = Math.max(0, Number(cfg.pre_dispatch_max_finished_tasks ?? 2));
+      const critWm = Number(cfg.critical_gc_watermark_pct ?? 85);
+
+      let toDelete: Array<{ id: string }> = [];
+      if (preWm > 0 && sysDisk.used_pct >= preWm) {
+        toDelete = candidates;
+      } else if (candidates.length > maxFinished) {
+        toDelete = candidates.slice(0, candidates.length - maxFinished);
+      }
+
+      let deletedCount = 0;
+      let savedCreds = 0;
+      if (toDelete.length > 0) {
+        const delRes = await this.safeAutoDeleteTasks(
+          node,
+          toDelete.map((c) => c.id),
+        );
+        deletedCount = delRes.deletedTaskIds.length;
+        savedCreds = delRes.preservedCount + delRes.rescuedCount;
+      }
+
+      let gcReclaimed = 0;
+      if (critWm > 0 && sysDisk.used_pct >= critWm) {
+        const postDisk =
+          deletedCount > 0
+            ? (await this.artexClient.getSystemDisk(node, { detail: false, timeoutMs: 5000 }).catch(() => null)) ?? sysDisk
+            : sysDisk;
+        if (postDisk.used_pct >= critWm) {
+          const gcRes = await this.artexClient
+            .runSystemDiskGC(
+              node,
+              {
+                clean_os_tmp_older_than_sec: 3600,
+                clean_staging_older_than_sec: 7200,
+                trim_running_tasks: true,
+                running_idle_age_sec: 1800,
+              },
+              25000,
+            )
+            .catch(() => null);
+          gcReclaimed = gcRes?.reclaimed_bytes ?? 0;
+        }
+      }
+
+      if (deletedCount > 0 || gcReclaimed > 0) {
+        this.db.addLog({
+          level: 'info',
+          category: 'node',
+          node_id: node.id,
+          node_name: node.name,
+          title: `派单前磁盘自动清场 (${sysDisk.used_pct}%)`,
+          detail: `安全清理已结单任务 ${deletedCount} 个（删前打捞/沉淀凭据 ${savedCreds} 条）${
+            gcReclaimed > 0 ? ` · 运行中瘦身释放 ${(gcReclaimed / (1024 * 1024)).toFixed(1)} MB` : ''
+          }`,
+        });
+      }
+    } catch {
+      // Pre-dispatch cleanup is best-effort and must never fail or block task dispatch.
+    }
   }
 
   private async defaultExecOnNode(
@@ -1290,14 +1724,56 @@ export class TaskCleanupManager {
     };
   }
 
+  private collectMasterProtectedTaskIdsByNode(): Map<string, string[]> {
+    const byNode = new Map<string, Set<string>>();
+    const add = (nodeId: string, taskId: unknown, rawStatus: unknown) => {
+      const st = String(rawStatus || '').trim().toLowerCase();
+      const tid = String(taskId ?? '').trim();
+      if (!nodeId || !SAFE_NUMERIC_TASK_ID_RE.test(tid)) return;
+      if (!st || ACTIVE_PROTECTED_STATUSES.has(st)) {
+        const set = byNode.get(nodeId) ?? new Set<string>();
+        set.add(tid);
+        byNode.set(nodeId, set);
+      }
+    };
+    try {
+      for (const s of this.db.listSessionIndex()) {
+        add(s.node_id, s.task_id, s.task_status);
+      }
+    } catch {
+      // ignore
+    }
+    try {
+      for (const snap of this.db.listSnapshots()) {
+        for (const t of snap.tasks || []) {
+          add(snap.node_id, t.id, t.status);
+        }
+      }
+    } catch {
+      // ignore
+    }
+    const out = new Map<string, string[]>();
+    for (const [k, v] of byNode.entries()) {
+      out.set(k, Array.from(v));
+    }
+    return out;
+  }
+
   async inspectClusterDiskHealth(opts?: {
     nodeIds?: string[];
     sessionExpireDays?: number;
+    finishedTaskRetentionHours?: number;
   }): Promise<NodeDiskHealthItem[]> {
     const allNodes = this.db.listNodes();
     const filterSet = opts?.nodeIds && opts.nodeIds.length > 0 ? new Set(opts.nodeIds) : null;
     const nodes = filterSet ? allNodes.filter((n) => filterSet.has(n.id)) : allNodes;
-    const expireDays = Math.max(1, Math.min(90, Math.floor(opts?.sessionExpireDays || 2)));
+    const diskCfg = this.db.getFleetSettings().disk_auto_cleanup ?? DEFAULT_DISK_AUTO_CLEANUP_CONFIG;
+    const expireDays = Math.max(1, Math.min(90, Math.floor(opts?.sessionExpireDays || diskCfg.session_expire_days || 2)));
+    const retentionHours = Math.max(
+      1,
+      Math.min(720, Math.round(opts?.finishedTaskRetentionHours || diskCfg.finished_task_retention_hours || 24)),
+    );
+    const protectedByNode = this.collectMasterProtectedTaskIdsByNode();
     const items: NodeDiskHealthItem[] = new Array(nodes.length);
 
     await runWithConcurrency(
@@ -1306,7 +1782,12 @@ export class TaskCleanupManager {
       async ({ node, index }) => {
         const checkedAt = new Date().toISOString();
         try {
-          const cmd = buildNodeDiskHealthScript(node.deploy_dir || '/opt/artex', expireDays);
+          const cmd = buildNodeDiskHealthScript(
+            node.deploy_dir || '/opt/artex',
+            expireDays,
+            retentionHours,
+            protectedByNode.get(node.id) || [],
+          );
           const res = await this.execOnNodeFn(node, cmd, 30000);
           if (res.code !== 0) {
             throw new Error(res.stderr.trim() || `SSH exit ${res.code}`);
@@ -1329,6 +1810,8 @@ export class TaskCleanupManager {
             alert_level: alertLevel,
             tasks_bytes: Number(d.tasks_bytes || 0),
             tasks_dir_count: Number(d.tasks_dir_count || 0),
+            tasks_reclaimable_bytes: Number(d.tasks_reclaimable_bytes || 0),
+            tasks_reclaimable_count: Number(d.tasks_reclaimable_count || 0),
             sessions_bytes: Number(d.sessions_bytes || 0),
             sessions_old_bytes: Number(d.sessions_old_bytes || 0),
             sessions_old_count: Number(d.sessions_old_count || 0),
@@ -1341,6 +1824,43 @@ export class TaskCleanupManager {
             docker_unused_volumes_bytes: Number(d.docker_unused_volumes_bytes || 0),
           };
         } catch (err) {
+          const httpFallback = await this.artexClient
+            .getSystemDisk(node, { detail: true, timeoutMs: 12000 })
+            .catch(() => null);
+          if (httpFallback) {
+            const usedPct = Number(httpFallback.used_pct || 0);
+            const alertLevel: 'ok' | 'warn' | 'critical' = usedPct >= 85 ? 'critical' : usedPct >= 75 ? 'warn' : 'ok';
+            const protectedSet = new Set(protectedByNode.get(node.id) || []);
+            const cutoffMs = Date.now() - retentionHours * 3600 * 1000;
+            const candidates = this.selectFinishedTaskCandidates(httpFallback, protectedSet);
+            const reclaimable = candidates.filter((c) => c.updatedMs < cutoffMs);
+            items[index] = {
+              node_id: node.id,
+              node_name: node.name,
+              host: node.host,
+              status: node.status,
+              ok: true,
+              checked_at: checkedAt,
+              disk_total_bytes: httpFallback.total_bytes,
+              disk_used_bytes: httpFallback.used_bytes,
+              disk_avail_bytes: httpFallback.avail_bytes,
+              disk_used_pct: usedPct,
+              alert_level: alertLevel,
+              tasks_bytes: (httpFallback.tasks || []).reduce((sum, t) => sum + Number(t.workspace_bytes || 0), 0),
+              tasks_dir_count: (httpFallback.tasks || []).length,
+              tasks_reclaimable_bytes: reclaimable.reduce((sum, c) => sum + c.sizeBytes, 0),
+              tasks_reclaimable_count: reclaimable.length,
+              sessions_bytes: httpFallback.staging_sessions_bytes || 0,
+              sessions_old_bytes: httpFallback.staging_sessions_bytes || 0,
+              sessions_old_count: 0,
+              traffic_bytes: 0,
+              transcripts_bytes: (httpFallback.tasks || []).reduce((sum, t) => sum + Number(t.transcript_bytes || 0), 0),
+              docker_images_reclaimable_bytes: 0,
+              docker_unused_volumes: [],
+              docker_unused_volumes_bytes: 0,
+            };
+            return;
+          }
           items[index] = {
             node_id: node.id,
             node_name: node.name,
@@ -1356,6 +1876,8 @@ export class TaskCleanupManager {
             alert_level: 'ok',
             tasks_bytes: 0,
             tasks_dir_count: 0,
+            tasks_reclaimable_bytes: 0,
+            tasks_reclaimable_count: 0,
             sessions_bytes: 0,
             sessions_old_bytes: 0,
             sessions_old_count: 0,
@@ -1379,11 +1901,28 @@ export class TaskCleanupManager {
     pruneUnusedVolumes?: boolean;
     pruneExpiredSessions?: boolean;
     sessionExpireDays?: number;
+    pruneFinishedTasks?: boolean;
+    finishedTaskRetentionHours?: number;
+    highWatermarkPct?: number;
+    criticalGcWatermarkPct?: number;
+    quietLog?: boolean;
   }): Promise<NodeDiskCleanupResult[]> {
     const pruneDockerImages = opts.pruneDockerImages !== false;
     const pruneUnusedVolumes = opts.pruneUnusedVolumes !== false;
     const pruneExpiredSessions = Boolean(opts.pruneExpiredSessions);
     const sessionExpireDays = Math.max(1, Math.min(90, Math.floor(opts.sessionExpireDays || 2)));
+    const pruneFinishedTasks = Boolean(opts.pruneFinishedTasks);
+    const diskCfg = this.db.getFleetSettings().disk_auto_cleanup ?? DEFAULT_DISK_AUTO_CLEANUP_CONFIG;
+    const finishedTaskRetentionHours = Math.max(
+      1,
+      Math.min(720, Math.round(opts.finishedTaskRetentionHours || diskCfg.finished_task_retention_hours || 8)),
+    );
+    const rawWm = Number(opts.highWatermarkPct ?? 0);
+    const highWatermarkPct = Number.isFinite(rawWm) && rawWm > 0 ? Math.max(50, Math.min(95, Math.round(rawWm))) : 0;
+    const rawCritWm = Number(opts.criticalGcWatermarkPct ?? diskCfg.critical_gc_watermark_pct ?? 85);
+    const criticalGcWatermarkPct =
+      Number.isFinite(rawCritWm) && rawCritWm > 0 ? Math.max(60, Math.min(98, Math.round(rawCritWm))) : 0;
+    const protectedByNode = this.collectMasterProtectedTaskIdsByNode();
 
     const uniqueIds = Array.from(new Set((opts.nodeIds || []).map((id) => String(id).trim()).filter(Boolean)));
     const results: NodeDiskCleanupResult[] = new Array(uniqueIds.length);
@@ -1407,15 +1946,173 @@ export class TaskCleanupManager {
             docker_images_pruned: false,
             docker_volumes_removed: [],
             expired_sessions_removed: 0,
+            finished_tasks_removed: [],
+            high_watermark_triggered: false,
           };
           return;
         }
+        const hasSsh = Boolean(this.db.getNodeSecrets(node.id)) || this.hasCustomExecRunner;
         try {
+          const initialDisk = await this.artexClient
+            .getSystemDisk(node, { detail: true, timeoutMs: 20000 })
+            .catch(() => null);
+
+          if (initialDisk) {
+            const beforeUsedPct = initialDisk.used_pct;
+            const beforeAvailBytes = initialDisk.avail_bytes;
+            const protectedSet = new Set(protectedByNode.get(node.id) || []);
+            const nowMs = Date.now();
+            const cutoffMs = nowMs - finishedTaskRetentionHours * 3600 * 1000;
+            const candidates = this.selectFinishedTaskCandidates(initialDisk, protectedSet);
+
+            const removedTasks: string[] = [];
+            const removedSet = new Set<string>();
+            let highWatermarkTriggered = false;
+            let runningGcTriggered = false;
+            let gcReclaimedBytes = 0;
+
+            if (pruneFinishedTasks) {
+              const ttlIds = candidates.filter((c) => c.updatedMs < cutoffMs).map((c) => c.id);
+              if (ttlIds.length > 0) {
+                const delRes = await this.safeAutoDeleteTasks(node, ttlIds);
+                for (const id of delRes.deletedTaskIds) {
+                  removedTasks.push(id);
+                  removedSet.add(id);
+                }
+              }
+            }
+
+            let curDisk =
+              removedTasks.length > 0
+                ? (await this.artexClient.getSystemDisk(node, { detail: false, timeoutMs: 10000 }).catch(() => null)) ??
+                  initialDisk
+                : initialDisk;
+
+            const remaining = candidates.filter((c) => !removedSet.has(c.id));
+            if (highWatermarkPct >= 50 && curDisk.used_pct >= highWatermarkPct && remaining.length > 0) {
+              const targetPct = Math.max(50, highWatermarkPct - 15);
+              remaining.sort((a, b) => {
+                const aLarge = a.sizeBytes >= 200 * 1024 * 1024 ? 0 : 1;
+                const bLarge = b.sizeBytes >= 200 * 1024 * 1024 ? 0 : 1;
+                if (aLarge !== bLarge) return aLarge - bLarge;
+                if (aLarge === 0 && a.sizeBytes !== b.sizeBytes) return b.sizeBytes - a.sizeBytes;
+                return a.updatedMs - b.updatedMs;
+              });
+              for (const cand of remaining) {
+                if (curDisk.used_pct < targetPct) break;
+                const delOne = await this.safeAutoDeleteTasks(node, [cand.id]);
+                if (delOne.deletedTaskIds.length > 0) {
+                  removedTasks.push(...delOne.deletedTaskIds);
+                  highWatermarkTriggered = true;
+                  curDisk =
+                    (await this.artexClient.getSystemDisk(node, { detail: false, timeoutMs: 10000 }).catch(() => null)) ??
+                    curDisk;
+                }
+              }
+            }
+
+            const needRunningTrim = criticalGcWatermarkPct >= 50 && curDisk.used_pct >= criticalGcWatermarkPct;
+            if (needRunningTrim || pruneExpiredSessions) {
+              const gcRes = await this.artexClient
+                .runSystemDiskGC(node, {
+                  clean_os_tmp_older_than_sec: 3600,
+                  clean_staging_older_than_sec: pruneExpiredSessions
+                    ? Math.min(7200, sessionExpireDays * 86400)
+                    : 7200,
+                  trim_running_tasks: needRunningTrim,
+                  running_idle_age_sec: 1800,
+                })
+                .catch(() => null);
+              if (gcRes) {
+                gcReclaimedBytes = Math.max(0, gcRes.reclaimed_bytes);
+                if (needRunningTrim) {
+                  runningGcTriggered = true;
+                  highWatermarkTriggered = true;
+                }
+              }
+            }
+
+            let dockerImagesPruned = false;
+            let dockerVolsRemoved: string[] = [];
+            let expiredSessionsRemoved = 0;
+            let sshReclaimed = 0;
+            if (hasSsh && (pruneDockerImages || pruneUnusedVolumes || pruneExpiredSessions)) {
+              const sshCmd = buildNodeDiskCleanupScript(node.deploy_dir || '/opt/artex', {
+                pruneDockerImages,
+                pruneUnusedVolumes,
+                pruneExpiredSessions,
+                sessionExpireDays,
+                pruneFinishedTasks: false,
+                finishedTaskRetentionHours,
+                highWatermarkPct: 0,
+                protectedTaskIds: protectedByNode.get(node.id) || [],
+              });
+              const sshRes = await this.execOnNodeFn(node, sshCmd, 120000).catch(() => null);
+              if (sshRes && sshRes.code === 0) {
+                const lastLine =
+                  sshRes.stdout.trim().split(/\r?\n/).reverse().find((l) => l.trim().startsWith('{')) || '{}';
+                const sd = JSON.parse(lastLine) as Record<string, unknown>;
+                dockerImagesPruned = Boolean(sd.docker_images_pruned);
+                dockerVolsRemoved = Array.isArray(sd.docker_volumes_removed)
+                  ? sd.docker_volumes_removed.map((v) => String(v))
+                  : [];
+                expiredSessionsRemoved = Number(sd.expired_sessions_removed || 0);
+                sshReclaimed = Number(sd.reclaimed_bytes || 0);
+              }
+            }
+
+            const finalDisk =
+              (await this.artexClient.getSystemDisk(node, { detail: false, timeoutMs: 10000 }).catch(() => null)) ??
+              curDisk;
+            const availDelta = Math.max(0, finalDisk.avail_bytes - beforeAvailBytes);
+            const out: NodeDiskCleanupResult = {
+              node_id: node.id,
+              node_name: node.name,
+              ok: true,
+              before_used_pct: beforeUsedPct,
+              after_used_pct: finalDisk.used_pct,
+              before_avail_bytes: beforeAvailBytes,
+              after_avail_bytes: finalDisk.avail_bytes,
+              reclaimed_bytes: Math.max(availDelta, gcReclaimedBytes + sshReclaimed),
+              docker_images_pruned: dockerImagesPruned,
+              docker_volumes_removed: dockerVolsRemoved,
+              expired_sessions_removed: expiredSessionsRemoved,
+              finished_tasks_removed: removedTasks,
+              high_watermark_triggered: highWatermarkTriggered,
+              running_gc_triggered: runningGcTriggered,
+              via_http_api: true,
+            };
+            results[index] = out;
+
+            if (!opts.quietLog) {
+              const reclaimedMb = (out.reclaimed_bytes / (1024 * 1024)).toFixed(1);
+              this.db.addLog({
+                level: out.high_watermark_triggered ? 'warn' : 'info',
+                category: 'node',
+                node_id: node.id,
+                node_name: node.name,
+                title: `节点磁盘瘦身完成 (${out.before_used_pct}% → ${out.after_used_pct}%)`,
+                detail: `释放约 ${reclaimedMb} MB · 安全删除旧任务=${out.finished_tasks_removed.length}${
+                  out.running_gc_triggered ? ' (触发运行中包瘦身GC)' : out.high_watermark_triggered ? ' (触发高水位护栏)' : ''
+                } · 镜像清理=${out.docker_images_pruned ? '是' : '否'} · 删除旧卷=${out.docker_volumes_removed.length} · 清理过期会话=${out.expired_sessions_removed}`,
+              });
+            }
+            return;
+          }
+
+          if (!hasSsh) {
+            throw new Error('节点暂不支持新版磁盘 HTTP 接口且未配置 SSH 凭据');
+          }
+
           const cmd = buildNodeDiskCleanupScript(node.deploy_dir || '/opt/artex', {
             pruneDockerImages,
             pruneUnusedVolumes,
             pruneExpiredSessions,
             sessionExpireDays,
+            pruneFinishedTasks,
+            finishedTaskRetentionHours,
+            highWatermarkPct,
+            protectedTaskIds: protectedByNode.get(node.id) || [],
           });
           const res = await this.execOnNodeFn(node, cmd, 120000);
           if (res.code !== 0) {
@@ -1437,18 +2134,27 @@ export class TaskCleanupManager {
               ? d.docker_volumes_removed.map((v) => String(v))
               : [],
             expired_sessions_removed: Number(d.expired_sessions_removed || 0),
+            finished_tasks_removed: Array.isArray(d.finished_tasks_removed)
+              ? d.finished_tasks_removed.map((v) => String(v))
+              : [],
+            high_watermark_triggered: Boolean(d.high_watermark_triggered),
+            via_http_api: false,
           };
           results[index] = out;
 
-          const reclaimedMb = (out.reclaimed_bytes / (1024 * 1024)).toFixed(1);
-          this.db.addLog({
-            level: 'info',
-            category: 'node',
-            node_id: node.id,
-            node_name: node.name,
-            title: `节点磁盘一键瘦身完成 (${out.before_used_pct}% → ${out.after_used_pct}%)`,
-            detail: `释放约 ${reclaimedMb} MB · 镜像清理=${out.docker_images_pruned ? '是' : '否'} · 删除旧卷=${out.docker_volumes_removed.length} · 清理过期会话=${out.expired_sessions_removed}`,
-          });
+          if (!opts.quietLog) {
+            const reclaimedMb = (out.reclaimed_bytes / (1024 * 1024)).toFixed(1);
+            this.db.addLog({
+              level: out.high_watermark_triggered ? 'warn' : 'info',
+              category: 'node',
+              node_id: node.id,
+              node_name: node.name,
+              title: `节点磁盘瘦身完成 (${out.before_used_pct}% → ${out.after_used_pct}%)`,
+              detail: `释放约 ${reclaimedMb} MB · 清理旧任务目录=${out.finished_tasks_removed.length}${
+                out.high_watermark_triggered ? ' (触发高水位护栏)' : ''
+              } · 镜像清理=${out.docker_images_pruned ? '是' : '否'} · 删除旧卷=${out.docker_volumes_removed.length} · 清理过期会话=${out.expired_sessions_removed}`,
+            });
+          }
         } catch (err) {
           results[index] = {
             node_id: node.id,
@@ -1463,11 +2169,94 @@ export class TaskCleanupManager {
             docker_images_pruned: false,
             docker_volumes_removed: [],
             expired_sessions_removed: 0,
+            finished_tasks_removed: [],
+            high_watermark_triggered: false,
           };
         }
       },
     );
 
     return results;
+  }
+
+  async runAutoDiskCleanup(opts?: {
+    nodeIds?: string[];
+    trigger?: 'scheduler' | 'manual';
+  }): Promise<DiskAutoCleanupRunSummary> {
+    const trigger = opts?.trigger ?? 'scheduler';
+    const cfg = this.db.getFleetSettings().disk_auto_cleanup ?? DEFAULT_DISK_AUTO_CLEANUP_CONFIG;
+    const allNodes = this.db.listNodes();
+    const filterSet = opts?.nodeIds && opts.nodeIds.length > 0 ? new Set(opts.nodeIds) : null;
+    const targetNodes = filterSet ? allNodes.filter((n) => filterSet.has(n.id)) : allNodes;
+    const results =
+      targetNodes.length > 0
+        ? await this.cleanupNodeDisks({
+            nodeIds: targetNodes.map((n) => n.id),
+            pruneFinishedTasks: true,
+            finishedTaskRetentionHours: cfg.finished_task_retention_hours,
+            highWatermarkPct: cfg.high_watermark_pct,
+            criticalGcWatermarkPct: cfg.critical_gc_watermark_pct ?? 85,
+            pruneExpiredSessions: cfg.prune_expired_sessions,
+            sessionExpireDays: cfg.session_expire_days,
+            pruneDockerImages: cfg.prune_docker_cache,
+            pruneUnusedVolumes: false,
+            quietLog: true,
+          })
+        : [];
+
+    const okResults = results.filter((r) => r.ok);
+    const reclaimedBytes = okResults.reduce((sum, r) => sum + r.reclaimed_bytes, 0);
+    const removedTasksCount = okResults.reduce((sum, r) => sum + r.finished_tasks_removed.length, 0);
+    const removedSessionsCount = okResults.reduce((sum, r) => sum + r.expired_sessions_removed, 0);
+    const runningGcCount = okResults.filter((r) => r.running_gc_triggered).length;
+    const highWatermarkNodes = okResults
+      .filter((r) => r.high_watermark_triggered)
+      .map((r) => `${r.node_name}(${r.before_used_pct}%→${r.after_used_pct}%)`);
+    const nodesCleaned = okResults.filter(
+      (r) =>
+        r.finished_tasks_removed.length > 0 ||
+        r.expired_sessions_removed > 0 ||
+        Boolean(r.running_gc_triggered) ||
+        r.reclaimed_bytes >= 10 * 1024 * 1024,
+    ).length;
+
+    const summary: DiskAutoCleanupRunSummary = {
+      ran_at: new Date().toISOString(),
+      trigger,
+      retention_hours: cfg.finished_task_retention_hours,
+      high_watermark_pct: cfg.high_watermark_pct,
+      nodes_total: targetNodes.length,
+      nodes_ok: okResults.length,
+      nodes_failed: results.length - okResults.length,
+      nodes_cleaned: nodesCleaned,
+      reclaimed_bytes: reclaimedBytes,
+      finished_tasks_removed: removedTasksCount,
+      expired_sessions_removed: removedSessionsCount,
+      high_watermark_triggered_nodes: highWatermarkNodes,
+      results,
+    };
+
+    if (
+      trigger === 'manual' ||
+      removedTasksCount > 0 ||
+      removedSessionsCount > 0 ||
+      runningGcCount > 0 ||
+      reclaimedBytes >= 50 * 1024 * 1024 ||
+      highWatermarkNodes.length > 0
+    ) {
+      const reclaimedMb = (reclaimedBytes / (1024 * 1024)).toFixed(1);
+      this.db.addLog({
+        level: highWatermarkNodes.length > 0 ? 'warn' : 'info',
+        category: 'system',
+        title: `${trigger === 'manual' ? '手动' : '定时'}磁盘自动清理完成 · 释放约 ${reclaimedMb} MB`,
+        detail: `策略=已结单超 ${cfg.finished_task_retention_hours}h 自动清理${
+          cfg.high_watermark_pct > 0 ? ` / 高水位≥${cfg.high_watermark_pct}%应急回收` : ''
+        } · 节点成功 ${okResults.length}/${targetNodes.length} · 清理旧任务目录 ${removedTasksCount} 个 · 清理过期会话 ${removedSessionsCount} 个${
+          highWatermarkNodes.length > 0 ? ` · 触发高水位: ${highWatermarkNodes.join(', ')}` : ''
+        }`,
+      });
+    }
+
+    return summary;
   }
 }

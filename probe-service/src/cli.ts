@@ -145,12 +145,14 @@ async function main(): Promise<void> {
   const paint = (tier: string, text: string) => {
     if (!useColor) return text;
     if (tier === 'paid') return `\x1b[32m${text}\x1b[0m`;
+    if (tier === 'low_tier') return `\x1b[36m${text}\x1b[0m`;
     if (tier === 'free') return `\x1b[33m${text}\x1b[0m`;
     if (tier === 'invalid') return `\x1b[31m${text}\x1b[0m`;
     return `\x1b[36m${text}\x1b[0m`;
   };
   const tierZh: Record<string, string> = {
     paid: '付费可用',
+    low_tier: '仅低阶  ',
     free: '零余/受限',
     invalid: '已失效  ',
     mock: '假Key   ',

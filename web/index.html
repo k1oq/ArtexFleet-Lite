@@ -3,24 +3,64 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>ArtexFleet Lite · ARTEX 集群管理控制面</title>
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#f2f2f7" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#121214" media="(prefers-color-scheme: dark)" />
+    <title>ArtexFleet Lite · ARTEX 分布式批量部署与集群管理</title>
+    <style>
+      #startup {
+        display: grid;
+        min-height: 100vh;
+        place-items: center;
+        padding: 1.5rem;
+        box-sizing: border-box;
+        text-align: center;
+      }
+    </style>
+    <noscript><style>#startup-status { display: none; }</style></noscript>
     <script>
       (function () {
         try {
           var t = localStorage.getItem('artex_fleet_theme');
-          if (t === 'light') {
-            document.documentElement.classList.remove('dark');
-          } else {
+          if (t === 'dark') {
             document.documentElement.classList.add('dark');
+          } else {
+            document.documentElement.classList.remove('dark');
           }
         } catch (e) {
-          document.documentElement.classList.add('dark');
+          document.documentElement.classList.remove('dark');
         }
+
+        function showStatus(message) {
+          var status = document.getElementById('startup-status');
+          if (status) status.textContent = message;
+        }
+        var slow = setTimeout(function () {
+          showStatus('页面加载较慢，仍在等待 ArtexFleet Lite 启动。');
+        }, 6000);
+        function onModuleError(event) {
+          if (!(event.target instanceof HTMLScriptElement) || event.target.type !== 'module') return;
+          clearTimeout(slow);
+          function showFailure() {
+            showStatus('页面脚本加载失败，请稍后刷新页面。');
+          }
+          if (document.getElementById('startup-status')) showFailure();
+          else document.addEventListener('DOMContentLoaded', showFailure, { once: true });
+        }
+        window.addEventListener('error', onModuleError, true);
+        document.addEventListener('DOMContentLoaded', function () {
+          window.removeEventListener('error', onModuleError, true);
+        }, { once: true });
       })();
     </script>
   </head>
   <body class="bg-canvas text-ink antialiased selection:bg-brand/20">
-    <div id="root"></div>
+    <div id="root">
+      <div id="startup" role="status">
+        <span id="startup-status">正在加载 ArtexFleet Lite…</span>
+        <noscript>此页面需要启用 JavaScript。</noscript>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

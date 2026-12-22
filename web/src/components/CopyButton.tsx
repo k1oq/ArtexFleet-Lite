@@ -53,9 +53,12 @@ export const CopyButton: React.FC<CopyButtonProps> = ({
       type="button"
       onClick={handleCopy}
       disabled={!text}
-      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs border border-line bg-subtle hover:bg-muted-bg text-ink-secondary disabled:opacity-50 transition-colors ${className}`}
+      aria-live="polite"
+      className={`apple-btn-secondary inline-flex items-center justify-center gap-1 h-7 px-2.5 text-[12px] font-medium whitespace-nowrap shrink-0 ${
+        copied ? 'text-success' : 'text-ink-secondary'
+      } focus:outline-none focus-visible:ring-[3px] focus-visible:ring-brand/35 ${className}`}
     >
-      {copied ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+      {copied ? <Check className="w-3.5 h-3.5 shrink-0" strokeWidth={2.6} /> : <Copy className="w-3.5 h-3.5 shrink-0" />}
       <span>{copied ? copiedLabel : label}</span>
     </button>
   );

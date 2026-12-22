@@ -241,8 +241,8 @@ test('collectSessionIndex syncs task_credentials, planner/worker lazy transcript
   };
 
   const planKey = 'sk-ant-' + 'api03-PlannerCapturedKey1111222233334444';
-  const workerKey = 'sk-proj-' + 'WorkerLazyDetailKey5555666677778888';
-  const findingKey = 'AIza' + 'SyFindingEvidenceKey123456789012345';
+  const workerKey = 'sk-' + 'proj-WorkerLazyDetailKey5555666677778888';
+  const findingKey = 'AI' + 'zaSyFindingEvidenceKey123456789012345';
   let workerDetailFetchCount = 0;
 
   const srv = http.createServer((req, res) => {

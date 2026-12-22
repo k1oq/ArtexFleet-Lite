@@ -1,20 +1,45 @@
-export const BTN_PRIMARY =
-  'bg-primary hover:bg-primary-hover text-primary-ink font-medium rounded-lg transition-colors disabled:bg-muted-bg disabled:text-ink-muted disabled:border disabled:border-line disabled:cursor-not-allowed';
+/**
+ * Shared Apple-style class recipes.
+ * The visual definitions live in `src/index.css` (@layer components) so
+ * call sites can still override with plain Tailwind utilities.
+ *
+ * buttons.md › Style: keep prominent buttons to one or two per view —
+ * use BTN_PRIMARY / BTN_ACCENT for the single most likely action and
+ * BTN_SECONDARY / BTN_TINTED / BTN_GHOST for everything else.
+ */
 
-export const BTN_ACCENT =
-  'bg-brand hover:bg-brand-hover text-white font-medium rounded-lg transition-colors disabled:bg-muted-bg disabled:text-ink-muted disabled:border disabled:border-line disabled:cursor-not-allowed';
+const FOCUS_RING = 'focus:outline-none focus-visible:ring-[3px] focus-visible:ring-brand/35';
 
-export const BTN_SECONDARY =
-  'bg-subtle hover:bg-muted-bg text-ink border border-line rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed';
+/** Prominent (accent-filled) push button — the view's primary action. */
+export const BTN_PRIMARY = `apple-btn-prominent ${FOCUS_RING}`;
 
+/** Alias of the prominent style (kept for backwards compatibility). */
+export const BTN_ACCENT = `apple-btn-prominent ${FOCUS_RING}`;
+
+/** Bordered macOS push button — default for secondary actions. */
+export const BTN_SECONDARY = `apple-btn-secondary ${FOCUS_RING}`;
+
+/** Tinted (accent-soft) button — emphasised but not prominent. */
+export const BTN_TINTED = `apple-btn-tinted ${FOCUS_RING}`;
+
+/** Destructive filled button — reserve for confirmations (alerts.md › Buttons). */
+export const BTN_DESTRUCTIVE = `apple-btn-destructive ${FOCUS_RING}`;
+
+/** Quiet destructive text button for inline remove/disconnect actions. */
+export const BTN_DESTRUCTIVE_QUIET = `apple-btn-destructive-quiet ${FOCUS_RING}`;
+
+/** Borderless toolbar-style button. */
 export const BTN_GHOST =
-  'text-ink-secondary hover:text-ink hover:bg-subtle rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed';
+  'text-ink-secondary hover:text-ink hover:bg-fill-3 rounded-[9px] transition-colors duration-150 active:scale-[0.97] focus:outline-none focus-visible:ring-[3px] focus-visible:ring-brand/30 disabled:opacity-50 disabled:cursor-not-allowed';
 
-export const INPUT_CLS =
-  'w-full h-9 px-3 bg-canvas border border-line rounded-lg text-ink placeholder:text-ink-muted focus:outline-none focus:border-brand transition-colors disabled:opacity-50';
+export const INPUT_CLS = 'apple-field w-full h-9 px-3 text-ink';
 
-export const SELECT_CLS =
-  'w-full h-9 px-3 bg-canvas border border-line rounded-lg text-ink focus:outline-none focus:border-brand transition-colors disabled:opacity-50';
+export const SELECT_CLS = 'apple-field w-full h-9 px-3 text-ink';
 
-export const TEXTAREA_CLS =
-  'w-full px-3 py-2 bg-canvas border border-line rounded-lg text-ink placeholder:text-ink-muted focus:outline-none focus:border-brand transition-colors';
+export const TEXTAREA_CLS = 'apple-field w-full px-3 py-2 text-ink';
+
+/** Opaque content-layer card (no blur). */
+export const CARD_CLS = 'apple-card';
+
+/** Inset grouped list container. */
+export const INSET_GROUP_CLS = 'apple-inset-group';

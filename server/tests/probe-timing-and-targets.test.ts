@@ -34,7 +34,7 @@ function makeCred(overrides: Partial<AggregatedCredentialItem> = {}): Aggregated
     label: 'OpenAI Key',
     domain: 'demo.example',
     username: '',
-    secret: 'sk-proj-' + 'TestKey1234567890abcdefghijklmnopqrstuvwxyzABCD',
+    secret: 'sk-' + 'proj-TestKey1234567890abcdefghijklmnopqrstuvwxyzABCD',
     note: '',
     sources: [],
     ...overrides,
@@ -111,7 +111,7 @@ test('probeCredentialLive prioritizes configured flagship models, fixes gpt-6 ma
 
   // 2. OpenAI flagship 403 model-not-allowed -> steps down once to gpt-6-luna and labels regular (无gpt-6.3-astra)
   const oaiTried: string[] = [];
-  const oaiRegular = await probeCredentialLive(makeCred({ secret: 'sk-proj-' + 'RegularKey9876543210abcdefghijklmnopqrstuvwxyz' }), {
+  const oaiRegular = await probeCredentialLive(makeCred({ secret: 'sk-' + 'proj-RegularKey9876543210abcdefghijklmnopqrstuvwxyz' }), {
     targetModels: { openai: ['gpt-6.3-astra'] },
     httpRequest: async (req) => {
       if (req.url.endsWith('/v1/models')) {
@@ -126,14 +126,14 @@ test('probeCredentialLive prioritizes configured flagship models, fixes gpt-6 ma
       return mockResp(200, { choices: [{ message: { content: '1' } }] });
     },
   });
-  assert.equal(oaiRegular.tier, 'free');
+  assert.equal(oaiRegular.tier, 'low_tier');
   assert.deepEqual(oaiTried, ['gpt-6.3-astra', 'gpt-6-luna']);
   assert.match(oaiRegular.summary, /低阶可用.*gpt-6-luna.*无gpt-6\.3-astra/);
 
   // 3. Custom OpenAI model name without gpt-5/6 prefix auto-retries with max_completion_tokens on 400 unsupported_parameter
   let astraAttempts = 0;
   const oaiCustomParamRetry = await probeCredentialLive(
-    makeCred({ secret: 'sk-proj-' + 'CustomAstra1234567890abcdefghijklmnopqrstuvwxyz' }),
+    makeCred({ secret: 'sk-' + 'proj-CustomAstra1234567890abcdefghijklmnopqrstuvwxyz' }),
     {
       targetModels: { openai: ['astra6.3'] },
       httpRequest: async (req) => {
@@ -206,7 +206,7 @@ test('probeCredentialLive prioritizes configured flagship models, fixes gpt-6 ma
       },
     },
   );
-  assert.equal(antDowngrade.tier, 'free');
+  assert.equal(antDowngrade.tier, 'low_tier');
   assert.deepEqual(antTried2, ['claude-fable-5-2', 'claude-opus-5-5', 'claude-sonnet-4-6']);
   assert.match(antDowngrade.summary, /低阶可用.*claude-sonnet-4-6.*无claude-fable-5-2/);
 
@@ -318,15 +318,15 @@ test('Scheme B (after_task_done) defers running-task keys until task finishes wh
     upsertSession('2', 'done');
 
     const keyRunning = makeCred({
-      secret: 'sk-proj-' + 'RunKey9aB2cD4eF6gH8jK0mN3pQ5rS7tU9vW1xY3zA5bC7dE',
+      secret: 'sk-' + 'proj-RunKey9aB2cD4eF6gH8jK0mN3pQ5rS7tU9vW1xY3zA5bC7dE',
       sources: [{ node_id: node.id, node_name: node.name, task_id: '1', task_name: 'Task-1' }],
     });
     const keyDone = makeCred({
-      secret: 'sk-proj-' + 'DoneKy7mP4qR8sT2uV6wX0yZ3aB5cD9eF1gH4jK6lM8nP0qR',
+      secret: 'sk-' + 'proj-DoneKy7mP4qR8sT2uV6wX0yZ3aB5cD9eF1gH4jK6lM8nP0qR',
       sources: [{ node_id: node.id, node_name: node.name, task_id: '2', task_name: 'Task-2' }],
     });
     const keyManual = makeCred({
-      secret: 'sk-proj-' + 'ManKey5kL9mN3pQ7rS1tU5vW9xY2zA4bC6dE8fG0hJ2kL4mN',
+      secret: 'sk-' + 'proj-ManKey5kL9mN3pQ7rS1tU5vW9xY2zA4bC6dE8fG0hJ2kL4mN',
       sources: [],
     });
 

@@ -56,7 +56,7 @@ export interface TargetedCredentialClassifyResult {
   }>;
 }
 
-const VALID_TIERS = new Set<CredentialAiTier>(['paid', 'free', 'invalid', 'mock', 'unverified']);
+const VALID_TIERS = new Set<CredentialAiTier>(['paid', 'low_tier', 'free', 'invalid', 'mock', 'unverified']);
 
 export function isSlackTokenCredential(item: {
   kind?: string;
@@ -133,11 +133,12 @@ function defaultSubProvider(c: AggregatedCredentialItem): string {
       return 'Azure OpenAI';
     case 'ant':
     case 'anthropic_key':
-      return 'Anthropic';
+      return /^sk-ant-admin\d+-/i.test((c.secret || '').trim()) ? 'Anthropic Admin' : 'Anthropic';
     case 'aws':
-    case 'aws_ak':
     case 'aws_bedrock_key':
       return 'AWS Bedrock';
+    case 'aws_ak':
+      return 'AWS IAM AK';
     case 'gemini':
     case 'gemini_key':
       return 'Gemini';
@@ -148,14 +149,22 @@ function defaultSubProvider(c: AggregatedCredentialItem): string {
     case 'or':
     case 'openrouter_key':
       return 'OpenRouter';
+    case 'deepseek':
+      return 'DeepSeek';
     case 'zhipu':
     case 'zhipu_key':
       return 'Zhipu';
     case 'moonshot':
+    case 'moonshot_key':
       return 'Moonshot';
+    case 'xai':
+    case 'xai_key':
+      return 'xAI';
     case 'groq':
     case 'groq_key':
       return 'Groq';
+    case 'other_ai':
+      return '其他官方 AI';
     case 'github_token':
       return 'GitHub';
     case 'slack_token':
@@ -206,8 +215,9 @@ const CLASSIFIER_SYSTEM_PROMPT = `你是 ArtexFleet 安全资产管理面板的�
 注意：context 中当前待判定的目标凭据已被标记为 <<TARGET_KEY>>（或其首尾掩码），相邻出现的其它凭据已被替换为 <OTHER_KEY>；请严格只根据针对 <<TARGET_KEY>> 的描述做判定，切勿把 <OTHER_KEY> 的状态张冠李戴！
 
 严格分类准则（严禁无依据臆测）：
-1. tier（核心价值等级，仅限以下 5 个枚举值之一）：
+1. tier（核心价值等级，仅限以下 6 个枚举值之一）：
    - "paid"：上下文中明确已验证可用且有付费额度/余额（如 Paid Tier 1~5、充值余额 > 0、is_free_tier=false、实测付费高阶模型正常响应、或明确标注有效付费 Key / 登录成功的正式高权限账号）。
+   - "low_tier"：上下文中明确仅能调用低阶/轻量模型（如仅 gpt-4o-mini / haiku / gemini-flash 可用、顶级旗舰模型 403/404 无权限），但当前仍有可用额度。
    - "free"：上下文中表明属于免费套餐或零余额受限状态（如 Free Tier、is_free_tier=true、免费试用层、429 insufficient_quota / credit balance too low / 余额为 0 / 欠费限流、或 AIza 仅限 Google Maps/Firebase 未开通大模型 API）。
    - "invalid"：上下文中已明确验证失效（如 401 Unauthorized、invalid_api_key、revoked、disabled、key not found、账号封禁或密码错误）。
    - "mock"：上下文或格式表明属于单元测试桩、示例文档占位符、假数据。
@@ -232,6 +242,30 @@ function scrubOtherSecretsFromContext(context: string, targetSecret: string): st
   return out;
 }
 
+const DEFAULT_PER_ITEM_PROBE_TIMEOUT_MS = 60_000;
+const DEFAULT_DEEP_AUDIT_ITEM_TIMEOUT_MS = 90_000;
+
+function withHardTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  const effectiveMs = Math.max(50, timeoutMs);
+  let timer: NodeJS.Timeout | undefined;
+  return new Promise<T>((resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`${label} (${effectiveMs}ms)`));
+    }, effectiveMs);
+    timer.unref();
+    promise.then(
+      (val) => {
+        if (timer) clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        if (timer) clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
 export class CredentialClassifierManager {
   private running = false;
   private processed = 0;
@@ -249,6 +283,11 @@ export class CredentialClassifierManager {
   private readonly restoredAtMs = new Map<string, number>();
   private bulkRestoredAtMs = 0;
   private onInvalidArchivedHook?: (keyHash: string, item: AggregatedCredentialItem) => void;
+  private onPaidVerifiedHook?: (
+    keyHash: string,
+    item: AggregatedCredentialItem,
+    rec: CredentialAiTagRecord,
+  ) => void;
   private readonly activeProbeFn: CredentialProbeFn | null;
   private readonly accountProbeFn: CredentialProbeFn | null;
   private readonly autoRetryCooldown = new Map<string, number>();
@@ -257,6 +296,7 @@ export class CredentialClassifierManager {
   private readonly egressProxyBridge: EgressProxyBridge | null;
   private readonly probeServiceUrl: string;
   private readonly probeServiceToken: string;
+  private readonly perItemProbeTimeoutMs: number | null;
   private lastProbeEngine: 'remote_service' | 'remote_fallback' | 'builtin' = 'builtin';
   private lastRemoteWarnAtMs = 0;
 
@@ -271,6 +311,7 @@ export class CredentialClassifierManager {
       probeServiceUrl?: string;
       probeServiceToken?: string;
       accountProbeFn?: CredentialProbeFn | null;
+      perItemProbeTimeoutMs?: number;
     },
   ) {
     // Production default enables live active probing for API credentials;
@@ -282,6 +323,10 @@ export class CredentialClassifierManager {
     this.egressProxyBridge = opts?.egressProxyBridge ?? null;
     this.probeServiceUrl = (opts?.probeServiceUrl || '').trim().replace(/\/+$/, '');
     this.probeServiceToken = (opts?.probeServiceToken || '').trim();
+    this.perItemProbeTimeoutMs =
+      typeof opts?.perItemProbeTimeoutMs === 'number' && Number.isFinite(opts.perItemProbeTimeoutMs) && opts.perItemProbeTimeoutMs > 0
+        ? Math.round(opts.perItemProbeTimeoutMs)
+        : null;
     this.lastProbeEngine = this.probeServiceUrl ? 'remote_service' : 'builtin';
   }
 
@@ -568,6 +613,12 @@ export class CredentialClassifierManager {
     this.onInvalidArchivedHook = fn;
   }
 
+  setOnPaidVerifiedHook(
+    fn?: (keyHash: string, item: AggregatedCredentialItem, rec: CredentialAiTagRecord) => void,
+  ): void {
+    this.onPaidVerifiedHook = fn;
+  }
+
   markCredentialsRestored(hashes: Iterable<string>): void {
     const now = Date.now();
     for (const h of hashes) {
@@ -585,7 +636,6 @@ export class CredentialClassifierManager {
     'gemini_key',
     'azure_openai_key',
     'azure_claude_key',
-    'aws_ak',
     'aws_bedrock_key',
     'vertex_sa_json',
     'vertex_api_key',
@@ -797,6 +847,7 @@ export class CredentialClassifierManager {
     );
     const emptyCounts: Record<CredentialAiTier, number> = {
       paid: 0,
+      low_tier: 0,
       free: 0,
       invalid: 0,
       mock: 0,
@@ -832,6 +883,7 @@ export class CredentialClassifierManager {
     const finalTagMap = this.db.getCredentialAiTagsMap();
     const tierCounts: Record<CredentialAiTier, number> = {
       paid: 0,
+      low_tier: 0,
       free: 0,
       invalid: 0,
       mock: 0,
@@ -1027,11 +1079,16 @@ export class CredentialClassifierManager {
           return;
         }
         if (probeRes?.probed) {
+          const officialNoBaseSub = new Set(['xAI', 'OpenAI', 'Anthropic', 'Gemini', 'OpenRouter', 'Zhipu']);
+          const resolvedBaseUrl =
+            probeRes.base_url === '' && officialNoBaseSub.has(probeRes.sub_provider || '')
+              ? ''
+              : probeRes.base_url || existingTag?.base_url || '';
           const rec: CredentialAiTagRecord = {
             cred_key_hash: keyHash,
             tier: probeRes.tier,
             sub_provider: probeRes.sub_provider || defaultSubProvider(item),
-            base_url: probeRes.base_url || existingTag?.base_url || '',
+            base_url: resolvedBaseUrl,
             summary: probeRes.summary.slice(0, 72),
             context_hash: this.computeContextHash(item),
             model_used: probeRes.probe_mode === 'zero_cost' ? 'probe:zero_cost' : 'probe:deep',
@@ -1047,6 +1104,95 @@ export class CredentialClassifierManager {
             updated_at: new Date().toISOString(),
           };
           this.db.upsertCredentialAiTags([rec]);
+          if (rec.tier === 'paid' && this.onPaidVerifiedHook) {
+            try {
+              this.onPaidVerifiedHook(keyHash, item, rec);
+            } catch {
+              // non-fatal background hook
+            }
+          }
+          if (
+            probeRes.companion_azure_claude &&
+            (probeRes.companion_azure_claude.tier === 'paid' || probeRes.companion_azure_claude.tier === 'low_tier')
+          ) {
+            const cc = probeRes.companion_azure_claude;
+            const parts = (item.secret || '').split('|').map((s) => s.trim());
+            const apiKey = parts[1] || '';
+            const claudeUrl = (cc.base_url || '').trim().replace(/\/+$/, '');
+            if (apiKey && claudeUrl && /\/anthropic\/v1\/messages$/i.test(claudeUrl)) {
+              const companionSecret = `${claudeUrl}|${apiKey}|v1`;
+              const companionHash = computeCredentialTagKey({ secret: companionSecret });
+              if (companionHash !== keyHash && !this.db.getDismissedCredentialHashes().has(companionHash)) {
+                const srcHost = parts[0] || '';
+                const existingCompanionTag =
+                  tagMap.get(companionHash) ?? this.db.getCredentialAiTagsMap().get(companionHash);
+                const companionItem: AggregatedCredentialItem = {
+                  id: crypto
+                    .createHash('sha256')
+                    .update(`session_extract::azure_openai_key::::::${companionSecret}`)
+                    .digest('hex')
+                    .slice(0, 20),
+                  source: 'session_extract',
+                  kind: 'azure_openai_key',
+                  provider_group: 'azure',
+                  label: 'Azure Claude Key',
+                  domain: item.domain || '',
+                  username: item.username || '',
+                  secret: companionSecret,
+                  note: '由同资源 Azure Foundry Key 自动伴随探测派生',
+                  context_snippet: [
+                    `endpoint=${claudeUrl}`,
+                    'auth_header=x-api-key',
+                    cc.models_sample?.length ? `deployments=${cc.models_sample.join(', ')}` : '',
+                    srcHost ? `derived_from=${srcHost}` : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' | ')
+                    .slice(0, 560),
+                  sources: (item.sources || []).map((s) => ({ ...s })),
+                };
+                this.db.upsertPreservedCredentials([companionItem]);
+                const companionRec: CredentialAiTagRecord = {
+                  cred_key_hash: companionHash,
+                  tier: cc.tier,
+                  sub_provider: 'Azure Claude',
+                  base_url: claudeUrl,
+                  summary: cc.summary.slice(0, 72),
+                  context_hash: this.computeContextHash(companionItem),
+                  model_used: 'probe:deep',
+                  models_sample:
+                    cc.models_sample && cc.models_sample.length > 0
+                      ? cc.models_sample
+                      : existingCompanionTag?.models_sample,
+                  rate_limit_tpm: cc.rate_limit_tpm ?? existingCompanionTag?.rate_limit_tpm,
+                  rate_limit_rpm: cc.rate_limit_rpm ?? existingCompanionTag?.rate_limit_rpm,
+                  updated_at: new Date().toISOString(),
+                };
+                this.db.upsertCredentialAiTags([companionRec]);
+                tagMap.set(companionHash, companionRec);
+              }
+            }
+          }
+          if (probeRes.tier === 'mock' && probeRes.sub_provider === '蜜罐/回调诱饵') {
+            const candidateHosts = new Set<string>();
+            if (item.domain) candidateHosts.add(item.domain);
+            const rawText = `${item.context_snippet || ''} ${item.note || ''}`;
+            for (const m of rawText.matchAll(/https?:\/\/[^\s"'<>|`,;]+/gi)) {
+              candidateHosts.add(m[0]);
+            }
+            const firstSrc = item.sources?.[0];
+            for (const h of candidateHosts) {
+              this.db.recordGlobalHostProfile({
+                host: h,
+                category: 'honeypot',
+                reason: probeRes.summary || '凭据探活命中 Canary/蜜罐诱饵',
+                source_node_name: firstSrc?.node_name || '',
+                source_task_id: firstSrc?.task_id || '',
+                source_task_name: firstSrc?.task_name || '',
+                evidence: `${item.kind}:${probeRes.summary || ''}`.slice(0, 200),
+              });
+            }
+          }
           if (this.archiveIfInvalid(item, rec, autoArchiveInvalid, probeStartedMs)) {
             localArchived += 1;
           }
@@ -1216,6 +1362,8 @@ export class CredentialClassifierManager {
         };
 
         let probeCursor = 0;
+        const itemProbeTimeoutMs =
+          this.perItemProbeTimeoutMs ?? (deepAudit ? DEFAULT_DEEP_AUDIT_ITEM_TIMEOUT_MS : DEFAULT_PER_ITEM_PROBE_TIMEOUT_MS);
         const probeWorkersCount = Math.min(4, remainingQueue.length);
         const probeWorkers = Array.from({ length: probeWorkersCount }, async () => {
           while (probeCursor < remainingQueue.length) {
@@ -1232,17 +1380,21 @@ export class CredentialClassifierManager {
             try {
               const httpRequest = resolveHttpRequest(originKey || keyHash);
               probeRes = await runWithOriginSlot(originKey, host, () =>
-                this.activeProbeFn!(item, {
-                  zeroCostOnly,
-                  deepAudit,
-                  existingBaseUrl: existingTag?.base_url || undefined,
-                  batchContext,
-                  targetModels,
-                  ...(httpRequest ? { httpRequest } : {}),
-                }),
+                withHardTimeout(
+                  this.activeProbeFn!(item, {
+                    zeroCostOnly,
+                    deepAudit,
+                    existingBaseUrl: existingTag?.base_url || undefined,
+                    batchContext,
+                    targetModels,
+                    ...(httpRequest ? { httpRequest } : {}),
+                  }),
+                  itemProbeTimeoutMs,
+                  'credential probe item timeout',
+                ),
               );
             } catch {
-              // Non-fatal probe error: fall through to AI context classification if available
+              // Non-fatal probe error / item timeout: fall through to AI context classification or unverified
             }
             applyProbeOutcome(item, keyHash, existingTag, probeRes, probeSeq, probeStartedMs);
           }
@@ -1252,77 +1404,98 @@ export class CredentialClassifierManager {
 
       // Phase 1a-relay: Zero-cost deterministic regex relay URL follow-up (replaces external LLM URL guessing)
       if (deterministicRelays.length > 0) {
-        for (const { item, baseUrl } of deterministicRelays) {
-          const relayKeyHash = computeCredentialTagKey(item);
-          const relayExistingTag = tagMap.get(relayKeyHash);
-          const relaySeq = ++this.keyProbeSeqCounter;
-          this.keyProbeLatestSeq.set(relayKeyHash, relaySeq);
-          const relayStartedMs = Date.now();
-          let relayProbe: CredentialProbeResult | null = null;
-          try {
-            const relayOrigin = getCredentialProbeOriginKey(item, baseUrl).originKey || relayKeyHash;
-            const relayHttpRequest = resolveHttpRequest(relayOrigin);
-            relayProbe = await this.activeProbeFn(item, {
-              zeroCostOnly,
-              deepAudit,
-              existingBaseUrl: baseUrl,
-              batchContext,
-              targetModels,
-              ...(relayHttpRequest ? { httpRequest: relayHttpRequest } : {}),
-            });
-          } catch {
-            relayProbe = null;
-          }
-          if ((this.keyProbeLatestSeq.get(relayKeyHash) ?? 0) > relaySeq) {
+        let relayCursor = 0;
+        const relayWorkersCount = Math.min(4, deterministicRelays.length);
+        const relayWorkers = Array.from({ length: relayWorkersCount }, async () => {
+          while (relayCursor < deterministicRelays.length) {
+            const rIdx = relayCursor++;
+            const entry = deterministicRelays[rIdx];
+            if (!entry) break;
+            const { item, baseUrl } = entry;
+            const relayKeyHash = computeCredentialTagKey(item);
+            const relayExistingTag = tagMap.get(relayKeyHash);
+            const relaySeq = ++this.keyProbeSeqCounter;
+            this.keyProbeLatestSeq.set(relayKeyHash, relaySeq);
+            const relayStartedMs = Date.now();
+            let relayProbe: CredentialProbeResult | null = null;
+            try {
+              const relayOrigin = getCredentialProbeOriginKey(item, baseUrl).originKey || relayKeyHash;
+              const relayHttpRequest = resolveHttpRequest(relayOrigin);
+              const relayTimeoutMs = this.perItemProbeTimeoutMs ?? 45_000;
+              relayProbe = await withHardTimeout(
+                this.activeProbeFn!(item, {
+                  zeroCostOnly,
+                  deepAudit,
+                  existingBaseUrl: baseUrl,
+                  batchContext,
+                  targetModels,
+                  ...(relayHttpRequest ? { httpRequest: relayHttpRequest } : {}),
+                }),
+                relayTimeoutMs,
+                'relay probe item timeout',
+              );
+            } catch {
+              relayProbe = null;
+            }
+            if ((this.keyProbeLatestSeq.get(relayKeyHash) ?? 0) > relaySeq) {
+              localProcessed += 1;
+              if (trackGlobalProgress) this.processed += 1;
+              continue;
+            }
+            if (relayProbe?.probed) {
+              const relayRec: CredentialAiTagRecord = {
+                cred_key_hash: relayKeyHash,
+                tier: relayProbe.tier,
+                sub_provider: relayProbe.sub_provider || defaultSubProvider(item),
+                base_url: relayProbe.base_url || baseUrl,
+                summary: relayProbe.summary.slice(0, 72),
+                context_hash: this.computeContextHash(item),
+                model_used: relayProbe.probe_mode === 'zero_cost' ? 'probe:zero_cost' : 'probe:deep',
+                models_sample:
+                  relayProbe.models_sample && relayProbe.models_sample.length > 0
+                    ? relayProbe.models_sample
+                    : relayExistingTag?.models_sample,
+                rate_limit_tpm: relayProbe.rate_limit_tpm ?? relayExistingTag?.rate_limit_tpm,
+                rate_limit_rpm: relayProbe.rate_limit_rpm ?? relayExistingTag?.rate_limit_rpm,
+                credits_bonus_status: relayProbe.credits_bonus_status ?? relayExistingTag?.credits_bonus_status,
+                updated_at: new Date().toISOString(),
+              };
+              this.db.upsertCredentialAiTags([relayRec]);
+              if (relayRec.tier === 'paid' && this.onPaidVerifiedHook) {
+                try {
+                  this.onPaidVerifiedHook(relayKeyHash, item, relayRec);
+                } catch {
+                  // non-fatal background hook
+                }
+              }
+              if (this.archiveIfInvalid(item, relayRec, autoArchiveInvalid, relayStartedMs)) {
+                localArchived += 1;
+              }
+              localProbed += 1;
+              localClassified += 1;
+              if (trackGlobalProgress) {
+                this.probed += 1;
+                this.classified += 1;
+              }
+            } else {
+              this.db.upsertCredentialAiTags([
+                {
+                  cred_key_hash: relayKeyHash,
+                  tier: relayExistingTag?.tier || 'unverified',
+                  sub_provider: relayExistingTag?.sub_provider || defaultSubProvider(item),
+                  base_url: baseUrl,
+                  summary: (relayExistingTag?.summary || '中转地址暂无法连通·待核验').slice(0, 52),
+                  context_hash: this.computeContextHash(item),
+                  model_used: 'probe:skipped',
+                  updated_at: new Date().toISOString(),
+                },
+              ]);
+            }
             localProcessed += 1;
             if (trackGlobalProgress) this.processed += 1;
-            continue;
           }
-          if (relayProbe?.probed) {
-            const relayRec: CredentialAiTagRecord = {
-              cred_key_hash: relayKeyHash,
-              tier: relayProbe.tier,
-              sub_provider: relayProbe.sub_provider || defaultSubProvider(item),
-              base_url: relayProbe.base_url || baseUrl,
-              summary: relayProbe.summary.slice(0, 72),
-              context_hash: this.computeContextHash(item),
-              model_used: relayProbe.probe_mode === 'zero_cost' ? 'probe:zero_cost' : 'probe:deep',
-              models_sample:
-                relayProbe.models_sample && relayProbe.models_sample.length > 0
-                  ? relayProbe.models_sample
-                  : relayExistingTag?.models_sample,
-              rate_limit_tpm: relayProbe.rate_limit_tpm ?? relayExistingTag?.rate_limit_tpm,
-              rate_limit_rpm: relayProbe.rate_limit_rpm ?? relayExistingTag?.rate_limit_rpm,
-              credits_bonus_status: relayProbe.credits_bonus_status ?? relayExistingTag?.credits_bonus_status,
-              updated_at: new Date().toISOString(),
-            };
-            this.db.upsertCredentialAiTags([relayRec]);
-            if (this.archiveIfInvalid(item, relayRec, autoArchiveInvalid, relayStartedMs)) {
-              localArchived += 1;
-            }
-            localProbed += 1;
-            localClassified += 1;
-            if (trackGlobalProgress) {
-              this.probed += 1;
-              this.classified += 1;
-            }
-          } else {
-            this.db.upsertCredentialAiTags([
-              {
-                cred_key_hash: relayKeyHash,
-                tier: relayExistingTag?.tier || 'unverified',
-                sub_provider: relayExistingTag?.sub_provider || defaultSubProvider(item),
-                base_url: baseUrl,
-                summary: (relayExistingTag?.summary || '中转地址暂无法连通·待核验').slice(0, 52),
-                context_hash: this.computeContextHash(item),
-                model_used: 'probe:skipped',
-                updated_at: new Date().toISOString(),
-              },
-            ]);
-          }
-          localProcessed += 1;
-          if (trackGlobalProgress) this.processed += 1;
-        }
+        });
+        await Promise.all(relayWorkers);
       }
     }
 
@@ -1340,11 +1513,16 @@ export class CredentialClassifierManager {
           const acctStartedMs = Date.now();
           try {
             const httpRequest = resolveHttpRequest(curHash);
-            const probeRes = await this.accountProbeFn!(item, {
-              zeroCostOnly: true,
-              timeoutMs: 20_000,
-              ...(httpRequest ? { httpRequest } : {}),
-            });
+            const acctTimeoutMs = this.perItemProbeTimeoutMs ?? 45_000;
+            const probeRes = await withHardTimeout(
+              this.accountProbeFn!(item, {
+                zeroCostOnly: true,
+                timeoutMs: 20_000,
+                ...(httpRequest ? { httpRequest } : {}),
+              }),
+              acctTimeoutMs,
+              'account probe item timeout',
+            );
 
             let effectiveHash = curHash;
             let latestSecret = item.secret;
@@ -1582,13 +1760,15 @@ export class CredentialClassifierManager {
           .slice(0, 52) ||
         (tier === 'paid'
           ? '上下文验证付费可用'
-          : tier === 'free'
-            ? '免费层或零余额受限'
-            : tier === 'invalid'
-              ? '上下文确认已失效'
-              : tier === 'mock'
-                ? '测试/示例占位符'
-                : '仅配置提取待核验');
+          : tier === 'low_tier'
+            ? '仅低阶模型可用'
+            : tier === 'free'
+              ? '免费层或零余额受限'
+              : tier === 'invalid'
+                ? '上下文确认已失效'
+                : tier === 'mock'
+                  ? '测试/示例占位符'
+                  : '仅配置提取待核验');
 
       if (item.kind === 'generic_sk' && baseUrl && isSafePublicProbeUrl(baseUrl)) {
         discoveredRelays.push({ item, baseUrl });
@@ -1715,6 +1895,30 @@ export class CredentialClassifierManager {
 
         const body = await new Promise<string>((resolve, reject) => {
           const reqFn = isHttps ? https.request : http.request;
+          let settled = false;
+          let activeRes: http.IncomingMessage | null = null;
+          const finishOk = (txt: string) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(hardTimer);
+            resolve(txt);
+          };
+          const finishErr = (err: Error) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(hardTimer);
+            try {
+              if (activeRes && !activeRes.destroyed) activeRes.destroy();
+            } catch {
+              // ignore
+            }
+            try {
+              if (!r.destroyed) r.destroy();
+            } catch {
+              // ignore
+            }
+            reject(err);
+          };
           const r = reqFn(
             {
               hostname: parsed.hostname,
@@ -1726,20 +1930,50 @@ export class CredentialClassifierManager {
               rejectUnauthorized: false,
             },
             (res) => {
+              activeRes = res;
               const chunks: Buffer[] = [];
               res.on('data', (c: Buffer) => chunks.push(c));
               res.on('end', () => {
                 const txt = Buffer.concat(chunks).toString('utf8');
                 if ((res.statusCode || 500) >= 400) {
-                  reject(new Error(`[${ep.name}] HTTP ${res.statusCode}: ${txt.slice(0, 160)}`));
+                  finishErr(new Error(`[${ep.name}] HTTP ${res.statusCode}: ${txt.slice(0, 160)}`));
                 } else {
-                  resolve(txt);
+                  finishOk(txt);
                 }
+              });
+              res.on('aborted', () => finishErr(new Error(`[${ep.name}] LLM response aborted`)));
+              res.on('error', (err) => finishErr(err instanceof Error ? err : new Error(String(err))));
+              res.on('close', () => {
+                setImmediate(() => {
+                  if (settled) return;
+                  if (res.complete) {
+                    const txt = Buffer.concat(chunks).toString('utf8');
+                    if ((res.statusCode || 500) >= 400) {
+                      finishErr(new Error(`[${ep.name}] HTTP ${res.statusCode}: ${txt.slice(0, 160)}`));
+                    } else {
+                      finishOk(txt);
+                    }
+                  } else {
+                    finishErr(new Error(`[${ep.name}] LLM response closed prematurely`));
+                  }
+                });
               });
             },
           );
-          r.on('timeout', () => r.destroy(new Error(`[${ep.name}] LLM timeout`)));
-          r.on('error', reject);
+          const hardTimer = setTimeout(() => {
+            finishErr(new Error(`[${ep.name}] LLM wall-clock timeout`));
+          }, 45_000);
+          hardTimer.unref();
+          r.on('timeout', () => finishErr(new Error(`[${ep.name}] LLM timeout`)));
+          r.on('error', (err) => finishErr(err instanceof Error ? err : new Error(String(err))));
+          r.on('close', () => {
+            if (settled || activeRes) return;
+            setImmediate(() => {
+              if (!settled && !activeRes && (r.destroyed || Boolean(r.socket?.destroyed))) {
+                finishErr(new Error(`[${ep.name}] LLM request closed without response`));
+              }
+            });
+          });
           r.write(payload);
           r.end();
         });

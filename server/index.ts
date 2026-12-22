@@ -2,15 +2,17 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ArtexClient } from './artex-client.js';
+import { AssetHubSyncService } from './asset-hub-sync.js';
 import { loadConfig } from './config.js';
 import { loadOrCreateMasterKey } from './crypto.js';
 import { FleetDB } from './db.js';
 import { FleetOrchestrator } from './deployer.js';
-import { FleetKBSyncService } from './kb-sync.js';
+import { FleetKBSyncService, seedCuratedFleetKB } from './kb-sync.js';
 import { EgressProxyBridge } from './egress-proxy-bridge.js';
 import { ProbeEgressRouter } from './probe-egress-router.js';
 import { createApiApp } from './routes.js';
 import { AutoSyncScheduler } from './scheduler.js';
+import { TaskCleanupManager } from './task-cleanup.js';
 import { TunnelManager } from './tunnel.js';
 import { NodeProxyManager } from './node-proxy.js';
 
@@ -24,6 +26,18 @@ function main(): void {
   const masterKey = loadOrCreateMasterKey(config.dataDir, config.masterKey);
   const dbPath = path.join(config.dataDir, 'fleet.db');
   const db = new FleetDB(dbPath, masterKey);
+  const kbSeedRes = seedCuratedFleetKB(db, config.fleetRoot);
+  if (kbSeedRes.inserted > 0) {
+    console.log(
+      `[ArtexFleet Lite] Seeded ${kbSeedRes.inserted} curated generic KB entries from seeds/fleet-kb-approved.json (skipped=${kbSeedRes.skipped})`,
+    );
+  }
+  const tplSeedRes = db.seedDefaultTaskTemplates();
+  if (tplSeedRes.inserted > 0 || tplSeedRes.upgraded > 0) {
+    console.log(
+      `[ArtexFleet Lite] Task template preset ready (inserted=${tplSeedRes.inserted}, upgraded=${tplSeedRes.upgraded})`,
+    );
+  }
   const tunnels = new TunnelManager(db);
   const proxyCookieSecret = crypto
     .createHmac('sha256', masterKey)
@@ -31,11 +45,14 @@ function main(): void {
     .digest('hex');
   const nodeProxies = new NodeProxyManager(config.host, proxyCookieSecret);
   const artexClient = new ArtexClient(db, tunnels);
-  const orchestrator = new FleetOrchestrator(db, config, tunnels, artexClient);
+  const assetHub = new AssetHubSyncService(db, config);
+  const orchestrator = new FleetOrchestrator(db, config, tunnels, artexClient, { assetHub });
   const probeEgressRouter = new ProbeEgressRouter(db, tunnels);
   const egressProxyBridge = new EgressProxyBridge(probeEgressRouter);
   const kbSync = new FleetKBSyncService(db, artexClient);
-  const scheduler = new AutoSyncScheduler(db, orchestrator, { kbSync });
+  const taskCleanup = new TaskCleanupManager(db, artexClient);
+  orchestrator.setTaskCleanup(taskCleanup);
+  const scheduler = new AutoSyncScheduler(db, orchestrator, { kbSync, taskCleanup, assetHub });
 
   const app = createApiApp({
     config,
@@ -47,8 +64,10 @@ function main(): void {
     orchestrator,
     scheduler,
     kbSync,
+    taskCleanup,
     probeEgressRouter,
     egressProxyBridge,
+    assetHub,
   });
 
   const server = app.listen(config.port, config.host, () => {
@@ -57,6 +76,9 @@ function main(): void {
     console.log(`[ArtexFleet Lite] Data dir: ${config.dataDir}`);
     if (config.probeServiceUrl) {
       console.log(`[ArtexFleet Lite] Probe microservice: ${config.probeServiceUrl} (with private child-egress bridge & builtin fallback)`);
+    }
+    if (assetHub.isEnabled()) {
+      console.log(`[ArtexFleet Lite] Mutual asset hub sync: ENABLED (${config.assetHubUrl}, mode=${config.assetHubMatchMode}, interval=${config.assetHubSyncIntervalSec}s)`);
     }
     if (config.adminPassword) {
       console.log('[ArtexFleet Lite] Panel admin password gate: ENABLED');

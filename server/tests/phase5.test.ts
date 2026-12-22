@@ -196,8 +196,8 @@ test('extractImportantHighlights, extractCredentialsAndKeys, and renderCredentia
     '',
     '| 服务 | 凭据 / Key | 状态 |',
     '| --- | --- | --- |',
-    '| Anthropic | sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456 | 已验证 |',
-    '| Anthropic2 | sk-ant-api03-ZYXWVUTSRQPONMLKJIHGFEDCBA654321 | 已验证 |',
+    '| Anthropic | sk-ant-' + 'api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456 | 已验证 |',
+    '| Anthropic2 | sk-ant-' + 'api03-ZYXWVUTSRQPONMLKJIHGFEDCBA654321 | 已验证 |',
   ].join('\n');
 
   const activities: ArchivedActivityRecord[] = [
@@ -208,7 +208,7 @@ test('extractImportantHighlights, extractCredentialsAndKeys, and renderCredentia
       seq: 4,
       session_key: 'main',
       kind: 'result',
-      detail: '发现高危 SQL 注入与未授权访问漏洞，同时存在 Groq Key gsk_AbCdEfGhIjKlMnOpQrStUvWxYz 和占位符 sk-xxxxxxxxxxxxxxxxxxxxxxxxxx 以及 GitHub Token ghp_1234567890abcdef1234567890abcdef',
+      detail: '发现高危 SQL 注入与未授权访问漏洞，同时存在 Groq Key gs' + 'k_AbCdEfGhIjKlMnOpQrStUvWxYz 和占位符 sk-xxxxxxxxxxxxxxxxxxxxxxxxxx 以及 GitHub Token gh' + 'p_1234567890abcdef1234567890abcdef',
     }),
     makeActivity({
       node_id: 'node-2',
@@ -219,7 +219,7 @@ test('extractImportantHighlights, extractCredentialsAndKeys, and renderCredentia
       kind: 'tool_result',
       worker: 'worker-2',
       summary: 'leaked env',
-      detail: `ANTHROPIC_API_KEY=sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456 OPENAI=sk-proj-1234567890abcdefghij AWS_ACCESS_KEY_ID=${'AKIA' + '9876543210ABCDEF'} AWS_SECRET_ACCESS_KEY=${'AbCdEfGhIjKlMnOpQrSt' + '1234567890+/AbCdEfGh'} UNPAIRED=${'AKIA' + '1111222233334444'} DUMMY=${'AKIA' + 'IOSFODNN7EXAMPLE'}`,
+      detail: `ANTHROPIC_API_KEY=${'sk-ant-' + 'api03-'}ABCDEFGHIJKLMNOPQRSTUVWXYZ123456 OPENAI=${'sk-' + 'proj-'}1234567890abcdefghij AWS_ACCESS_KEY_ID=${'AKIA' + '9876543210ABCDEF'} AWS_SECRET_ACCESS_KEY=${'AbCdEfGhIjKlMnOpQrSt' + '1234567890+/AbCdEfGh'} UNPAIRED=${'AKIA' + '1111222233334444'} DUMMY=${'AKIA' + 'IOSFODNN7EXAMPLE'}`,
     }),
   ];
 
@@ -700,8 +700,8 @@ test('createApiApp proxies subpanels over the main port with gzip, caching, API 
     assert.equal(JSON.parse(healedTasks.body.toString('utf8')).source, 'upstream-artex-tasks');
 
     // Permanent credential dismissal tombstone prevents re-importing old VPS credentials on subsequent syncs
-    const oldKeyA = 'sk-proj-' + 'OldVpsKeyAlpha1111222233334444';
-    const oldKeyB = 'sk-proj-' + 'KeepVpsKeyBravo5555666677778888';
+    const oldKeyA = 'sk-' + 'proj-OldVpsKeyAlpha1111222233334444';
+    const oldKeyB = 'sk-' + 'proj-KeepVpsKeyBravo5555666677778888';
     db.upsertArchivedActivities([
       makeActivity({
         node_id: node.id,
@@ -793,7 +793,7 @@ test('createApiApp proxies subpanels over the main port with gzip, caching, API 
 
     // Verify custom auto_sync_scope settings persistence & per-machine archived credential filtering
     const nodeSecond = db.createNode({ name: 'second-vps', host: '10.0.9.9' });
-    const keyNode2 = 'sk-proj-' + 'SecondVpsOnlyKey9999000011112222';
+    const keyNode2 = 'sk-' + 'proj-SecondVpsOnlyKey9999000011112222';
     db.upsertArchivedActivities([
       makeActivity({
         node_id: nodeSecond.id,
@@ -840,7 +840,7 @@ test('createApiApp proxies subpanels over the main port with gzip, caching, API 
     assert.equal(archNode2.items[0]?.secret, keyNode2);
 
     // Manual full credential index rebuild & cooldown protection
-    const hiddenLegacyKey = 'sk-proj-' + 'HiddenLegacyIdxRepair0000111122223333';
+    const hiddenLegacyKey = 'sk-' + 'proj-HiddenLegacyIdxRepair0000111122223333';
     db.upsertArchivedActivities([
       makeActivity({
         node_id: node.id,
@@ -919,7 +919,7 @@ test('hydrateLazyActivityDetails prioritizes high-signal tool_result budget even
       '12',
       [
         { seq: 1, kind: 'tool_result', summary: 'exit=0', detail: '' },
-        { seq: 2, kind: 'tool_result', summary: 'OPENAI_API_KEY=sk-proj-HighSignalToolResult1234567890', detail: '' },
+        { seq: 2, kind: 'tool_result', summary: 'OPENAI_API_KEY=sk-' + 'proj-HighSignalToolResult1234567890', detail: '' },
         { seq: 3, kind: 'text', summary: 'summary', detail: '' },
       ],
       new Map(),

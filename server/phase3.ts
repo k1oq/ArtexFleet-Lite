@@ -11,6 +11,7 @@ import {
   assessOpenAiCreditsRisk,
   estimateProviderTierAdvice,
   inferSupplyProviderKey,
+  isCanaryOrOastUrl,
 } from './credential-supply-format.js';
 import type {
   AggregatedCredentialItem,
@@ -572,10 +573,12 @@ const SECRET_PATTERNS: Array<{ kind: string; provider_group: string; label: stri
   { kind: 'anthropic_key', provider_group: 'ant', label: 'Anthropic Key', regex: /\bsk-ant-(?:api\d+-|oat\d+-|admin\d+-|usr-)[A-Za-z0-9_-]{16,}\b/g },
   { kind: 'openai_key', provider_group: 'oai', label: 'OpenAI Key', regex: /\bsk-(?:proj-|svcacct-|admin-)[A-Za-z0-9_-]{16,}\b/g },
   { kind: 'openrouter_key', provider_group: 'or', label: 'OpenRouter Key', regex: /\bsk-or-v1-[a-f0-9]{48,}\b/g },
+  { kind: 'moonshot_key', provider_group: 'moonshot', label: 'Kimi Code Key', regex: /\bsk-kimi-[A-Za-z0-9_-]{20,}\b/g },
+  { kind: 'xai_key', provider_group: 'xai', label: 'xAI Key', regex: /\bxai-[A-Za-z0-9_-]{24,}\b/g },
   { kind: 'gemini_key', provider_group: 'gemini', label: 'Gemini Key', regex: /\bAIza[0-9A-Za-z_-]{35}\b/g },
   { kind: 'vertex_api_key', provider_group: 'vertex', label: 'Vertex AI Key', regex: /\bAQ\.Ab8[A-Za-z0-9_-]{30,120}\b/g },
   { kind: 'aws_bedrock_key', provider_group: 'aws', label: 'AWS Bedrock Key', regex: /(?<![A-Za-z0-9+/_-])ABSK[A-Za-z0-9+/=_-]{32,512}(?![A-Za-z0-9+/=_-])/g },
-  { kind: 'aws_ak', provider_group: 'aws', label: 'AWS Bedrock Key', regex: /\bAKIA[0-9A-Z]{16}\b/g },
+  { kind: 'aws_ak', provider_group: 'other', label: 'AWS IAM AK', regex: /\bAKIA[0-9A-Z]{16}\b/g },
   { kind: 'groq_key', provider_group: 'other', label: 'Groq Key', regex: /\bgsk_[A-Za-z0-9]{20,}\b/g },
   { kind: 'github_token', provider_group: 'other', label: 'GitHub Token', regex: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g },
   { kind: 'slack_token', provider_group: 'other', label: 'Slack Token', regex: /\bxox[baprs]-[A-Za-z0-9-]{16,}\b/g },
@@ -652,9 +655,13 @@ export function isPlausibleAbskBedrockKey(raw: string): boolean {
   const s = stripMarkdownCellFormatting(raw);
   if (!/^ABSK[A-Za-z0-9+/=_-]{32,512}$/.test(s)) return false;
   try {
-    const b64 = s.slice(4).replace(/-/g, '+').replace(/_/g, '/');
-    const decoded = Buffer.from(b64, 'base64').toString('utf8');
-    return decoded.startsWith('BedrockAPIKey-');
+    const rawB64 = s.slice(4).replace(/-/g, '+').replace(/_/g, '/');
+    const padLen = (4 - (rawB64.length % 4)) % 4;
+    const decoded = Buffer.from(rawB64 + '='.repeat(padLen), 'base64').toString('utf8');
+    return (
+      decoded.startsWith('BedrockAPIKey-') ||
+      /^[A-Za-z0-9+=,.@_-]{1,64}-at-\d{12}:[A-Za-z0-9+/=_-]{16,}$/.test(decoded)
+    );
   } catch {
     return false;
   }
@@ -1139,6 +1146,9 @@ function extractClaudeOauthCredentials(text: string): ExtractedAccountCandidate[
 
     const email = String(obj.email || oauth.email || '').trim();
     const subscriptionType = String(oauth.subscriptionType || oauth.subscription_type || obj.subscriptionType || '').trim();
+    const rateLimitTier = String(
+      oauth.rateLimitTier || oauth.rate_limit_tier || obj.rateLimitTier || obj.rate_limit_tier || '',
+    ).trim();
     const canonicalObj = {
       claudeAiOauth: {
         accessToken: at,
@@ -1146,6 +1156,7 @@ function extractClaudeOauthCredentials(text: string): ExtractedAccountCandidate[
         ...(oauth.expiresAt ? { expiresAt: oauth.expiresAt } : {}),
         ...(Array.isArray(oauth.scopes) ? { scopes: oauth.scopes } : {}),
         ...(subscriptionType ? { subscriptionType } : {}),
+        ...(rateLimitTier ? { rateLimitTier } : {}),
       },
       ...(email ? { email } : {}),
     };
@@ -1504,7 +1515,7 @@ export function extractAccountCandidatesFromText(
   return Array.from(dedup.values()).map((c) => ({ ...c, sources: [src] }));
 }
 
-function extractGcpServiceAccountJsons(text: string): Array<{
+export function extractGcpServiceAccountJsons(text: string): Array<{
   canonicalJson: string;
   projectId: string;
   clientEmail: string;
@@ -1516,10 +1527,39 @@ function extractGcpServiceAccountJsons(text: string): Array<{
   const seen = new Set<string>();
   let m: RegExpExecArray | null;
   while ((m = markerRe.exec(text)) !== null) {
-    const startSearch = Math.max(0, m.index - 400);
-    const openIdx = text.lastIndexOf('{', m.index);
-    if (openIdx < startSearch) continue;
+    const startSearch = Math.max(0, m.index - 6144);
     const escaped = m[0].startsWith('\\"');
+    const targetParity = escaped ? 1 : 0;
+    let openIdx = -1;
+    let bDepth = 0;
+    let bInStr = false;
+    for (let i = m.index - 1; i >= startSearch; i--) {
+      const ch = text[i];
+      if (ch === '"') {
+        let bs = 0;
+        for (let k = i - 1; k >= startSearch && text[k] === '\\'; k--) bs++;
+        if (bs % 2 === targetParity) bInStr = !bInStr;
+        continue;
+      }
+      if (!bInStr) {
+        if (ch === '}') bDepth++;
+        else if (ch === '{') {
+          if (bDepth === 0) {
+            openIdx = i;
+            break;
+          }
+          bDepth--;
+        }
+      }
+    }
+    if (openIdx < 0) {
+      const lastOpen = text.lastIndexOf('{', m.index);
+      if (lastOpen >= startSearch && text.length - lastOpen <= 8192) {
+        // Fallback only for flat objects within 400 bytes of the brace
+        if (m.index - lastOpen <= 400) openIdx = lastOpen;
+      }
+    }
+    if (openIdx < 0) continue;
     let depth = 0;
     let inStr = false;
     let esc = false;
@@ -1558,8 +1598,9 @@ function extractGcpServiceAccountJsons(text: string): Array<{
     try {
       const obj = JSON.parse(candidate) as Record<string, unknown>;
       if (obj.type !== 'service_account') continue;
-      const projectId = String(obj.project_id || '').trim();
       const clientEmail = String(obj.client_email || '').trim();
+      const emailProjectMatch = /@([^.\s@]+)\.iam\.gserviceaccount\.com$/i.exec(clientEmail);
+      const projectId = String(obj.project_id || '').trim() || emailProjectMatch?.[1] || '';
       const privateKey = String(obj.private_key || '').trim();
       const privateKeyId = String(obj.private_key_id || '').trim();
       const tokenUri = String(obj.token_uri || 'https://oauth2.googleapis.com/token').trim();
@@ -1736,7 +1777,7 @@ const DETERMINISTIC_MOCK_PHRASE_RE =
   /(?:-test\b|_test\b|-mock\b|_mock\b|mocktest|justformock|notarealkey|1234567890abcdef|verysecretlongkey|scope-restricted|test-setup-token|setup-token-value|direct-messages-test|subagent-(?:stream-)?key-test|silent-handshake-test|global-disable-passthrough|example|placeholder|dummy|fake[_-]?key|sample[_-]?key|test[_-]?key|your[_-]?(?:api[_-]?)?key)/i;
 
 const KNOWN_SECRET_PREFIX_RE =
-  /^(?:sk-ant-(?:api\d+|oat\d+|admin\d+|usr|sid\d+)-|sk-proj-|sk-svcacct-|sk-or-v1-|sk-admin-|sk-|gsk_|AIza|gh[pousr]_|AKIA|ASIA|xox[baprs]-)/i;
+  /^(?:sk-ant-(?:api\d+|oat\d+|admin\d+|usr|sid\d+)-|sk-proj-|sk-svcacct-|sk-or-v1-|sk-admin-|sk-kimi-|sk-|xai-|gsk_|AIza|gh[pousr]_|AKIA|ASIA|xox[baprs]-)/i;
 
 /**
  * Unified deterministic detector for unit-test/fixture/placeholder API keys.
@@ -1748,12 +1789,15 @@ export function isDeterministicMockCredential(secret: string): boolean {
   const s = (secret || '').trim();
   if (!s) return false;
   // Non-key gateway / custom relay / platform token entries in `other`
-  if (/^(?:gateway|relay|token)\|https?:\/\//i.test(s)) {
+  if (/^(?:gateway|relay|token)\|/i.test(s)) {
+    const urlPart = s.split('|')[1]?.trim() || '';
+    if (urlPart && isCanaryOrOastUrl(urlPart)) return true;
     return /(?:example\.com|example\.org|placeholder|dummy|mock|localhost|127\.0\.0\.1)/i.test(s);
   }
   // Composite Azure format: resource|apikey|apiVersion
   if (/^https?:\/\/[^|]+\|[^|]+/.test(s)) {
     const [resPart = '', keyPart = ''] = s.split('|');
+    if (isCanaryOrOastUrl(resPart)) return true;
     if (/(?:example|your-resource|placeholder|dummy|mock)\.(?:openai|services\.ai|cognitiveservices)\.azure\.com/i.test(resPart)) {
       return true;
     }
@@ -1775,11 +1819,14 @@ export function isDeterministicMockCredential(secret: string): boolean {
     return /example|placeholder|dummy|your-project/i.test(s);
   }
   if (DETERMINISTIC_MOCK_PHRASE_RE.test(s)) return true;
-  if (/^(?:sk|gsk_|AIza)[xX*01_-]{12,}$/.test(s)) return true;
+  if (/^(?:sk|xai-|gsk_|AIza)[xX*01_-]{12,}$/.test(s)) return true;
 
   const body = s.replace(KNOWN_SECRET_PREFIX_RE, '');
   if (body !== s && body.length > 0) {
-    if (/^(?:fake|mock|dummy|sample|revok(?:e|ed)|invalid|test(?:ing)?(?:[-_0-9]|$)|xxxx|000000|111111|aaaaaa)/i.test(body)) {
+    if (
+      /^(?:fake|mock|dummy|sample|canary|revok(?:e|ed)|invalid|test(?:ing)?(?:[-_0-9]|$)|xxxx|000000|111111|aaaaaa)/i.test(body) ||
+      /(?:^|[-_])canary\d*(?:[-_]|$)/i.test(body)
+    ) {
       return true;
     }
     if (/(.)\1{7,}/.test(body)) {
@@ -1845,8 +1892,8 @@ function unwrapBacktickSoftWrappedTokens(rawText: string): string {
       .filter(Boolean);
     if (lines.length < 2 || lines.length > 6) return full;
     if (!lines.every((l) => /^[A-Za-z0-9._+/=-]+$/.test(l))) return full;
-    if (!/^(?:sk-(?:proj-|ant-(?:api\d+-|oat\d+-|admin\d+-|usr-)|or-v1-)|ABSK|AQ\.Ab8)/i.test(lines[0])) return full;
-    if (lines.slice(1).some((l) => /^(?:sk-|AIza|AKIA|ASIA|ABSK|AQ\.Ab8|gsk_|gh[pousr]_|https?:\/\/)/i.test(l))) {
+    if (!/^(?:sk-(?:proj-|ant-(?:api\d+-|oat\d+-|admin\d+-|usr-)|or-v1-)|xai-|ABSK|AQ\.Ab8)/i.test(lines[0])) return full;
+    if (lines.slice(1).some((l) => /^(?:sk-|xai-|AIza|AKIA|ASIA|ABSK|AQ\.Ab8|gsk_|gh[pousr]_|https?:\/\/)/i.test(l))) {
       return full;
     }
     return `\`${lines.join('')}\``;
@@ -2042,6 +2089,9 @@ export function extractCredentialsAndKeys(
   ) => {
     const cleanUrl = entryType === 'relay' ? normalizeRelayApiBaseUrl(rawEndpoint) : normalizeGatewayUrl(rawEndpoint);
     const cleanTok = stripMarkdownCellFormatting(rawToken);
+    if ((cleanUrl && isCanaryOrOastUrl(cleanUrl)) || isCanaryOrOastUrl(stripMarkdownCellFormatting(rawEndpoint))) {
+      return;
+    }
     if (entryType === 'gateway') {
       if (!cleanUrl) return;
       const secret = `gateway|${cleanUrl}|no-auth`;
@@ -2101,7 +2151,7 @@ export function extractCredentialsAndKeys(
     if (!cleanTok || cleanTok.length < 16 || /[\s•…]|\.\.\./.test(cleanTok)) return;
     if (/placeholder|example|dummy|mock/i.test(cleanTok)) return;
     const hostPrefix = cleanUrl || stripMarkdownCellFormatting(rawEndpoint).replace(/^https?:\/\//i, '').split('/')[0];
-    const secret = hostPrefix ? `token|${hostPrefix}|${cleanTok}` : cleanTok;
+    const normHost = hostPrefix.replace(/^https?:\/\//i, '').split('/')[0].split(':')[0].toLowerCase();
     const ctx = [
       opts.subType ? `sub_type=${opts.subType}` : '',
       cleanUrl ? `base_url=${cleanUrl}` : '',
@@ -2110,20 +2160,129 @@ export function extractCredentialsAndKeys(
     ]
       .filter(Boolean)
       .join(' | ');
-    addEntry(
-      {
-        source: 'session_extract',
-        kind: 'platform_token',
-        provider_group: 'other',
-        label: opts.subType || '高权限令牌/密钥',
-        domain: '',
-        username: '',
-        secret,
-        note,
-        context_snippet: ctx.slice(0, 500),
-      },
-      src,
-    );
+
+    // Rescue direct official AI API keys so they land in their real AI provider group instead of generic platform_token
+    if (/^[a-f0-9]{32}\.[A-Za-z0-9]{12,32}$/.test(cleanTok) || /(?:^|\.)(?:bigmodel\.cn|z\.ai|zhipuai\.cn)$/i.test(normHost)) {
+      addEntry(
+        {
+          source: 'session_extract',
+          kind: 'zhipu_key',
+          provider_group: 'zhipu',
+          label: opts.subType || 'Zhipu API Key',
+          domain: '',
+          username: '',
+          secret: cleanTok,
+          note,
+          context_snippet: ctx.slice(0, 500),
+        },
+        src,
+      );
+      return;
+    }
+    if (cleanTok.startsWith('gsk_') || /(?:^|\.)groq\.com$/i.test(normHost)) {
+      addEntry(
+        {
+          source: 'session_extract',
+          kind: 'groq_key',
+          provider_group: 'groq',
+          label: opts.subType || 'Groq API Key',
+          domain: '',
+          username: '',
+          secret: cleanTok,
+          note,
+          context_snippet: ctx.slice(0, 500),
+        },
+        src,
+      );
+      return;
+    }
+    if (/(?:^|\.)deepseek\.com$/i.test(normHost)) {
+      addEntry(
+        {
+          source: 'session_extract',
+          kind: 'generic_sk',
+          provider_group: 'deepseek',
+          label: opts.subType || 'DeepSeek API Key',
+          domain: '',
+          username: '',
+          secret: cleanTok,
+          note,
+          context_snippet: (ctx || 'base_url=https://api.deepseek.com/v1').slice(0, 500),
+        },
+        src,
+      );
+      return;
+    }
+    if (
+      /(?:^|\.)(?:moonshot\.(?:cn|ai)|kimi\.com)$/i.test(normHost) ||
+      /^sk-kimi-[A-Za-z0-9_-]{20,}$/.test(cleanTok)
+    ) {
+      const defaultEp =
+        /(?:^|\.)kimi\.com$/i.test(normHost) || cleanTok.startsWith('sk-kimi-')
+          ? 'https://api.kimi.com/coding/v1'
+          : `https://${normHost}/v1`;
+      addEntry(
+        {
+          source: 'session_extract',
+          kind: cleanTok.startsWith('sk-kimi-') ? 'moonshot_key' : 'generic_sk',
+          provider_group: 'moonshot',
+          label: opts.subType || 'Moonshot / Kimi API Key',
+          domain: '',
+          username: '',
+          secret: cleanTok,
+          note,
+          context_snippet: (ctx || `base_url=${defaultEp}`).slice(0, 500),
+        },
+        src,
+      );
+      return;
+    }
+    if (
+      cleanTok.startsWith('xai-') ||
+      /(?:^|\.)x\.ai$/i.test(normHost)
+    ) {
+      addEntry(
+        {
+          source: 'session_extract',
+          kind: 'xai_key',
+          provider_group: 'xai',
+          label: opts.subType || 'xAI API Key',
+          domain: '',
+          username: '',
+          secret: cleanTok,
+          note,
+          context_snippet: (ctx || 'base_url=https://api.x.ai/v1').slice(0, 500),
+        },
+        src,
+      );
+      return;
+    }
+    if (
+      /^(?:nvapi-|pplx-|csk-|cpk_)/.test(cleanTok) ||
+      /(?:^|\.)(?:mistral\.ai|minimax\.(?:io|chat|com)|minimaxi\.com|deepinfra\.com|integrate\.api\.nvidia\.com|volces\.com|chutes\.ai|siliconflow\.(?:cn|com)|together\.(?:xyz|ai)|fireworks\.ai|perplexity\.ai|cerebras\.ai|dashscope(?:-intl)?\.aliyuncs\.com)$/i.test(
+        normHost,
+      )
+    ) {
+      const secret = cleanUrl ? `relay|${cleanUrl}|${cleanTok}` : cleanTok;
+      addEntry(
+        {
+          source: 'session_extract',
+          kind: cleanUrl ? 'relay_api_key' : 'platform_token',
+          provider_group: 'other_ai',
+          label: opts.subType || '官方 AI API Key',
+          domain: '',
+          username: '',
+          secret,
+          note,
+          context_snippet: ctx.slice(0, 500),
+        },
+        src,
+      );
+      return;
+    }
+
+    // Non-AI miscellaneous platform tokens (e.g. management.azure.com ARM tokens, site tokens) are intentionally dropped.
+    void hostPrefix;
   };
 
   const addAwsEntry = (
@@ -2159,8 +2318,8 @@ export function extractCredentialsAndKeys(
       {
         source: 'session_extract',
         kind: 'aws_ak',
-        provider_group: 'aws',
-        label: 'AWS Bedrock Key',
+        provider_group: 'other',
+        label: 'AWS IAM AK',
         domain: '',
         username: '',
         secret,
@@ -2171,11 +2330,118 @@ export function extractCredentialsAndKeys(
     );
   };
 
+  const STRUCTURED_BUCKET_PROVIDER_MAP: Record<string, string> = {
+    aws: 'aws',
+    aws_bedrock: 'aws',
+    bedrock: 'aws',
+    azure: 'azure',
+    azure_oai: 'azure_oai',
+    azure_openai: 'azure_oai',
+    azure_claude: 'azure_claude',
+    azure_anthropic: 'azure_claude',
+    vertex: 'vertex',
+    service_account_json: 'vertex',
+    openai: 'openai',
+    oai: 'openai',
+    anthropic: 'anthropic',
+    ant: 'anthropic',
+    gemini: 'gemini',
+    google_ai_studio: 'gemini',
+    gemini_google_ai_studio: 'gemini',
+    openrouter: 'openrouter',
+    or: 'openrouter',
+    zhipu: 'zhipu',
+    zhipu_zai: 'zhipu',
+    moonshot: 'moonshot',
+    kimi: 'moonshot',
+    deepseek: 'deepseek',
+    groq: 'groq',
+    relay: 'relay',
+    gateway: 'gateway',
+    other: 'other',
+    antigravity: 'antigravity',
+    codex_oauth: 'codex_oauth',
+    claude_oauth: 'claude_oauth',
+    gemini_oauth: 'gemini_oauth',
+    other_oauth: 'other_oauth',
+  };
+
+  const normalizeStructuredCredEntries = (parsed: unknown): unknown[] => {
+    if (Array.isArray(parsed)) return parsed;
+    if (!parsed || typeof parsed !== 'object') return [];
+    const obj = parsed as Record<string, unknown>;
+    const hasTopLevelPayload =
+      Boolean(obj.provider) ||
+      [
+        'api_key',
+        'key',
+        'token',
+        'secret',
+        'access_key_id',
+        'service_account_json',
+        'private_key',
+        'auth_json',
+        'id_token_email',
+      ].some((k) => k in obj) ||
+      obj.type === 'service_account' ||
+      obj.type === 'antigravity';
+    if (hasTopLevelPayload) return [obj];
+
+    const out: Record<string, unknown>[] = [];
+    const pushBucketVal = (mappedProv: string, val: unknown) => {
+      if (typeof val === 'string') {
+        const s = val.trim();
+        if (!s || s.length < 16 || /\s|[\u4e00-\u9fff]/.test(s)) return;
+        out.push({ provider: mappedProv, api_key: s });
+        return;
+      }
+      if (!val || typeof val !== 'object' || Array.isArray(val)) return;
+      const rec = val as Record<string, unknown>;
+      if (rec.found === false) return;
+      if (rec.type === 'service_account' || Boolean(rec.private_key)) {
+        out.push({ provider: 'vertex', service_account_json: rec });
+        return;
+      }
+      const hasRecPayload = Boolean(
+        rec.api_key ||
+          rec.key ||
+          rec.token ||
+          rec.secret ||
+          rec.access_key_id ||
+          rec.endpoint ||
+          rec.base_url ||
+          rec.url ||
+          rec.resource ||
+          rec.service_account_json ||
+          rec.auth_json ||
+          rec.id_token_email ||
+          rec.claudeAiOauth,
+      );
+      if (!hasRecPayload) return;
+      out.push({
+        ...rec,
+        provider: String(rec.provider || mappedProv).trim() || mappedProv,
+      });
+    };
+
+    for (const [rawBucket, bucketVal] of Object.entries(obj)) {
+      const mappedProv = STRUCTURED_BUCKET_PROVIDER_MAP[rawBucket.trim().toLowerCase()];
+      if (!mappedProv) continue;
+      if (Array.isArray(bucketVal)) {
+        for (const el of bucketVal) pushBucketVal(mappedProv, el);
+      } else {
+        pushBucketVal(mappedProv, bucketVal);
+      }
+    }
+    return out;
+  };
+
   const scanStructuredCredBlocks = (
     text: string,
     src: { node_id: string; node_name: string; task_id: string; task_name?: string; seq?: number },
     note: string,
-  ) => {
+  ): Array<[number, number]> => {
+    const parsedSpans: Array<[number, number]> = [];
     const blockRe = /```artex-creds\s*\r?\n([\s\S]*?)```/gi;
     let m: RegExpExecArray | null;
     while ((m = blockRe.exec(text)) !== null) {
@@ -2185,25 +2451,31 @@ export function extractCredentialsAndKeys(
       } catch {
         continue;
       }
-      const arr = Array.isArray(parsed) ? parsed : parsed && typeof parsed === 'object' ? [parsed] : [];
+      parsedSpans.push([m.index, m.index + m[0].length]);
+      const arr = normalizeStructuredCredEntries(parsed);
       for (const rawItem of arr) {
         if (!rawItem || typeof rawItem !== 'object') continue;
         const e = rawItem as Record<string, unknown>;
+        if (e.found === false) continue;
         const provider = String(e.provider || '').trim().toLowerCase();
-        const endpoint = String(e.endpoint || e.base_url || e.resource || '').trim();
-        const apiKey = String(e.api_key || e.key || e.token || '').trim();
-        const secretKey = String(e.secret_key || e.aws_secret_access_key || '').trim();
+        const endpoint = String(e.endpoint || e.base_url || e.resource || e.url || '').trim();
+        const apiKey = String(e.api_key || e.key || e.token || e.secret || e.access_key_id || '').trim();
+        const secretKey = String(e.secret_key || e.aws_secret_access_key || e.secret_access_key || '').trim();
         const region = String(e.region || e.location || '').trim();
         const apiVersion = String(e.api_version || '').trim();
         const authHeader = String(e.auth_header || '').trim();
-        const deployments = String(e.deployments || e.models || '').trim();
+        const rawDeployments = e.deployments ?? e.models;
+        const deployments = Array.isArray(rawDeployments)
+          ? rawDeployments.map((d) => (typeof d === 'string' ? d.trim() : '')).filter(Boolean).join(', ')
+          : String(rawDeployments || '').trim();
         const statusHint = String(e.status || '').trim();
         const summaryHint = String(e.summary || '').trim();
         const hasSaPayload = Boolean(e.service_account_json || e.private_key || e.type === 'service_account');
         if (!apiKey && !hasSaPayload) continue;
 
         const azEndpoint =
-          provider === 'azure_claude' && /^https?:\/\/[^/]+\.services\.ai\.azure\.com\/?$/i.test(endpoint)
+          provider === 'azure_claude' &&
+          /^https?:\/\/[^/]+\.(?:services\.ai|cognitiveservices)\.azure\.com\/?$/i.test(endpoint)
             ? `${endpoint.replace(/\/+$/, '')}/anthropic/v1/messages`
             : endpoint;
 
@@ -2218,7 +2490,7 @@ export function extractCredentialsAndKeys(
             apiKey,
             {
               apiVersion,
-              authHeader,
+              authHeader: authHeader || (provider === 'azure_claude' ? 'x-api-key' : ''),
               deployments,
               statusHint,
               summaryHint:
@@ -2250,7 +2522,7 @@ export function extractCredentialsAndKeys(
           continue;
         }
         if (provider === 'other' || provider === 'relay' || provider === 'token' || entryType === 'relay' || entryType === 'token' || entryType === 'secret') {
-          if (apiKey && !/^sk-/.test(apiKey) && !/^AIza/.test(apiKey)) {
+          if (apiKey && !/^sk-/.test(apiKey) && !/^AIza/.test(apiKey) && !/^xai-/.test(apiKey)) {
             if (endpoint && (entryType === 'relay' || provider === 'relay' || /\/v1\b|litellm|gateway|api\./i.test(endpoint)) && isPlausibleCustomRelayKey(apiKey)) {
               addOtherGatewayOrTokenEntry(
                 'relay',
@@ -2457,8 +2729,60 @@ export function extractCredentialsAndKeys(
           (/^[a-f0-9]{32}\.[A-Za-z0-9]{12,32}$/.test(apiKey) || /^sk-[A-Za-z0-9_-]{20,}$/.test(apiKey))
         ) {
           addEntry({ source: 'session_extract', kind: 'zhipu_key', provider_group: 'zhipu', label: 'Zhipu Key', domain: '', username: '', secret: apiKey, note, context_snippet: ctxStr }, src);
-        } else if (provider === 'moonshot' && /^sk-[A-Za-z0-9_-]{20,}$/.test(apiKey)) {
-          addEntry({ source: 'session_extract', kind: 'generic_sk', provider_group: 'moonshot', label: 'Moonshot Key', domain: '', username: '', secret: apiKey, note, context_snippet: ctxStr }, src);
+        } else if (provider === 'deepseek' && /^sk-[A-Za-z0-9_-]{20,}$/.test(apiKey)) {
+          addEntry(
+            {
+              source: 'session_extract',
+              kind: 'generic_sk',
+              provider_group: 'deepseek',
+              label: 'DeepSeek Key',
+              domain: '',
+              username: '',
+              secret: apiKey,
+              note,
+              context_snippet: ctxStr || 'base_url=https://api.deepseek.com/v1',
+            },
+            src,
+          );
+        } else if (
+          (provider === 'moonshot' && /^sk-[A-Za-z0-9_-]{20,}$/.test(apiKey)) ||
+          /^sk-kimi-[A-Za-z0-9_-]{20,}$/.test(apiKey)
+        ) {
+          addEntry(
+            {
+              source: 'session_extract',
+              kind: apiKey.startsWith('sk-kimi-') ? 'moonshot_key' : 'generic_sk',
+              provider_group: 'moonshot',
+              label: apiKey.startsWith('sk-kimi-') ? 'Kimi Code Key' : 'Moonshot Key',
+              domain: '',
+              username: '',
+              secret: apiKey,
+              note,
+              context_snippet: ctxStr,
+            },
+            src,
+          );
+        } else if (
+          provider === 'xai' ||
+          provider === 'grok' ||
+          /^xai-[A-Za-z0-9_-]{24,}$/.test(apiKey)
+        ) {
+          if (apiKey.length >= 20 && !/\s/.test(apiKey)) {
+            addEntry(
+              {
+                source: 'session_extract',
+                kind: 'xai_key',
+                provider_group: 'xai',
+                label: 'xAI Key',
+                domain: '',
+                username: '',
+                secret: apiKey,
+                note,
+                context_snippet: ctxStr || 'base_url=https://api.x.ai/v1',
+              },
+              src,
+            );
+          }
         } else if (/^sk-ant-(?:api\d+-|oat\d+-|admin\d+-|usr-)[A-Za-z0-9_-]{16,}$/.test(apiKey)) {
           addEntry({ source: 'session_extract', kind: 'anthropic_key', provider_group: 'ant', label: 'Anthropic Key', domain: '', username: '', secret: apiKey, note, context_snippet: ctxStr }, src);
         } else if (/^sk-(?:proj-|svcacct-)[A-Za-z0-9_-]{16,}$/.test(apiKey)) {
@@ -2474,6 +2798,7 @@ export function extractCredentialsAndKeys(
         }
       }
     }
+    return parsedSpans;
   };
 
   const scanMarkdownCredentialTables = (
@@ -2602,9 +2927,9 @@ export function extractCredentialsAndKeys(
     const text = unwrapBacktickSoftWrappedTokens(rawText);
 
     // Stage A: Structured ```artex-creds JSON blocks (zero false positives)
-    if (text.includes('artex-creds')) {
-      scanStructuredCredBlocks(text, src, note);
-    }
+    const parsedStructuredSpans = text.includes('artex-creds')
+      ? scanStructuredCredBlocks(text, src, note)
+      : [];
 
     // Stage B: Markdown credential tables (handles Azure / AWS / multi-field tables directly)
     if (text.includes('|')) {
@@ -2622,6 +2947,7 @@ export function extractCredentialsAndKeys(
       }
       for (let ui = 0; ui < urlMatches.length; ui++) {
         const { rawUrl, index } = urlMatches[ui];
+        if (parsedStructuredSpans.some(([s, e]) => index >= s && index < e)) continue;
         const norm = normalizeAzureResourceUrl(rawUrl);
         if (!norm) continue;
         // Skip Markdown table rows here — Stage B parses tables cleanly row-by-row without cross-row bleed
@@ -2633,16 +2959,45 @@ export function extractCredentialsAndKeys(
 
         const prevUrlEnd = ui > 0 ? urlMatches[ui - 1].index + urlMatches[ui - 1].rawUrl.length : 0;
         const nextUrlStart = ui + 1 < urlMatches.length ? urlMatches[ui + 1].index : text.length;
-        const winStart = Math.max(prevUrlEnd, index - 220);
-        const winEnd = Math.min(nextUrlStart, index + rawUrl.length + 360);
-        const win = text.slice(winStart, winEnd);
+        let winStart = Math.max(prevUrlEnd, index - 220);
+        let winEnd = Math.min(nextUrlStart, index + rawUrl.length + 360);
+        const fenceBefore = text.lastIndexOf('```', index);
+        if (fenceBefore >= winStart) {
+          const nl = text.indexOf('\n', fenceBefore);
+          winStart = nl !== -1 && nl < index ? nl + 1 : Math.min(index, fenceBefore + 3);
+        }
+        const fenceAfter = text.indexOf('```', index + rawUrl.length);
+        if (fenceAfter !== -1 && fenceAfter < winEnd) {
+          winEnd = fenceAfter;
+        }
+        let win = text.slice(winStart, Math.max(winStart, winEnd));
+        const resSubdomain = (() => {
+          try {
+            return new URL(norm.resource).hostname.split('.')[0]?.toLowerCase() || '';
+          } catch {
+            return '';
+          }
+        })();
+        const urlEndInWin = Math.max(0, index + rawUrl.length - winStart);
+        const unrelatedResAfter = /\bANTHROPIC_FOUNDRY_RESOURCE\s*(?:\\?["'`*]{1,2})?\s*[:=：]\s*(?:\\?["'`*]{1,2})?([a-z0-9][a-z0-9-]*)/i.exec(
+          win.slice(urlEndInWin),
+        );
+        if (unrelatedResAfter?.[1] && unrelatedResAfter[1].toLowerCase() !== resSubdomain) {
+          win = win.slice(0, urlEndInWin + unrelatedResAfter.index);
+        }
         const apiVer =
           norm.apiVersion ||
           /(?:api[_-]?version|apiVersion)\s*(?:\\?["'`*]{1,2})?\s*[:=]\s*(?:\\?["'`*]{1,2})?(202\d-\d{2}-\d{2}(?:-preview)?)/i.exec(
             win,
           )?.[1] ||
           DEFAULT_AZURE_API_VERSION;
-        const authHint = /authorization\s*:\s*bearer/i.test(win) ? 'Authorization: Bearer' : /api-key/i.test(win) ? 'api-key' : '';
+        const authHint = /authorization\s*:\s*bearer/i.test(win)
+          ? 'Authorization: Bearer'
+          : /x-api-key/i.test(win)
+            ? 'x-api-key'
+            : /api-key/i.test(win)
+              ? 'api-key'
+              : '';
         const depHint =
           norm.deployment ||
           /(?:deployments?(?:_name)?|models?|部署)\s*(?:\\?["'`*]{1,2})?\s*[:=：]\s*(?:\[\s*)?(?:\\?["'`*]{1,2})?([A-Za-z0-9._-]{3,40})/i.exec(
@@ -2652,7 +3007,7 @@ export function extractCredentialsAndKeys(
 
         const keyCandidates = new Set<string>();
         const kvKeyRe =
-          /(?:\b(?:azure[_-]?(?:openai[_-]?)?(?:api[_-]?)?key|azureOpenAiKey|api[_-]?key|apiKey|ocp-apim-subscription-key|subscription[_-]?key|subscriptionKey|secret|token|key|value))\s*(?:\\?["'`*]{1,2})?\s*[:=：]\s*(?:\\?["'`*]{1,2})?([A-Fa-f0-9]{32}|[A-Za-z0-9_-]{64,96})(?=$|[\s\\"'`,;)\]}，。；）】])/gi;
+          /(?:^|[^A-Za-z0-9_])(?:(?:azure|anthropic|foundry|claude)(?:[_-]?(?:openai|claude|anthropic|foundry|ai|cog(?:nitive)?|project)){0,2}[_-]?(?:api[_-]?key|key|secret|token)(?:[_-]?\d+)?|azureOpenAiKey|x-api-key|api[_-]?key|apiKey|ocp-apim-subscription-key|subscription[_-]?key|subscriptionKey|secret|token|key|value)\s*(?:\\?["'`*]{1,2})?\s*[:=：]\s*(?:\\?["'`*]{1,2})?([A-Fa-f0-9]{32}|[A-Za-z0-9_-]{64,96})(?=$|[\s\\"'`,;)\]}，。；）】])/gi;
         let km: RegExpExecArray | null;
         while ((km = kvKeyRe.exec(win)) !== null) {
           if (isPlausibleAzureApiKey(km[1])) keyCandidates.add(km[1]);
@@ -2662,11 +3017,86 @@ export function extractCredentialsAndKeys(
         while ((km = foundryKeyRe.exec(win)) !== null) {
           if (isPlausibleAzureApiKey(km[1])) keyCandidates.add(km[1]);
         }
+        const explicitClaudeOnlyHint =
+          /\b(?:AZURE_CLAUDE_API_KEY|ANTHROPIC_FOUNDRY_API_KEY|AZURE_ANTHROPIC_API_KEY|CLAUDE_CODE_USE_FOUNDRY)\b/i.test(win) &&
+          !/\bAZURE_OPENAI_API_KEY\b/i.test(win);
+        const targetResource =
+          explicitClaudeOnlyHint && /^https?:\/\/[^/]+\.services\.ai\.azure\.com\/?$/i.test(norm.resource)
+            ? `${norm.resource.replace(/\/+$/, '')}/anthropic/v1/messages`
+            : norm.resource;
         for (const k of keyCandidates) {
           addAzureEntry(
-            norm.resource,
+            targetResource,
             k,
-            { apiVersion: apiVer, authHeader: authHint, deployments: depHint, rawContext: win.replace(/\s+/g, ' ').slice(0, 320) },
+            {
+              apiVersion: explicitClaudeOnlyHint ? 'v1' : apiVer,
+              authHeader: explicitClaudeOnlyHint ? authHint || 'x-api-key' : authHint,
+              deployments: depHint,
+              summaryHint: explicitClaudeOnlyHint ? 'Azure Claude' : '',
+              rawContext: win.replace(/\s+/g, ' ').slice(0, 320),
+            },
+            src,
+            note,
+          );
+        }
+      }
+    }
+
+    // Stage C1b: ANTHROPIC_FOUNDRY_RESOURCE + key pairing (without explicit https://... URL)
+    if (/ANTHROPIC_FOUNDRY_RESOURCE/i.test(text)) {
+      const foundryResRe =
+        /\bANTHROPIC_FOUNDRY_RESOURCE\s*(?:\\?["'`*]{1,2})?\s*[:=：]\s*(?:\\?["'`*]{1,2})?([a-z0-9][a-z0-9-]{1,62})(?=$|[\s\\"'`,;)\]}，。；）】])/gi;
+      const resMatches: Array<{ resName: string; index: number; end: number }> = [];
+      let frm: RegExpExecArray | null;
+      while ((frm = foundryResRe.exec(text)) !== null) {
+        resMatches.push({ resName: frm[1].trim().toLowerCase(), index: frm.index, end: frm.index + frm[0].length });
+      }
+      const foundryKvKeyRe =
+        /(?:^|[^A-Za-z0-9_])(?:(?:azure|anthropic|foundry|claude)(?:[_-]?(?:openai|claude|anthropic|foundry|ai|cog(?:nitive)?|project)){0,2}[_-]?(?:api[_-]?key|key|secret|token)(?:[_-]?\d+)?|x-api-key|api[_-]?key|apiKey|secret|token|key)\s*(?:\\?["'`*]{1,2})?\s*[:=：]\s*(?:\\?["'`*]{1,2})?([A-Fa-f0-9]{32}|[A-Za-z0-9_-]{64,96})(?=$|[\s\\"'`,;)\]}，。；）】])/gi;
+      const foundrySigKeyRe = /\b([A-Za-z0-9]{20,}JQQJ99[A-Za-z0-9]{10,})\b/g;
+      for (let ri = 0; ri < resMatches.length; ri++) {
+        const { resName, index, end } = resMatches[ri];
+        if (
+          /^(?:my-resource|your-resource|example|placeholder|dummy|mock|test|foundry-resource|resource-name)$/i.test(
+            resName,
+          )
+        ) {
+          continue;
+        }
+        const prevEnd = ri > 0 ? resMatches[ri - 1].end : 0;
+        const nextStart = ri + 1 < resMatches.length ? resMatches[ri + 1].index : text.length;
+        let winStart = Math.max(prevEnd, index - 320);
+        let winEnd = Math.min(nextStart, end + 420);
+        const fenceBefore = text.lastIndexOf('```', index);
+        if (fenceBefore >= winStart) {
+          const nl = text.indexOf('\n', fenceBefore);
+          winStart = nl !== -1 && nl < index ? nl + 1 : Math.min(index, fenceBefore + 3);
+        }
+        const fenceAfter = text.indexOf('```', end);
+        if (fenceAfter !== -1 && fenceAfter < winEnd) {
+          winEnd = fenceAfter;
+        }
+        const win = text.slice(winStart, Math.max(winStart, winEnd));
+        const keyCandidates = new Set<string>();
+        let km: RegExpExecArray | null;
+        foundryKvKeyRe.lastIndex = 0;
+        while ((km = foundryKvKeyRe.exec(win)) !== null) {
+          if (isPlausibleAzureApiKey(km[1])) keyCandidates.add(km[1]);
+        }
+        foundrySigKeyRe.lastIndex = 0;
+        while ((km = foundrySigKeyRe.exec(win)) !== null) {
+          if (isPlausibleAzureApiKey(km[1])) keyCandidates.add(km[1]);
+        }
+        for (const k of keyCandidates) {
+          addAzureEntry(
+            `https://${resName}.services.ai.azure.com/anthropic/v1/messages`,
+            k,
+            {
+              apiVersion: 'v1',
+              authHeader: 'x-api-key',
+              summaryHint: 'Azure Claude Foundry Resource',
+              rawContext: win.replace(/\s+/g, ' ').slice(0, 320),
+            },
             src,
             note,
           );
@@ -2822,14 +3252,15 @@ export function extractCredentialsAndKeys(
       while ((match = pat.regex.exec(text)) !== null) {
         const val = match[0];
         if (/^(sk-[x*]+|.*placeholder.*|.*example.*)$/i.test(val)) continue;
-        // Skip generic_sk if already covered by more specific sk-ant-/sk-proj-/sk-svcacct- prefix
+        // Skip generic_sk if already covered by more specific sk-ant-/sk-proj-/sk-svcacct-/sk-kimi- prefix
         if (pat.kind === 'generic_sk') {
           if (
             val.startsWith('sk-ant-') ||
             val.startsWith('sk-proj-') ||
             val.startsWith('sk-svcacct-') ||
             val.startsWith('sk-admin-') ||
-            val.startsWith('sk-or-v1-')
+            val.startsWith('sk-or-v1-') ||
+            val.startsWith('sk-kimi-')
           ) {
             continue;
           }
@@ -2926,7 +3357,20 @@ export function extractCredentialsAndKeys(
     if (/gemini|google[-_\s]*ai[-_\s]*studio/i.test(combined)) return 'gemini';
     if (/openrouter/i.test(combined)) return 'openrouter';
     if (/zhipu|bigmodel/i.test(combined)) return 'zhipu';
-    if (/moonshot|kimi/i.test(combined)) return 'moonshot';
+    if (
+      /moonshot|kimi/i.test(combined) ||
+      /^sk-kimi-/.test(secretVal) ||
+      /(?:^|\.)(?:moonshot\.(?:cn|ai)|kimi\.com)/i.test(endpointVal)
+    ) {
+      return 'moonshot';
+    }
+    if (
+      /\b(?:xai|grok)\b|x\.ai/i.test(combined) ||
+      /^xai-/.test(secretVal) ||
+      /(?:^|\.)x\.ai(?:\/|:|$)/i.test(endpointVal)
+    ) {
+      return 'xai';
+    }
     return '';
   };
 
@@ -3074,6 +3518,7 @@ export function extractCredentialsAndKeys(
     ) {
       const gwUrls = text.match(/https?:\/\/[a-z0-9.-]+(?::\d+)?(?:\/(?:v1|api\/v1|openai\/v1))?/gi) || [];
       for (const rawGw of gwUrls.slice(0, 2)) {
+        if (isCanaryOrOastUrl(rawGw)) continue;
         if (/openai\.com|anthropic\.com|googleapis\.com|azure\.com|azure-api\.net|github\.com|example\.com/i.test(rawGw)) continue;
         addOtherGatewayOrTokenEntry(
           'gateway',
@@ -3096,6 +3541,7 @@ export function extractCredentialsAndKeys(
         text.match(/https?:\/\/[a-z0-9][a-z0-9.-]*(?::\d+)?(?:\/[A-Za-z0-9._~/-]*)?/gi) || []
       ).filter(
         (u) =>
+          !isCanaryOrOastUrl(u) &&
           !/openai\.com|anthropic\.com|googleapis\.com|azure\.com|azure-api\.net|github\.com|example\.com|example\.org/i.test(u),
       );
       const preferredUrl =
