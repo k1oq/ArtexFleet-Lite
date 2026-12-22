@@ -676,7 +676,7 @@ export function seedCuratedFleetKB(
 
   let parsed: CuratedKBSeedFile | Array<Record<string, unknown>>;
   try {
-    parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as
+    parsed = JSON.parse(fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '')) as
       | CuratedKBSeedFile
       | Array<Record<string, unknown>>;
   } catch (err) {
